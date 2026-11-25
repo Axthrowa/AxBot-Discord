@@ -55,6 +55,7 @@ async fn apply(state: &WebState, guild_id: GuildId, key: &str, value: &Value, wr
         customcmd::CustomCommandSettings,
         economy::EconomySettings,
         feeds::FeedSettings,
+        gate::GateSettings,
         leveling::settings::LevelSettings,
         modmail::ModmailSettings,
         music::playlists::MusicExtras,

@@ -45,7 +45,7 @@ fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
-         <title>{} · AxBot Panel</title><style>{CSS}</style><script src=\"/panel/theme.js\"></script></head><body>{body}</body></html>",
+         <title>{} · AxBot Panel</title><style>{CSS}</style><script src=\"/panel/theme.js\"></script><script src=\"/panel/shell.js\" defer></script></head><body>{body}</body></html>",
         escape(title)
     )
 }
@@ -72,120 +72,182 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         Err(_) => ("Kullanıcı".to_owned(), String::new()),
     };
     let owner = state.panel.is_owner(session.user);
-    let link = |target: Nav, href: &str, label: &str| {
-        format!("<a class=\"nav{}\" href=\"{href}\">{label}</a>", if nav == target { " on" } else { "" })
-    };
     let l = session.lang;
-    let t_overview = format!("🏠 {}", crate::i18n::t(l, "panel.overview", &[]));
-    let t_logs = format!("📜 {}", crate::i18n::t(l, "panel.logs", &[]));
-    let t_system = format!("⚙️ {}", crate::i18n::t(l, "panel.system", &[]));
-    let t_plugins = format!("🧩 {}", crate::i18n::t(l, "panel.plugins", &[]));
-    let t_wizard = format!("🧭 {}", crate::i18n::t(l, "panel.wizard", &[]));
-    let t_stats = format!("📈 {}", crate::i18n::t(l, "panel.stats", &[]));
-    let t_transcripts = format!("🎫 {}", crate::i18n::t(l, "panel.transcripts", &[]));
-    let t_templates = format!("🧩 {}", crate::i18n::t(l, "panel.templates", &[]));
-    let t_health = format!("🩺 {}", crate::i18n::t(l, "panel.health", &[]));
+    let t_overview = crate::i18n::t(l, "panel.overview", &[]);
+    let t_logs = crate::i18n::t(l, "panel.logs", &[]);
+    let t_system = crate::i18n::t(l, "panel.system", &[]);
+    let t_plugins = crate::i18n::t(l, "panel.plugins", &[]);
+    let t_wizard = crate::i18n::t(l, "panel.wizard", &[]);
+    let t_stats = crate::i18n::t(l, "panel.stats", &[]);
+    let t_transcripts = crate::i18n::t(l, "panel.transcripts", &[]);
+    let t_templates = crate::i18n::t(l, "panel.templates", &[]);
+    let t_health = crate::i18n::t(l, "panel.health", &[]);
     let t_logout = crate::i18n::t(l, "panel.logout", &[]);
+    let tr = |key: &str| crate::i18n::t(l, key, &[]);
+    let t_general = tr("panel.general");
+    let t_board = tr("panel.leaderboard");
+    let ic = super::icons::icon;
     let t_connecting = crate::i18n::t(l, "panel.connecting", &[]);
 
-    let mut aside = String::from("<div class=\"brand\">AX<span>BOT</span> PANEL</div>");
-    aside.push_str(&link(Nav::Home, "/panel", &t_overview));
-    aside.push_str(&link(Nav::Look, "/panel/gorunum", "🎨 Görünüm"));
-    if owner {
-        aside.push_str(&link(Nav::Logs, "/panel/loglar", &t_logs));
-        aside.push_str(&link(Nav::System, "/panel/sistem", &t_system));
-    }
+    // İkon şeridi: genel sayfalar + (sunucu açıksa) alanlar. Alana tıklayınca modül listesi o alana geçer (`shell.js`).
+    let rail_link = |href: &str, icon: &str, label: &str, on: bool| {
+        format!(
+            "<a class=\"ri{}\" href=\"{href}\" title=\"{label}\" aria-label=\"{label}\">{}</a>",
+            if on { " on" } else { "" },
+            super::icons::icon(icon),
+            label = escape(label)
+        )
+    };
+    let active_area = guild.as_ref().map(|g| super::plugins::find(g.active).map_or("genel", |p| p.group));
+    let mut rail = String::from("<div class=\"rbrand\" title=\"AxBot Panel\">AX</div>");
+    rail.push_str(&rail_link("/panel", "house", &t_overview, nav == Nav::Home && guild.is_none()));
     if let Some(guild) = &guild {
         let _ = write!(
-            aside,
-            "<div class=\"navh\">{}</div><a class=\"nav sm{}\" href=\"/panel/sunucu/{}\">{}</a>",
-            escape(guild.name),
-            if guild.active.is_empty() { " on" } else { "" },
+            rail,
+            "<a class=\"ri{}\" href=\"/panel/sunucu/{}\" data-area=\"genel\" title=\"{general}\" aria-label=\"{general}\">{}</a>",
+            if active_area == Some("genel") { " on" } else { "" },
             guild.id,
-            escape(&t_plugins)
+            ic("layout-dashboard"),
+            general = escape(&t_general)
         );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/kurulum\">{}</a>",
-            if guild.active == "kurulum" { " on" } else { "" },
-            guild.id,
-            escape(&t_wizard)
-        );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/siralama\">📊 Sıralama</a>",
-            if guild.active == "siralama" { " on" } else { "" },
-            guild.id
-        );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/istatistik\">{}</a>",
-            if guild.active == "istatistik" { " on" } else { "" },
-            guild.id,
-            escape(&t_stats)
-        );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/transkriptler\">{}</a>",
-            if guild.active == "transkriptler" { " on" } else { "" },
-            guild.id,
-            escape(&t_transcripts)
-        );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/sablonlar\">{}</a>",
-            if guild.active == "sablonlar" { " on" } else { "" },
-            guild.id,
-            escape(&t_templates)
-        );
-        let _ = write!(
-            aside,
-            "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/saglik\">{}</a>",
-            if guild.active == "saglik" { " on" } else { "" },
-            guild.id,
-            escape(&t_health)
-        );
-        let mut group = "";
-        for plugin in super::plugins::PLUGINS {
-            if plugin.group != group {
-                group = plugin.group;
-                let _ = write!(aside, "<div class=\"navg\">{}</div>", escape(group));
-            }
+        for (key, _, name) in crate::modules::AREAS.iter().filter(|(key, ..)| *key != "ayarlar") {
             let _ = write!(
-                aside,
-                "<a class=\"nav sm{}\" href=\"/panel/sunucu/{}/eklenti/{}\">{} {}</a>",
-                if guild.active == plugin.slug { " on" } else { "" },
+                rail,
+                "<a class=\"ri{}\" href=\"/panel/sunucu/{}#alan-{key}\" data-area=\"{key}\" title=\"{name}\" aria-label=\"{name}\">{}</a>",
+                if active_area == Some(key) { " on" } else { "" },
                 guild.id,
-                plugin.slug,
-                plugin.icon,
-                escape(plugin.name)
+                ic(super::icons::area(key)),
+                name = escape(&area_name(l, key, name))
             );
         }
     }
+    rail.push_str("<span class=\"rfill\"></span>");
+    rail.push_str(&rail_link("/panel/gorunum", "palette", &tr("panel.appearance"), nav == Nav::Look));
+    if owner {
+        rail.push_str(&rail_link("/panel/loglar", "scroll-text", &t_logs, nav == Nav::Logs));
+        rail.push_str(&rail_link("/panel/sistem", "server", &t_system, nav == Nav::System));
+    }
+
+    // Modül listesi: her alan ayrı blok, yalnızca seçili alan görünür.
+    let mut list = String::new();
+    if let Some(guild) = &guild {
+        let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
+        let row = |href: String, label: &str, on: bool, off: bool| {
+            format!(
+                "<a class=\"li{}\" href=\"{href}\">{}{}</a>",
+                if on { " on" } else { "" },
+                label,
+                if off { format!("<span class=\"dot off\" title=\"{}\"></span>", escape(&tr("panel.commands_off"))) } else { String::new() }
+            )
+        };
+        let _ = write!(list, "<div class=\"lhead\"><b>{}</b><a href=\"/panel\">{}</a></div>", escape(guild.name), escape(&tr("panel.switch_server")));
+        let general = [
+            ("", "blocks", t_plugins.as_str()),
+            ("kurulum", "wand-sparkles", t_wizard.as_str()),
+            ("siralama", "trophy", t_board.as_str()),
+            ("istatistik", "chart-column", t_stats.as_str()),
+            ("transkriptler", "file-text", t_transcripts.as_str()),
+            ("sablonlar", "layout-template", t_templates.as_str()),
+            ("saglik", "heart-pulse", t_health.as_str()),
+        ];
+        let _ = write!(
+            list,
+            "<div class=\"area{}\" data-area=\"genel\"><div class=\"lt\">{}</div>",
+            if active_area == Some("genel") { " on" } else { "" },
+            escape(&t_general)
+        );
+        for (path, icon, label) in general {
+            let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
+            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false));
+        }
+        list.push_str("</div>");
+        for (key, _, name) in crate::modules::AREAS {
+            let _ = write!(
+                list,
+                "<div class=\"area{}\" data-area=\"{key}\"><div class=\"lt\">{}</div>",
+                if active_area == Some(key) { " on" } else { "" },
+                escape(&area_name(l, key, name))
+            );
+            for plugin in super::plugins::PLUGINS.iter().filter(|p| p.group == *key) {
+                let label = format!("{}{}", ic(super::icons::module(plugin.slug)), escape(&module_name(l, plugin)));
+                list.push_str(&row(
+                    format!("/panel/sunucu/{}/eklenti/{}", guild.id, plugin.slug),
+                    &label,
+                    guild.active == plugin.slug,
+                    modules.is_disabled(plugin.slug),
+                ));
+            }
+            list.push_str("</div>");
+        }
+    }
+
+    let lang_link = |code: &str, label: &str, on: bool| {
+        format!("<a href=\"#\" data-lang=\"{code}\" class=\"{}\">{label}</a>", if on { "on" } else { "" })
+    };
     let lang_switch = format!(
-        "<div style=\"display:flex;gap:6px;justify-content:center;margin:6px 0 2px;font-size:0.75rem;\">\
-         <a href=\"?lang=tr\" onclick=\"document.cookie='lang=tr;path=/;max-age=31536000';location.reload();return false;\" style=\"color:{};font-weight:{};\">TR</a>\
-         <span style=\"color:var(--muted)\">|</span>\
-         <a href=\"?lang=en\" onclick=\"document.cookie='lang=en;path=/;max-age=31536000';location.reload();return false;\" style=\"color:{};font-weight:{};\">EN</a>\
-         </div>",
-        if l == crate::i18n::Lang::Tr { "var(--accent)" } else { "var(--muted)" },
-        if l == crate::i18n::Lang::Tr { "bold" } else { "normal" },
-        if l == crate::i18n::Lang::En { "var(--accent)" } else { "var(--muted)" },
-        if l == crate::i18n::Lang::En { "bold" } else { "normal" },
+        "<div class=\"langs\">{}{}</div>",
+        lang_link("tr", "Türkçe", l == crate::i18n::Lang::Tr),
+        lang_link("en", "English", l == crate::i18n::Lang::En)
     );
-    let _ = write!(
-        aside,
-        "<div class=\"me\">{}<div>{}<small>{} · <span id=\"ws-live-badge\" style=\"color:var(--warn);font-weight:bold;\">○ {}</span></small></div></div>\
-         <form method=\"post\" action=\"/panel/cikis\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-         <button class=\"ghost\" style=\"width:100%\">{}</button></form>{lang_switch}",
+    // Üst çubuk: arama, sunucu ayarları menüsü, profil.
+    let settings_menu = guild.as_ref().map_or_else(String::new, |g| {
+        format!(
+            "<details class=\"menu\"><summary>{i_settings}{settings}</summary><div class=\"pop\">\
+             <a href=\"/panel/sunucu/{id}/eklenti/bot\">{i_bot}{bot}</a><a href=\"/panel/sunucu/{id}/eklenti/ayarlar\">{i_key}{roles}</a>\
+             <a href=\"/panel/sunucu/{id}/eklenti/yz\">{i_ai}{ai}</a></div></details>",
+            id = g.id,
+            i_settings = ic("settings"),
+            i_bot = ic("bot"),
+            i_key = ic("key-round"),
+            i_ai = ic("sparkles"),
+            settings = escape(&tr("panel.settings")),
+            bot = escape(&tr("panel.bot_profile")),
+            roles = escape(&tr("panel.panel_roles")),
+            ai = escape(&tr("panel.ai")),
+        )
+    });
+    let profile = format!(
+        "<details class=\"menu\"><summary class=\"me\">{}<span>{}</span></summary><div class=\"pop right\">\
+         <small>{} · <span id=\"ws-live-badge\" style=\"color:var(--warn);font-weight:bold;\">○ {}</span></small>{lang_switch}\
+         <form method=\"post\" action=\"/panel/cikis\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"ghost\" style=\"width:100%\">{}</button></form>\
+         </div></details>",
         if avatar.is_empty() { String::new() } else { format!("<img src=\"{}\" alt=\"\">", escape(&avatar)) },
         escape(&name),
-        if owner { "Bot sahibi" } else { "Sunucu yöneticisi" },
+        escape(&tr(if owner { "panel.owner" } else { "panel.manager" })),
         escape(&t_connecting),
         escape(&session.csrf),
         escape(&t_logout),
     );
-    document(page.title, &format!("<div class=\"shell\"><aside>{aside}</aside><main>{}</main></div>", page.body))
+    let top = format!(
+        "<header class=\"top\"><button type=\"button\" class=\"search\" data-palette>{}{}<kbd>Ctrl K</kbd></button>\
+         <span class=\"rfill\"></span><span class=\"dirty\" data-dirty hidden></span>{settings_menu}{profile}</header>",
+        ic("search"),
+        escape(&tr("panel.search"))
+    );
+    let list_col = if list.is_empty() { String::new() } else { format!("<aside class=\"list\">{list}</aside>") };
+    let html = document(
+        page.title,
+        &format!(
+            "<a class=\"skip\" href=\"#icerik\">İçeriğe geç</a><div class=\"shell{}\"><nav class=\"rail\" aria-label=\"Panel menüsü\">{rail}</nav>{list_col}<div class=\"content\">{top}<main id=\"icerik\" tabindex=\"-1\">{}</main></div></div>",
+            if list_col.is_empty() { " nolist" } else { "" },
+            page.body
+        ),
+    );
+    if l == crate::i18n::Lang::En {
+        super::translate::page(&html.replacen("<html lang=\"tr\">", "<html lang=\"en\">", 1))
+    } else {
+        html
+    }
+}
+
+/// Alan adı oturum dilinde (Türkçe ad `AREAS`'ta, İngilizcesi sözlükte).
+fn area_name(l: crate::i18n::Lang, key: &str, turkish: &str) -> String {
+    if l == crate::i18n::Lang::En { crate::i18n::t(l, &format!("area.{key}"), &[]) } else { turkish.to_owned() }
+}
+
+/// Modül adı oturum dilinde.
+pub fn module_name(l: crate::i18n::Lang, module: &crate::modules::Module) -> String {
+    if l == crate::i18n::Lang::En { crate::i18n::t(l, &format!("modules.{}", module.slug), &[]) } else { module.name.to_owned() }
 }
 
 pub fn forbidden() -> Response {
@@ -377,7 +439,8 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
 
     let plugins = match state.configs.get(&state.db, guild_id).await {
         Ok(cfg) => {
-            super::plugins::cards(guild_id, &cfg, super::plugins::Extra::load(&state, guild_id).await)
+            let modules = crate::commands::modules_of(&state.db, &state.settings, guild_id).await;
+            super::plugins::cards(guild_id, &cfg, super::plugins::Extra::load(&state, guild_id).await, &modules, &session.csrf)
         }
         Err(e) => {
             warn!(guild = %guild_id, error = ?e, "Panel: sunucu ayarları okunamadı");
@@ -666,10 +729,11 @@ const SCRIPT: &str = r#"(() => {
   const pAuthor = document.getElementById('prev-author');
   const pFooter = document.getElementById('prev-footer');
 
+  const en = document.documentElement.lang === 'en';
   function update() {
     if (inColour && preview) preview.style.borderLeftColor = inColour.value;
-    if (inTitle && pTitle) pTitle.textContent = inTitle.value || 'Gömülü Mesaj Başlığı';
-    if (inDesc && pDesc) pDesc.textContent = inDesc.value || 'Mesaj açıklaması burada görünecektir.';
+    if (inTitle && pTitle) pTitle.textContent = inTitle.value || (en ? 'Embed title' : 'Gömülü Mesaj Başlığı');
+    if (inDesc && pDesc) pDesc.textContent = inDesc.value || (en ? 'The message description will appear here.' : 'Mesaj açıklaması burada görünecektir.');
     if (inAuthor && pAuthor) {
       pAuthor.textContent = inAuthor.value;
       pAuthor.style.display = inAuthor.value ? 'block' : 'none';
@@ -687,10 +751,30 @@ const SCRIPT: &str = r#"(() => {
   update();
 })();"#;
 
+pub async fn shell_script() -> Response {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("shell.js")).into_response()
+}
+
 pub async fn theme_script() -> Response {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("theme.js")).into_response()
 }
 
 pub async fn script() -> Response {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], SCRIPT).into_response()
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use crate::i18n::Lang;
+
+    /// Her modülün ve alanın İngilizce adı sözlükte olmalı (yoksa anahtar görünür).
+    #[test]
+    fn every_module_and_area_has_an_english_name() {
+        for m in crate::modules::MODULES {
+            assert_ne!(super::module_name(Lang::En, m), format!("modules.{}", m.slug));
+        }
+        for (key, _, name) in crate::modules::AREAS {
+            assert_ne!(super::area_name(Lang::En, key, name), format!("area.{key}"));
+        }
+    }
 }

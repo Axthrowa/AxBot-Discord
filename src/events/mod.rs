@@ -77,7 +77,8 @@ async fn handle_inner(
         serenity::FullEvent::Message { new_message: msg } => {
             let Some(guild_id) = msg.guild_id else {
                 // Bota özelden yazılan mesajlar ModMail'e gider.
-                if !msg.author.bot {
+                // Bekleyen başvuru dosyası varsa DM ona aittir.
+                if !msg.author.bot && !applications::on_dm_file(ctx, data, msg).await {
                     crate::modmail::on_dm(ctx, data, msg).await;
                 }
                 return Ok(());
@@ -123,6 +124,10 @@ async fn handle_inner(
                     if cfg.animal_channel == Some(msg.channel_id) {
                         data.animals.on_message(ctx, msg.channel_id).await;
                     }
+                }
+                // Rol yapma karakteri olarak yazıldıysa mesaj webhook ile yeniden gönderildi, asıl mesaj silindi.
+                if crate::proxy::handle(ctx, data, guild_id, msg).await {
+                    return Ok(());
                 }
                 // XP işlemi cevabı geciktirmesin: ikisi aynı anda yürür.
                 let respond = async {
@@ -229,13 +234,15 @@ async fn handle_inner(
                 data.animals.handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::music::card::PREFIX) {
                 let ctx = ctx.clone();
-                let music = data.music.clone();
+                let music = card_owner(data, component.guild_id, component.message.id).clone();
                 let component = component.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::music::card::handle_button(&ctx, &music, &component).await {
                         tracing::warn!(error = ?e, "Müzik buton hatası");
                     }
                 });
+            } else if id.starts_with(crate::rsvp::POLL_PREFIX) {
+                crate::rsvp::handle_poll(ctx, data, component).await?;
             } else if id.starts_with(crate::rsvp::PREFIX) {
                 crate::rsvp::handle_component(ctx, data, component).await?;
             } else if id.starts_with(crate::tempvoice::PREFIX) {
@@ -253,7 +260,11 @@ async fn handle_inner(
             let id = modal.data.custom_id.as_str();
             if id.starts_with(crate::music::card::PREFIX) {
                 let ctx = ctx.clone();
-                let music = data.music.clone();
+                let music = match &modal.message {
+                    Some(message) => card_owner(data, modal.guild_id, message.id),
+                    None => &data.music,
+                }
+                .clone();
                 let modal = modal.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::music::card::handle_modal(&ctx, &music, &modal).await {
@@ -318,7 +329,9 @@ async fn handle_inner(
             // Birbirinden bağımsız işler: biri (oda açma, log gönderme) yavaşsa diğerlerini bekletmesin.
             let music = async {
                 if let Some(guild_id) = new.guild_id {
-                    data.music.on_voice_state_update(ctx, guild_id).await;
+                    for player in data.players() {
+                        player.on_voice_state_update(ctx, guild_id).await;
+                    }
                 }
             };
             tokio::join!(
@@ -462,6 +475,10 @@ async fn handle_inner(
         serenity::FullEvent::GuildUpdate { old_data_if_available, new_data } => {
             let old = old_data_if_available.as_ref().map(|g| (g.name.clone(), g.icon_url()));
             eventlog::guild_updated(ctx, data, old, new_data).await;
+            // Önceki hâl önbellekte yoksa değişiklik anlaşılamaz.
+            if let Some(before) = old_data_if_available.as_ref().filter(|g| g.vanity_url_code != new_data.vanity_url_code) {
+                crate::antinuke::on_vanity(ctx, data, new_data.id, before.vanity_url_code.as_deref(), new_data.vanity_url_code.as_deref()).await;
+            }
         }
         serenity::FullEvent::GuildEmojisUpdate { guild_id, current_state } => {
             eventlog::emojis_updated(ctx, data, *guild_id, current_state.len()).await;
@@ -497,7 +514,19 @@ fn media_of(attachments: &[serenity::Attachment]) -> crate::automod::rules::Medi
 /// Otomatik cevap kuralına uyuyorsa cevaplar; cevapladıysa `true`.
 async fn send_autoresponse(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) -> bool {
     match data.autoresponder.response_for(&data.db, guild_id, msg.channel_id, msg.author.id, &msg.content).await {
-        Ok(Some(text)) => {
+        Ok(Some(template)) => {
+            let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+            let vars = [
+                ("kullanıcı", msg.author.id.mention().to_string()),
+                ("kullanici", msg.author.id.mention().to_string()),
+                ("isim", msg.author.global_name.clone().unwrap_or_else(|| msg.author.name.clone())),
+                ("kanal", msg.channel_id.mention().to_string()),
+                ("sunucu", guild),
+            ];
+            let text = crate::script::run(&data.redis, guild_id, &template, &vars, &[]).await;
+            if text.trim().is_empty() {
+                return true;
+            }
             let reply = serenity::CreateMessage::new()
                 .content(text)
                 .reference_message(msg)
@@ -667,4 +696,9 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     if let Err(e) = sent {
         debug!(channel = %msg.channel_id, error = %e, "Seviye duyurusu gönderilemedi");
     }
+}
+
+/// Müzik kartının sahibi çalar (yardımcı botun kartı yardımcıyı yönetir).
+fn card_owner(data: &Data, guild_id: Option<serenity::GuildId>, message: serenity::MessageId) -> &crate::music::Music {
+    guild_id.and_then(|g| data.players().find(|p| p.owns_card(g, message))).unwrap_or(&data.music)
 }

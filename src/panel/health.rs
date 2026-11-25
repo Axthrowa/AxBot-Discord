@@ -89,6 +89,7 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
     }
     if let Ok(s) = settings.get::<crate::automod::rules::ModSettings>(db, guild_id).await {
         links.extend(s.exempt_roles.iter().map(|r| link("moderasyon", "Otomatik moderasyondan muaf rol", Role(*r))));
+        links.extend(s.log.group_channels.iter().map(|(group, id)| link("kayitlar", format!("Olay grubu kanalı ({group})"), Channel(*id))));
     }
     if let Ok(s) = settings.get::<crate::reaction_roles::ReactionRoleSettings>(db, guild_id).await {
         for menu in &s.menus {
@@ -148,6 +149,9 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
     if let Ok(s) = settings.get::<crate::starboard::StarboardSettings>(db, guild_id).await {
         links.extend(s.boards.iter().map(|b| link("ek-starboard", format!("{} panosunun kanalı", b.emoji), Channel(b.channel))));
     }
+    if let Ok(s) = settings.get::<crate::invites::InviteSettings>(db, guild_id).await {
+        links.extend(s.invite_roles.iter().map(|r| link("davetler", format!("“{}” davetiyle verilen rol", r.code), Role(r.role))));
+    }
     if let Ok(s) = settings.get::<crate::antinuke::AntiNukeSettings>(db, guild_id).await {
         links.extend(s.trusted_roles.iter().map(|r| link("yikim-korumasi", "Güvenilen rol", Role(*r))));
     }
@@ -201,6 +205,14 @@ async fn other_problems(state: &WebState, guild_id: GuildId) -> Vec<Problem> {
         let needs_bridge = feeds.feeds.iter().any(|f| matches!(f.kind, crate::feeds::Kind::X | crate::feeds::Kind::Instagram | crate::feeds::Kind::Tiktok));
         if needs_bridge && crate::integrations::get().rss_bridge_url.is_none() {
             add("sosyal", "X / Instagram / TikTok akışı var ama RSS köprüsü tanımlı değil; duyuru gelmez.", "Bot sahibi .env dosyasına RSS_BRIDGE_URL yazmalı.");
+        }
+        let failing: Vec<&str> = feeds.feeds.iter().filter(|f| crate::feeds::is_failing(&f.url)).map(|f| f.name.as_str()).collect();
+        if !failing.is_empty() {
+            add(
+                "sosyal",
+                &format!("Şu akışlar son 15 dakikadır okunamıyor: {}.", failing.join(", ")),
+                "Kaynağın hâlâ herkese açık olduğunu kontrol et. X / Instagram / TikTok ise RSS köprüsü (RSSHub) çalışıyor mu ve oturum bilgisi güncel mi, bot sahibine sor.",
+            );
         }
     }
     if !state.panel.members_intent {

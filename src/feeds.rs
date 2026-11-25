@@ -1,4 +1,4 @@
-//! Sosyal akış duyuruları: Reddit, Bluesky, RSS/Atom ve podcast. Hepsi herkese açık akışlardan
+//! Sosyal akış duyuruları: Reddit, Bluesky, Rumble, RSS/Atom ve podcast. Hepsi herkese açık akışlardan
 //! okunur (hesap ya da API anahtarı gerekmez) ve 5 dakikada bir kontrol edilir.
 //!
 //! Akışlar `PluginSettings` deposunda durur. Yeni paylaşımlar, daha önce görülenlerin kimlik
@@ -49,10 +49,12 @@ pub enum Kind {
     Instagram,
     #[name = "TikTok (kullanıcı adı; RSS köprüsü gerekir)"]
     Tiktok,
+    #[name = "Rumble (kanal adı; video ve canlı yayınlar)"]
+    Rumble,
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [Self::Reddit, Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok];
+    pub const ALL: [Self; 8] = [Self::Reddit, Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok, Self::Rumble];
 
     /// Köprü üzerindeki yol (RSSHub adresleme düzeni); köprü gerektirmeyen türlerde `None`.
     fn bridge_path(self, name: &str) -> Option<String> {
@@ -73,6 +75,7 @@ impl Kind {
             Self::X => "x",
             Self::Instagram => "instagram",
             Self::Tiktok => "tiktok",
+            Self::Rumble => "rumble",
         }
     }
 
@@ -89,6 +92,7 @@ impl Kind {
             Self::X => "X",
             Self::Instagram => "Instagram",
             Self::Tiktok => "TikTok",
+            Self::Rumble => "Rumble",
         }
     }
 
@@ -101,6 +105,7 @@ impl Kind {
             Self::X => "🐦",
             Self::Instagram => "📸",
             Self::Tiktok => "🎵",
+            Self::Rumble => "🟢",
         }
     }
 
@@ -111,6 +116,7 @@ impl Kind {
             Self::Rss => "**{kaynak}**: **{başlık}**\n{bağlantı}",
             Self::Podcast => "**{kaynak}** yeni bölüm yayınladı: **{başlık}**\n{bağlantı}",
             Self::X | Self::Instagram | Self::Tiktok => "**{kaynak}** yeni bir paylaşım yaptı:\n{bağlantı}",
+            Self::Rumble => "**{kaynak}** Rumble'da: **{başlık}**\n{bağlantı}",
         }
     }
 }
@@ -198,6 +204,18 @@ fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<
             let bridge = bridge.ok_or(BRIDGE_MISSING)?;
             let path = kind.bridge_path(name).ok_or(BRIDGE_MISSING)?;
             Ok((format!("{bridge}{path}"), format!("@{name}")))
+        }
+        Kind::Rumble => {
+            // rumble.com/c/Ad ya da rumble.com/user/Ad bağlantısı veya düz kanal adı.
+            let path = input.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+            let path = path.strip_suffix("/videos").or_else(|| path.strip_suffix("/livestreams")).unwrap_or(path);
+            let name = path.rsplit('/').next().unwrap_or_default().trim_start_matches('@');
+            let valid = (1..=60).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !valid {
+                return Err("Rumble kanal adını yaz (ör. `Bongino`) ya da kanal bağlantısını yapıştır.");
+            }
+            let base = if path.contains("/user/") { "user" } else { "c" };
+            Ok((format!("https://rumble.com/{base}/{name}"), name.to_owned()))
         }
         Kind::Reddit => {
             let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches("r/");
@@ -428,9 +446,70 @@ pub async fn fetch_tiktok_oembed(user: &str) -> anyhow::Result<Parsed> {
     parse_tiktok_oembed(&text, user)
 }
 
+/// Rumble kanal sayfasındaki video listesi (`<rum-videos-grid>` içindeki JSON). Planlanmış yayınlar atlanır;
+/// canlıya geçince ya da kayıt olarak yayımlanınca duyurulur.
+// shortcut: Rumble'ın herkese açık API'si yok, sayfa içindeki JSON'a dayanır; yapı değişirse Sağlık sayfası "okunamıyor" der.
+pub fn parse_rumble(html: &str) -> anyhow::Result<Parsed> {
+    #[derive(Deserialize)]
+    struct Grid {
+        #[serde(default)]
+        items: Vec<Video>,
+    }
+    #[derive(Deserialize)]
+    struct Video {
+        #[serde(default)]
+        permalink_id: Option<String>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        live: bool,
+        #[serde(default)]
+        livestream_status: Option<u8>,
+    }
+    let grid_re = Regex::new(r#"(?s)<rum-videos-grid>\s*<script type="application/json">(.*?)</script>"#)?;
+    let title = Regex::new(r"(?s)<title>(.*?)</title>")?.captures(html).map(|c| clean(&c[1]));
+    let mut found = false;
+    let mut items = Vec::new();
+    for grid in grid_re.captures_iter(html) {
+        found = true;
+        for video in serde_json::from_str::<Grid>(&grid[1])?.items {
+            let (Some(id), Some(link)) = (video.permalink_id, video.url) else { continue };
+            if video.livestream_status == Some(1) || !link.starts_with("https://rumble.com/") {
+                continue;
+            }
+            let title = if video.live { format!("🔴 CANLI: {}", video.title) } else { video.title };
+            items.push(Item { id: format!("rumble_{id}"), title, link });
+        }
+    }
+    if !found {
+        bail!("Rumble sayfasında video listesi bulunamadı");
+    }
+    Ok(Parsed { title, items })
+}
+
+/// Rumble kanalının yayınları ve videoları (yayınlar önce: canlı olan en yeni sayılır).
+async fn fetch_rumble(channel_url: &str) -> anyhow::Result<Parsed> {
+    let live = parse_rumble(&fetch_text(&format!("{channel_url}/livestreams")).await?)?;
+    let videos = parse_rumble(&fetch_text(&format!("{channel_url}/videos")).await?)?;
+    let mut items = live.items;
+    items.extend(videos.items.into_iter().filter(|v| !items.iter().any(|l| l.id == v.id)).collect::<Vec<_>>());
+    Ok(Parsed { title: live.title.or(videos.title), items })
+}
+
 /// Akışı indirir. Yönlendirmeler elle izlenir; her adım "herkese açık adres mi" diye denetlenir
 /// (kullanıcının verdiği adres botu iç ağdaki bir servise yönlendiremesin).
 pub async fn fetch(url: &str) -> anyhow::Result<Parsed> {
+    let result = fetch_any(url).await;
+    note_result(url, result.is_ok());
+    result
+}
+
+async fn fetch_any(url: &str) -> anyhow::Result<Parsed> {
+    if url.starts_with("https://rumble.com/") {
+        return fetch_rumble(url).await;
+    }
     if let Some(sub) = extract_reddit_sub(url) {
         if let Ok(parsed) = fetch_reddit_json(&sub).await {
             if !parsed.items.is_empty() {
@@ -452,6 +531,25 @@ pub async fn fetch(url: &str) -> anyhow::Result<Parsed> {
     }
 
     parse(&fetch_text(url).await?)
+}
+
+/// Üst üste okunamayan akışlar (adres → başarısız tur sayısı); Sağlık sayfası bunları gösterir.
+static FAILURES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
+/// Bu kadar tur (5 dk arayla) üst üste okunamayan akış "bozuk" sayılır.
+const FAILING_AFTER: u32 = 3;
+
+fn note_result(url: &str, ok: bool) {
+    let mut failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    if ok {
+        failures.remove(url);
+    } else {
+        *failures.entry(url.to_owned()).or_default() += 1;
+    }
+}
+
+/// Akış son turlarda hep okunamadıysa `true`.
+pub fn is_failing(url: &str) -> bool {
+    FAILURES.lock().unwrap_or_else(|e| e.into_inner()).get(url).is_some_and(|n| *n >= FAILING_AFTER)
 }
 
 /// Akış metnini indirir (aynı güvenlik denetimleriyle).
@@ -859,6 +957,45 @@ mod tests {
     }
 
     #[test]
+    fn resolves_rumble_channels() {
+        assert_eq!(resolve_source(Kind::Rumble, "Bongino"), Ok(("https://rumble.com/c/Bongino".to_owned(), "Bongino".to_owned())));
+        assert_eq!(resolve_source(Kind::Rumble, "https://rumble.com/c/Bongino/videos?e9s=x").map(|r| r.0), Ok("https://rumble.com/c/Bongino".to_owned()));
+        assert_eq!(resolve_source(Kind::Rumble, "https://rumble.com/user/ad_soyad/").map(|r| r.0), Ok("https://rumble.com/user/ad_soyad".to_owned()));
+        assert!(resolve_source(Kind::Rumble, "a b").is_err());
+        assert!(resolve_source(Kind::Rumble, "ad.soyad").is_err());
+    }
+
+    #[test]
+    fn parses_rumble_grid() -> anyhow::Result<()> {
+        let html = r#"<title>Kanal &amp; Adı</title><rum-videos-grid>
+    <script type="application/json">
+        {"items":[{"permalink_id":"v1","title":"Canlı","url":"https://rumble.com/v1-canli.html","live":true,"livestream_status":2},
+                  {"permalink_id":"v2","title":"Yakında","url":"https://rumble.com/v2.html","live":false,"livestream_status":1},
+                  {"permalink_id":"v3","title":"Eski","url":"https://rumble.com/v3.html","live":false,"livestream_status":null},
+                  {"permalink_id":"v4","title":"Dış","url":"https://kotu.com/v4.html"}]}
+    </script></rum-videos-grid>"#;
+        let parsed = parse_rumble(html)?;
+        assert_eq!(parsed.title.as_deref(), Some("Kanal & Adı"));
+        let got: Vec<(&str, &str)> = parsed.items.iter().map(|i| (i.id.as_str(), i.title.as_str())).collect();
+        assert_eq!(got, [("rumble_v1", "🔴 CANLI: Canlı"), ("rumble_v3", "Eski")]);
+        assert!(parse_rumble("<html>bakım</html>").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn counts_consecutive_failures() {
+        let url = "https://ornek.com/ariza-testi.xml";
+        for _ in 0..FAILING_AFTER - 1 {
+            note_result(url, false);
+        }
+        assert!(!is_failing(url));
+        note_result(url, false);
+        assert!(is_failing(url));
+        note_result(url, true);
+        assert!(!is_failing(url));
+    }
+
+    #[test]
     fn extract_social_handles_and_subs() {
         assert_eq!(extract_reddit_sub("https://www.reddit.com/r/rust/new/.rss"), Some("rust".to_owned()));
         assert_eq!(extract_reddit_sub("https://reddit.com/r/turkey"), Some("turkey".to_owned()));
@@ -966,6 +1103,7 @@ mod tests {
             (Kind::Bluesky, "bsky.app"),
             (Kind::Rss, "https://blog.rust-lang.org/feed.xml"),
             (Kind::Podcast, "https://feeds.npr.org/510289/podcast.xml"),
+            (Kind::Rumble, "Bongino"),
         ] {
             let started = std::time::Instant::now();
             match prepare(kind, source, 1, None, None, 1).await {

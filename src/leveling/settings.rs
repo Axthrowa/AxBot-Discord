@@ -41,6 +41,7 @@ impl Announce {
 pub const RATES: [u16; 8] = [25, 50, 75, 100, 150, 200, 250, 300];
 pub const DEFAULT_MESSAGE: &str = "🎉 {kullanıcı} **{seviye}. seviyeye** ulaştı!";
 /// Role göre XP çarpanları (yüzde): 125 = %25 fazla … 300 = 3 kat.
+#[cfg(test)]
 pub const BOOSTS: [u16; 6] = [125, 150, 200, 250, 300, 400];
 pub const MAX_ROLE_BOOSTS: usize = 10;
 

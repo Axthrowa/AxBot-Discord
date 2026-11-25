@@ -59,6 +59,11 @@ pub async fn on_ticket_message(ctx: &serenity::Context, data: &Data, guild_id: G
     // Bilet SSS'si ve sunucunun bilgi bankası birlikte kullanılır; ikisi de boşsa asistan susar.
     let bank = data.settings.get::<super::characters::AiSettings>(&data.db, guild_id).await.ok().and_then(|s| super::characters::relevant_knowledge(&s.knowledge, &question));
     let faq: String = [extras.faq.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned), bank].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    if extras.triage {
+        let (http, ai, channel) = (std::sync::Arc::clone(&ctx.http), std::sync::Arc::clone(&data.ai), msg.channel_id);
+        let question = question.clone();
+        tokio::spawn(async move { triage(&http, &ai, channel, &question).await });
+    }
     if faq.is_empty() {
         return;
     }
@@ -95,6 +100,33 @@ pub async fn on_ticket_message(ctx: &serenity::Context, data: &Data, guild_id: G
         let _ = msg.channel_id.send_message(&http, CreateMessage::new().embed(embed).reference_message(&msg).allowed_mentions(CreateAllowedMentions::new())).await;
         info!(guild = %guild_id, channel = %msg.channel_id, "Bilet asistanı SSS'den cevap verdi");
     });
+}
+
+/// Biletin önceliğini tahmin edip kanala yazar; yüksek / acil biletin adının başına işaret koyar.
+async fn triage(http: &serenity::Http, ai: &super::Ai, channel: ChannelId, question: &str) {
+    use super::build::{parse_priority, TRIAGE_SYSTEM};
+    let Some(Ok(answer)) = super::complete_once(ai, TRIAGE_SYSTEM, question).await else {
+        return;
+    };
+    let Some((priority, summary)) = parse_priority(&answer) else {
+        debug!(answer, "Bilet önceliği anlaşılamadı");
+        return;
+    };
+    let mut text = format!("**Öncelik:** {}", priority.label());
+    if !summary.is_empty() {
+        text.push_str(&format!("\n**Özet:** {summary}"));
+    }
+    let embed = CreateEmbed::new().description(text).colour(serenity::Colour::DARK_GREY).footer(CreateEmbedFooter::new("Yapay zekâ tahmini"));
+    let _ = channel.send_message(http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await;
+    if let Some(badge) = priority.badge() {
+        if let Ok(serenity::Channel::Guild(current)) = channel.to_channel(http).await {
+            if !current.name.starts_with(badge) {
+                let name: String = format!("{badge}-{}", current.name).chars().take(100).collect();
+                let _ = channel.edit(http, serenity::EditChannel::new().name(name)).await;
+            }
+        }
+    }
+    info!(channel = %channel, ?priority, "Bilet önceliği belirlendi");
 }
 
 // ---------------------------------------------------------------- Yapay zekâ moderasyonu

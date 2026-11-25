@@ -791,6 +791,7 @@ pub(super) fn discord_error(e: &serenity::Error) -> String {
         "karantina_kaldir",
         "super::mod_tools::uyarilari_sifirla",
         "super::mod_tools::uyari_cezasi",
+        "super::mod_tools::mesaj_ara",
         "log_kanali"
     ),
     subcommand_required,

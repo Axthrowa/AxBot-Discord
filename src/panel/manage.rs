@@ -7,7 +7,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ChannelId, ChannelType, CreateAllowedMentions, CreateMessage, CreatePoll, CreatePollAnswer, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, field, section, Input, Options};
+use super::plugins::{checkbox, field, message_editor, section, Input, Options, Tabs};
 use crate::antinuke::{self, AntiNukeSettings, Punishment};
 use crate::guild_config::Setting;
 use crate::modmail::{self, ModmailSettings};
@@ -109,7 +109,7 @@ pub async fn tag_fields(state: &WebState, guild_id: GuildId) -> anyhow::Result<(
         + &section(
             "Yeni etiket",
             field("Ad", &text_input("tag_name", "", "kurallar", tags::MAX_NAME), "Boş bırakırsan yeni etiket eklenmez. Aynı ad varsa içeriği değişir.")
-                + &field("İçerik", &big_textarea("tag_content", "", TAG_MAX, 4, "Sohbete !kurallar yazınca gönderilecek metin"), "Etiketler kimseyi etiketlemez."),
+                + &field("İçerik", &message_editor("tag_content", None, "Sohbete !kurallar yazınca gönderilecek metin", TAG_MAX, &[]), "Etiketler kimseyi etiketlemez."),
         );
     Ok((out, !all.is_empty()))
 }
@@ -152,7 +152,8 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
     let items = economy::shop(&state.db, guild_id).await?;
     let richest = economy::leaderboard(&state.db, guild_id, 10).await?;
     let current = economy::load_settings(&state.settings, &state.db, guild_id).await?;
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Para birimi ve banka faizi",
         field(
             "Para biriminin adı ya da simgesi",
@@ -167,7 +168,7 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
             &number_input("eco_cap", if current.interest_cap == 0 { 500 } else { current.interest_cap }, 1, economy::MAX_INTEREST_CAP),
             "Zenginin daha da zenginleşmesini sınırlar.",
         ),
-    );
+    ));
 
     let mut list = String::new();
     if items.is_empty() {
@@ -190,8 +191,8 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
         }
         list.push_str("</table>");
     }
-    out.push_str(&section("Mağaza", list));
-    out.push_str(&section(
+    tabs.add("Mağaza", &section("Mağaza", list));
+    tabs.add("Mağaza", &section(
         "Yeni ürün",
         field("Ad", &text_input("item_name", "", "VIP rolü", ITEM_NAME_MAX), "Boş bırakırsan yeni ürün eklenmez.")
             + &field("Fiyat", &number_input("item_price", 1000, 1, ITEM_PRICE_MAX), "")
@@ -217,11 +218,11 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
         }
         board.push_str("</table>");
     }
-    out.push_str(&section(
+    tabs.add("Sıralama", &section(
         "En zenginler",
         board + "<p class=\"note\">Üyelere para vermek, almak ya da hesabı sıfırlamak için: <code>/ekonomi-yönet</code>. Oyunlar: <code>/ekonomi yazı-tura · slot · blackjack</code>.</p>",
     ));
-    Ok((out, !items.is_empty() || !richest.is_empty()))
+    Ok((tabs.render(), !items.is_empty() || !richest.is_empty()))
 }
 
 pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
@@ -504,7 +505,11 @@ pub async fn giveaway_save(state: &WebState, guild_id: GuildId, input: &Input<'_
 // ---------------------------------------------------------------- Başvuru formları
 
 const FORM_NAME_MAX: usize = 45;
-const QUESTION_MAX: usize = 45;
+/// Satır sınırı; türüne göre asıl sınır `applications::validate_questions` içinde.
+const QUESTION_MAX: usize = 600;
+const FORM_HINT: &str = "Her satıra bir soru (en fazla 10). Öneksiz satır yazılı cevaptır (en fazla 5, her biri 45 karakter). \
+     <code>[seç] Soru | A | B</code> tek seçim, <code>[çoklu] Soru | A | B</code> çoklu seçim, <code>[onay] Metin</code> onay kutusu \
+     (seçim ve onay toplam en fazla 4), <code>[dosya] Soru</code> dosya (en fazla 3; başvurudan sonra DM'den istenir).";
 
 pub async fn application_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let forms = applications::forms(&state.db, guild_id).await?;
@@ -533,7 +538,7 @@ pub async fn application_fields(state: &WebState, guild_id: GuildId, options: &O
         + &section(
             "Yeni form",
             field("Formun adı", &text_input("form_name", "", "Moderatör başvurusu", FORM_NAME_MAX), "Boş bırakırsan yeni form eklenmez.")
-                + &field("Sorular (her satıra bir tane)", &big_textarea("form_questions", "", 300, 5, "Kaç yaşındasın?\nNeden moderatör olmak istiyorsun?"), "En az 1, en fazla 5 soru; her biri en çok 45 karakter (Discord sınırı).")
+                + &field("Sorular (her satıra bir tane)", &big_textarea("form_questions", "", 3000, 8, "Kaç yaşındasın?\n[seç] Saat dilimin | Türkiye | Avrupa | Diğer\n[onay] Kuralları okudum\n[dosya] Ekran görüntüsü"), FORM_HINT)
                 + &field("Başvuruların düşeceği yetkili kanalı", &channel_opt(options, "form_channel", None, "— Seç —"), "")
                 + &field("Kabul edilene verilecek rol", &options.role_select("form_role", None), ""),
         );
@@ -559,10 +564,8 @@ pub async fn application_save(state: &WebState, guild_id: GuildId, input: &Input
         None
     } else {
         let name = required(input, "form_name", FORM_NAME_MAX)?;
-        let questions = lines(input.raw("form_questions"), 5, QUESTION_MAX)?;
-        if questions.is_empty() {
-            return Err("bos");
-        }
+        let questions = lines(input.raw("form_questions"), applications::MAX_QUESTIONS, QUESTION_MAX)?;
+        applications::validate_questions(&questions)?;
         let channel = input.channel("form_channel")?.ok_or("kanal")?;
         let role = input.role("form_role")?;
         if forms.iter().any(|f| f.name.to_lowercase() == name.to_lowercase() && !removed.contains(&f.id)) {
@@ -608,7 +611,7 @@ pub static MODMAIL: Schema = Schema {
             key: "greeting",
             label: "Üyeye ilk mesajında gönderilecek karşılama",
             hint: "",
-            kind: Kind::Text { max: modmail::MAX_GREETING, rows: 3, placeholder: "Boşsa hazır metin kullanılır" },
+            kind: Kind::Text { max: modmail::MAX_GREETING, placeholder: "Boşsa hazır metin kullanılır" },
         },
         Field {
             key: "",
@@ -621,6 +624,7 @@ pub static MODMAIL: Schema = Schema {
     store: store::<ModmailSettings>(),
     enabled_by: Some("channel"),
     extra: None,
+    verify: None,
 };
 
 // ---------------------------------------------------------------- Yıkım koruması
@@ -649,6 +653,18 @@ pub static ANTINUKE: Schema = Schema {
             key: "guard_permissions",
             label: "Güvenilmeyen birinin bir role verdiği yönetici / moderasyon yetkisini ve bir üyeye verdiği yetkili rolü geri al",
             hint: "",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "guard_vanity",
+            label: "Güvenilmeyen biri sunucunun özel URL'sini (vanity) değiştirirse hemen cezalandır",
+            hint: "Discord botların URL'yi geri almasına izin vermez; eski URL'yi elle geri alman için uyarı yazılır.",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "restore_backup",
+            label: "Kanal / rol silme sınırı aşılınca silinenleri son yedekten geri kur",
+            hint: "En son <code>/yedek al</code> yedeği kullanılır; yalnızca eksik kanal ve roller oluşturulur, var olanlara dokunulmaz.",
             kind: Kind::Bool,
         },
         Field {
@@ -681,6 +697,59 @@ pub static ANTINUKE: Schema = Schema {
     store: store::<AntiNukeSettings>(),
     enabled_by: Some("enabled"),
     extra: None,
+    verify: None,
+};
+
+// ---------------------------------------------------------------- Giriş kapısı
+
+fn name_pattern(raw: &str) -> Result<String, &'static str> {
+    let pattern = raw.trim();
+    // Yalnızca yıldızdan oluşan desen herkesi atar.
+    if pattern.chars().all(|c| c == '*') { Err("bos") } else { Ok(pattern.to_owned()) }
+}
+
+pub static GATE: Schema = Schema {
+    title: "Giriş kapısı",
+    fields: &[
+        Field { key: "enabled", label: "Giriş kapısı açık", hint: "", kind: Kind::Bool },
+        Field { key: "no_avatar", label: "Profil fotoğrafı olmayan hesapları at", hint: "Sahte hesapların çoğu varsayılan avatarla gelir.", kind: Kind::Bool },
+        Field {
+            key: "panic",
+            label: "Panik modu: baskın algılanınca ya da yıkım koruması tetiklenince sunucuyu kilitle",
+            hint: "Bütün kanallarda yazma kapanır, 10 dakika boyunca 7 günden yeni hesaplar atılır ve son 10 dakikada girenlerin listesi olay kayıt                    kanalına yazılır. Baskın eşiği “Giriş koruması” sayfasından ayarlanır.",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "patterns",
+            label: "Yasaklı isim desenleri",
+            hint: "",
+            kind: Kind::List {
+                item: &[
+                    Field {
+                        key: "pattern",
+                        label: "Desen",
+                        hint: "",
+                        kind: Kind::Line { max: 50, placeholder: "free nitro", check: Some(name_pattern) },
+                    },
+                    Field {
+                        key: "",
+                        label: "Kullanıcı adı ya da görünen ad bu desene uyan hesap girince atılır. Büyük/küçük harf fark etmez.                                 <code>*</code> herhangi bir metin demektir: <code>*bot</code> “bot” ile bitenler, <code>nitro</code> içinde “nitro” geçenler.",
+                        hint: "",
+                        kind: Kind::Note,
+                    },
+                ],
+                max: crate::gate::MAX_PATTERNS,
+                unique: &["pattern"],
+                replace: false,
+                empty: "Henüz desen yok.",
+                add: "Yeni desen",
+            },
+        },
+    ],
+    store: store::<crate::gate::GateSettings>(),
+    enabled_by: Some("enabled"),
+    extra: None,
+    verify: None,
 };
 
 #[cfg(test)]

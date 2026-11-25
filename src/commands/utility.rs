@@ -12,6 +12,35 @@ use crate::scheduler::Task;
 const MAX_REMINDERS_PER_USER: i64 = 25;
 const MAX_REMINDER: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 3600);
 
+/// Saat dilimini seçer; etkinlik zamanları buna göre okunur (boş bırakırsan şu ankini gösterir).
+#[poise::command(slash_command, rename = "saat-dilimi", category = "Genel", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
+pub async fn saat_dilimi(
+    ctx: Context<'_>,
+    #[rename = "bölge"]
+    #[description = "Ör. Europe/Berlin, America/New_York (yazmaya başla, liste çıkar)"]
+    #[autocomplete = "autocomplete_tz"]
+    #[max_length = 64]
+    zone: Option<String>,
+) -> Result<(), Error> {
+    let db = &ctx.data().db;
+    let user = ctx.author().id.get();
+    let now = serenity::Timestamp::now().unix_timestamp();
+    let clock = |tz: chrono_tz::Tz| crate::tz::to_local(tz, now).map(|t| t.format("%d.%m %H:%M").to_string()).unwrap_or_default();
+    let Some(zone) = zone else {
+        let tz = crate::tz::get(db, user).await;
+        return reply_private(ctx, format!("🕒 Saat dilimin: **{}** (şu an {}). Değiştirmek için `/saat-dilimi bölge:…`", tz.name(), clock(tz))).await;
+    };
+    let Some(tz) = crate::tz::parse(&zone) else {
+        return reply_private(ctx, "Bu saat dilimini tanımadım. Listeden seç (ör. `Europe/Berlin`).").await;
+    };
+    crate::tz::set(db, user, tz).await?;
+    reply_private(ctx, format!("✅ Saat dilimin **{}** oldu (şu an {}). Etkinlik zamanlarını bu saatle yazabilirsin.", tz.name(), clock(tz))).await
+}
+
+async fn autocomplete_tz(_ctx: Context<'_>, partial: &str) -> Vec<String> {
+    crate::tz::suggest(partial)
+}
+
 /// Belirli bir süre sonra sana hatırlatma yapar.
 #[poise::command(slash_command, rename = "hatırlat", category = "Genel")]
 pub async fn hatirlat(
@@ -138,7 +167,7 @@ pub async fn sunucu_bilgi(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Bir kullanıcının profil resmini büyük gösterir.
-#[poise::command(slash_command, rename = "avatar", category = "Genel")]
+#[poise::command(slash_command, rename = "avatar", category = "Genel", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
 pub async fn avatar(
     ctx: Context<'_>,
     #[rename = "kullanıcı"]

@@ -402,3 +402,166 @@ pub async fn uyarilari_sifirla(
 pub async fn kanal(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
+
+// ---------------------------------------------------------------- Mesaj arama
+
+/// Aramada süzülecek ek türü (Discord `has` değeri).
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum SearchHas {
+    #[name = "Bağlantı"]
+    Link,
+    #[name = "Dosya"]
+    File,
+    #[name = "Resim"]
+    Image,
+    #[name = "Video"]
+    Video,
+}
+
+impl SearchHas {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::File => "file",
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+}
+
+const SEARCH_LIMIT: usize = 10;
+
+/// Arama adresinin sorgu parametreleri.
+fn search_query(content: Option<&str>, author: Option<serenity::UserId>, channel: Option<serenity::ChannelId>, has: Option<SearchHas>) -> Vec<(&'static str, String)> {
+    let mut query = vec![("limit", SEARCH_LIMIT.to_string())];
+    if let Some(text) = content.map(str::trim).filter(|t| !t.is_empty()) {
+        query.push(("content", text.to_owned()));
+    }
+    if let Some(user) = author {
+        query.push(("author_id", user.to_string()));
+    }
+    if let Some(channel) = channel {
+        query.push(("channel_id", channel.to_string()));
+    }
+    if let Some(has) = has {
+        query.push(("has", has.key().to_owned()));
+    }
+    query
+}
+
+/// Sunucu mesajlarında arar; sonuçlar yalnızca sana görünür.
+// Göremediğin kanallardaki sonuçlar süzülür (Discord'un Search Guild Messages uç noktası).
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "ara",
+    default_member_permissions = "MANAGE_MESSAGES", required_permissions = "MANAGE_MESSAGES",
+    category = "Moderasyon"
+)]
+pub async fn mesaj_ara(
+    ctx: Context<'_>,
+    #[rename = "kelime"]
+    #[description = "Mesajda geçen kelime ya da ifade"]
+    #[max_length = 200]
+    content: Option<String>,
+    #[rename = "üye"]
+    #[description = "Mesajı yazan"]
+    author: Option<User>,
+    #[rename = "kanal"]
+    #[description = "Yalnızca bu kanalda ara"]
+    channel: Option<serenity::GuildChannel>,
+    #[rename = "içerik"]
+    #[description = "Mesajda bulunması gereken ek"]
+    has: Option<SearchHas>,
+) -> Result<(), Error> {
+    let guild_id = guild_id(ctx)?;
+    if content.as_deref().is_none_or(|c| c.trim().is_empty()) && author.is_none() && has.is_none() {
+        return reply_private(ctx, "Bir kelime, üye ya da içerik türü seç.").await;
+    }
+    ctx.defer_ephemeral().await?;
+    let token = ctx.http().token();
+    let auth = if token.starts_with("Bot ") { token.to_owned() } else { format!("Bot {token}") };
+    let query = search_query(content.as_deref(), author.as_ref().map(|u| u.id), channel.as_ref().map(|c| c.id), has);
+    let response = ctx
+        .data()
+        .http_client
+        .get(format!("https://discord.com/api/v10/guilds/{guild_id}/messages/search"))
+        .header("Authorization", auth)
+        .query(&query)
+        .send()
+        .await?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    if status.as_u16() == 202 {
+        let wait = body.get("retry_after").and_then(serde_json::Value::as_u64).unwrap_or(5).max(2);
+        return reply_private(ctx, format!("⏳ Discord bu sunucunun arama dizinini hazırlıyor; {wait} saniye sonra tekrar dene.")).await;
+    }
+    if !status.is_success() {
+        tracing::warn!(guild = %guild_id, status = %status, "Mesaj araması başarısız");
+        let text = if status.as_u16() == 403 {
+            "❌ Arama yapılamadı: botun 'Mesaj Geçmişini Oku' izni olmalı."
+        } else {
+            "❌ Arama şu an yapılamadı; biraz sonra tekrar dene."
+        };
+        return reply_private(ctx, text).await;
+    }
+
+    // Yetkilinin göremediği kanallardaki mesajlar gösterilmez (konular üst kanalına göre değerlendirilir).
+    let member = ctx.author_member().await;
+    let visible = |channel_id: u64| -> bool {
+        let Some(member) = member.as_deref() else { return false };
+        let Some(guild) = ctx.guild() else { return false };
+        let id = serenity::ChannelId::new(channel_id);
+        let channel = guild.channels.get(&id).or_else(|| {
+            let parent = guild.threads.iter().find(|t| t.id == id)?.parent_id?;
+            guild.channels.get(&parent)
+        });
+        channel.is_some_and(|c| guild.user_permissions_in(c, member).contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY))
+    };
+    let total = body.get("total_results").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let mut lines = Vec::new();
+    let mut hidden = 0;
+    for message in body.get("messages").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|group| group.get(0)) {
+        let field = |key: &str| message.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+        let Ok(channel_id) = field("channel_id").parse::<u64>() else { continue };
+        if !visible(channel_id) {
+            hidden += 1;
+            continue;
+        }
+        let author_id = message.pointer("/author/id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let when = serenity::Timestamp::parse(field("timestamp")).map_or_else(|_| String::new(), |t| format!(" · <t:{}:R>", t.unix_timestamp()));
+        let text: String = field("content").replace('\n', " ").chars().take(150).collect();
+        lines.push(format!(
+            "<#{channel_id}> · <@{author_id}>{when} · [mesaja git](https://discord.com/channels/{guild_id}/{channel_id}/{})\n> {}",
+            field("id"),
+            if text.is_empty() { "_(metin yok, yalnızca ek)_".to_owned() } else { text }
+        ));
+    }
+    let mut description = if lines.is_empty() { "Sonuç yok.".to_owned() } else { lines.join("\n") };
+    if hidden > 0 {
+        description.push_str(&format!("\n\n_{hidden} sonuç göremediğin kanallarda olduğu için gizlendi._"));
+    }
+    let description: String = description.chars().take(4000).collect();
+    let embed = CreateEmbed::new()
+        .title("🔎 Mesaj araması")
+        .description(description)
+        .colour(serenity::Colour::BLURPLE)
+        .footer(CreateEmbedFooter::new(format!("Toplam ~{total} eşleşme · en yeni {SEARCH_LIMIT} tanesi")));
+    ctx.send(CreateReply::default().embed(embed).ephemeral(true).allowed_mentions(serenity::CreateAllowedMentions::new())).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn builds_search_query() {
+        let query = search_query(Some("  reklam "), Some(serenity::UserId::new(5)), None, Some(SearchHas::Link));
+        assert_eq!(
+            query,
+            vec![("limit", "10".to_owned()), ("content", "reklam".to_owned()), ("author_id", "5".to_owned()), ("has", "link".to_owned())]
+        );
+        assert_eq!(search_query(Some(" "), None, Some(serenity::ChannelId::new(9)), None), vec![("limit", "10".to_owned()), ("channel_id", "9".to_owned())]);
+    }
+}

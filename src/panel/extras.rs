@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{self as serenity, ChannelId, CreateMessage, EditMessage, GuildId, MessageId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, section, textarea, Input, Options};
+use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs};
 use crate::customcmd::{self, Command, CustomCommandSettings};
 use crate::embeds::{self, EmbedSettings, SavedEmbed};
 use crate::reaction_roles::{self, Menu, Mode, Pair, ReactionRoleSettings};
@@ -105,7 +105,8 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
         }
         list.push_str("</table><p class=\"note\">Silinen menünün Discord'daki mesajı da silinir.</p>");
     }
-    let mut out = section("Rol menüleri", list);
+    let mut tabs = Tabs::default();
+    tabs.add("Menüler", &section("Rol menüleri", list));
 
     let mut modes = String::from("<select name=\"mode\">");
     for (_, code, label) in Mode::ALL {
@@ -127,11 +128,11 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
         );
     }
     rows.push_str("</table>");
-    out.push_str(&section(
+    tabs.add("Yeni menü", &section(
         "Yeni rol menüsü",
         field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
             + &field("Başlık", &text_input("title", "", "Rollerini seç", 100), "")
-            + &field("Açıklama", &big_textarea("description", "", 500, 3, "İsteğe bağlı"), "")
+            + &field("Açıklama", &message_editor("description", None, "İsteğe bağlı", 500, &[]), "")
             + &field("Tür", &modes, "Emoji tepkileri: üyeler mesajın altındaki emojilere tıklar. Butonlar ve açılır menüde emoji isteğe bağlıdır.")
             + &field("Davranış", &behaviors, "Doğrulama: rol bırakılamaz. Ters: tepki verince rol alınır. Bağlayıcı: menüden bir kez tek rol seçilir. Geçici: rol aşağıdaki süre sonunda alınır.")
             + &field("Geçici rol süresi (dakika)", "<input type=\"number\" name=\"temp_minutes\" value=\"60\" min=\"1\" max=\"43200\">", "Yalnızca Geçici davranışta kullanılır (en fazla 30 gün).")
@@ -141,7 +142,7 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
             + "<p class=\"note\">Sunucu emojisi için <code>&lt;:ad:kimlik&gt;</code> biçimini kullan (Discord'da emojinin önüne \\ yazıp gönderince çıkar). \
                Listede sadece botun verebileceği, yönetim yetkisi içermeyen roller görünür.</p>",
     ));
-    Ok((out, !settings.menus.is_empty()))
+    Ok((tabs.render(), !settings.menus.is_empty()))
 }
 
 /// Formdaki yeni menüyü doğrular (kanal seçilmemişse `None`).
@@ -272,10 +273,10 @@ pub async fn command_fields(state: &WebState, guild_id: GuildId, options: &Optio
         field("Komut adı", &text_input("cmd_name", "", "kurallar", 32), "Sohbette <code>!kurallar</code> yazınca çalışır. Harf, rakam, <code>-</code> ve <code>_</code>; boşluk olmaz.")
             + &field(
                 "Cevap",
-                &big_textarea("cmd_response", "", customcmd::MAX_RESPONSE, 5, "Komut yazılınca gönderilecek metin"),
-                "Değişkenler: <code>{kullanıcı}</code> (etiket), <code>{isim}</code>, <code>{kimlik}</code>, <code>{sunucu}</code>, <code>{kanal}</code>, \
+                &message_editor("cmd_response", None, "Komut yazılınca gönderilecek metin", customcmd::MAX_RESPONSE, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{üye_sayısı}", "{argümanlar}"]),
+                &("Değişkenler: <code>{kullanıcı}</code> (etiket), <code>{isim}</code>, <code>{kimlik}</code>, <code>{sunucu}</code>, <code>{kanal}</code>, \
                  <code>{üye_sayısı}</code>, <code>{argümanlar}</code> (komuttan sonra yazılanlar), <code>{1}</code>…<code>{9}</code> (tek tek kelimeler ya da \
-                 regex grupları), <code>{rastgele:a|b|c}</code> (biri rastgele seçilir).",
+                 regex grupları), <code>{rastgele:a|b|c}</code> (biri rastgele seçilir).<br>".to_owned() + super::plugins::SCRIPT_HINT),
             )
             + &field(
                 "Düzenli ifade (regex, isteğe bağlı)",
@@ -381,7 +382,7 @@ pub async fn timer_fields(state: &WebState, guild_id: GuildId, options: &Options
     out.push_str(&section(
         "Yeni tekrarlı mesaj",
         field("Kanal", &options.channel_select("timer_channel", None), "Boş bırakırsan yeni mesaj oluşturulmaz.")
-            + &field("Mesaj", &textarea("timer_message", None, "Kuralları okumayı unutmayın!"), "Tekrarlı mesajlar kimseyi etiketlemez.")
+            + &field("Mesaj", &message_editor("timer_message", None, "Kuralları okumayı unutmayın!", super::plugins::MESSAGE_MAX, &[]), "Tekrarlı mesajlar kimseyi etiketlemez.")
             + &field(
                 "Sıklık",
                 &format!(
@@ -663,13 +664,13 @@ pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Opti
             + &field("Kutlama saati (Türkiye saati)", &hours, "Mesaj bu saatten sonraki ilk kontrolde gönderilir (kontrol 15 dakikada bir).")
             + &field(
                 "Kutlama mesajı",
-                &big_textarea("message", settings.message.as_deref().unwrap_or_default(), 1500, 3, DEFAULT_MESSAGE),
+                &message_editor("message", settings.message.as_deref(), DEFAULT_MESSAGE, 1500, &["{kullanıcı}"]),
                 "Değişken: <code>{kullanıcı}</code> (bugün doğanların etiketleri). Boşsa hazır mesaj kullanılır.",
             )
             + &checkbox("allow_year", settings.allow_year, "Üyeler doğum yılını da kaydedebilsin (yaşla kutlama)")
             + &field(
                 "Yaşla kutlama mesajı",
-                &big_textarea("age_message", settings.age_message.as_deref().unwrap_or_default(), 1500, 2, DEFAULT_AGE_MESSAGE),
+                &message_editor("age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
                 "Yılını yazmış üyeler için. Değişkenler: <code>{kullanıcı}</code>, <code>{yaş}</code>.",
             )
             + "<p class=\"note\">Üyeler doğum günlerini Discord'da <code>/doğum-günü ayarla</code> ile kaydeder.</p>",
@@ -720,7 +721,7 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
         None => String::new(),
     };
 
-    let mut out = match tickets::stats(&state.db, guild_id, 30).await {
+    let stats = match tickets::stats(&state.db, guild_id, 30).await {
         Ok(stats) if stats.opened > 0 => {
             let time = |secs: Option<f64>| secs.map_or_else(|| "—".to_owned(), tickets::human_secs);
             let mut body = format!(
@@ -750,7 +751,8 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             String::new()
         }
     };
-    out.push_str(&section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Genel",
         field("Biletlerin açılacağı kategori", &Options::select("category", &options.categories, "", category, "— Kategorisiz —"), "")
             + &field(
@@ -764,7 +766,7 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
                 "",
             ),
     ));
-    out.push_str(&section(
+    tabs.add("Mesajlar", &section(
         "Bilet içeriği",
         field(
             "Konular (her satıra bir tane)",
@@ -772,11 +774,11 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Konu yazarsan panelde buton yerine açılır menü çıkar; seçilen konu bilet kanalının adında ve ilk mesajında görünür. En fazla 10 konu.",
         ) + &field(
             "Bilet açılınca gösterilecek mesaj",
-            &big_textarea("intro", extras.intro.as_deref().unwrap_or_default(), 1500, 4, "Boşsa hazır karşılama metni kullanılır"),
+            &message_editor("intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
             "",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "Bilet asistanı (yapay zekâ)",
         field(
             "Sık sorulan sorular",
@@ -785,7 +787,7 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
              Boşsa asistan kapalıdır. Yapay zekâ anahtarı tanımlı olmalı. En fazla 3000 karakter.",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "Kapatılan biletler",
         checkbox("keep_closed", extras.keep_closed, "Kapatılan bileti silme, sakla (destek ekibi yeniden açabilir ya da silebilir)")
             + &field(
@@ -812,9 +814,10 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             )
             + &checkbox("rating", extras.rating, "Kapatılınca bileti açana 1-5 yıldızlı memnuniyet sorusu gönder (puanlar bilet log kanalına düşer)")
             + &checkbox("html_transcript", extras.html_transcript, "Kapatıldığında Discord koyu temalı HTML konuşma kaydı oluştur ve web panelde sakla")
+            + &checkbox("triage", extras.triage, "Yapay zekâ üyenin ilk mesajından önceliği tahmin etsin (düşük / normal / yüksek / acil); yüksek ve acil biletin adına 🟠 / 🔴 eklenir")
             + &rating_note,
     ));
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section(
         "Panel mesajı",
         field(
             "Paneli bu kanala gönder",
@@ -822,7 +825,10 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Üyelerin bilet açtığı mesaj. Konuları değiştirdiysen paneli yeniden gönder (eski mesajı elle silebilirsin). Boş bırakırsan gönderilmez.",
         ) + "<p class=\"note\">Komutlar: <code>/bilet kur · üstlen · devret · ekle · çıkar · kapat · yeniden-aç · sil · paneller</code>.</p>",
     ));
-    Ok((out, settings.is_some()))
+    if !stats.is_empty() {
+        tabs.add("İstatistikler", &stats);
+    }
+    Ok((tabs.render(), settings.is_some()))
 }
 
 pub async fn ticket_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
@@ -847,6 +853,7 @@ pub async fn ticket_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
         rating: input.checked("rating"),
         sla_warn_minutes: if input.raw("sla_warn_minutes").is_empty() { 0 } else { input.number("sla_warn_minutes", 0, 1440)? },
         html_transcript: input.checked("html_transcript"),
+        triage: input.checked("triage"),
     };
     let panel_channel = input.channel("panel_channel")?;
 
@@ -911,13 +918,13 @@ pub async fn feed_fields(state: &WebState, guild_id: GuildId, options: &Options)
             + &field(
                 "Kaynak",
                 &text_input("feed_source", "", "turkey · ad.bsky.social · https://site.com/feed.xml", 400),
-                "Reddit için subreddit adı, Bluesky için tam kullanıcı adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
+                "Reddit için subreddit adı, Bluesky için tam kullanıcı adı, Rumble için kanal adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
             )
             + &field("Duyuru kanalı", &options.channel_select("feed_channel", None), "")
             + &field("Etiketlenecek rol", &Options::select("feed_role", &options.all_roles, "@ ", None, "— Yok —"), "")
             + &field(
                 "Duyuru metni",
-                &big_textarea("feed_message", "", feeds::MAX_MESSAGE_LEN, 3, "Boşsa hazır metin kullanılır"),
+                &message_editor("feed_message", None, "Boşsa hazır metin kullanılır", feeds::MAX_MESSAGE_LEN, &["{başlık}", "{bağlantı}", "{kaynak}"]),
                 "Değişkenler: <code>{başlık}</code>, <code>{bağlantı}</code>, <code>{kaynak}</code>.",
             )
             + "<p class=\"note\">Akışlar 5 dakikada bir kontrol edilir; eklediğin andaki eski paylaşımlar duyurulmaz. \
@@ -1028,7 +1035,8 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
         option("daily", "Günlük — günde bir kez toplu liste", settings.delivery == Delivery::Daily)
     );
 
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Haber kanalı",
         checkbox("enabled", settings.enabled, "Haberler açık")
             + &field("Haber kanalı", &options.channel_select("channel", settings.channel.map(ChannelId::new)), "Yeni haberler buraya otomatik yazılır (10 dakikada bir bakılır).")
@@ -1041,8 +1049,8 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
                 &format!("<input type=\"number\" name=\"max_per_hour\" value=\"{}\" min=\"1\" max=\"{MAX_PER_HOUR}\">", settings.max_per_hour),
                 "Anlık gönderimde kanal haberle dolmasın diye; fazlası atlanır.",
             ),
-    );
-    out.push_str(&section(
+    ));
+    tabs.add("Ayarlar", &section(
         "Dil",
         field("Hangi dillerdeki kaynaklar gelsin", &sources, "Hiçbiri işaretli değilse bütün dillerdeki kaynaklar gelir.")
             + &field(
@@ -1052,7 +1060,7 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
             )
             + &checkbox("ai_details", settings.ai_details, "Haberin ayrıntısını yapay zekâyla özetle (tam görünümde)"),
     ));
-    out.push_str(&section(
+    tabs.add("Süzgeçler", &section(
         "Süzgeçler",
         field(
             "Yalnızca bu kelimeler geçen haberler",
@@ -1065,11 +1073,11 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
         ) + &checkbox("dedupe", settings.dedupe, "Aynı olay birden çok siteden gelirse bir kez paylaş")
             + "<p class=\"note\">Başlığında yetişkin içerik kelimesi geçen haberler her zaman atlanır.</p>",
     ));
-    out.push_str(&section(
+    tabs.add("Süzgeçler", &section(
         "Kategoriler",
         categories + "<p class=\"note\">Hiçbiri işaretli değilse bütün kategoriler gelir.</p>",
     ));
-    out.push_str(&section(
+    tabs.add("Özetler", &section(
         "Haftalık özet",
         checkbox("weekly", settings.weekly, "Her hafta, her kategorinin öne çıkan gelişmelerini özetle")
             + &field("Gün", &days, "")
@@ -1077,7 +1085,7 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
             + "<p class=\"note\">Discord'da <code>/akış haber-özeti</code> ile bu haftanın özeti istendiğinde de görülebilir.</p>",
     ));
     let subscribers = crate::newsprefs::subscriber_count(&state.db, guild_id).await.unwrap_or(0);
-    out.push_str(&section(
+    tabs.add("Özetler", &section(
         "Kişisel haberler",
         field(
             "Tercih panelini bu kanala gönder",
@@ -1087,7 +1095,7 @@ pub async fn news_fields(state: &WebState, guild_id: GuildId, options: &Options)
             "<p class=\"note\">Şu an özelden haber alan üye: <b>{subscribers}</b>. Özelden anlık haberde kişi başına saatte en fazla 6 haber gider;              günlük özet yukarıdaki özet saatinde gönderilir. Özel mesajları kapalı olanın tercihi kendiliğinden kapanır.</p>"
         ),
     ));
-    Ok((out, settings.is_active()))
+    Ok((tabs.render(), settings.is_active()))
 }
 
 /// Anahtar kelime listesi: satır ya da virgülle ayrılır; boşlar ve yinelenenler atılır.

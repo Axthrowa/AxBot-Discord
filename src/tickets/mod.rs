@@ -67,6 +67,8 @@ pub struct TicketExtras {
     /// Kapatılınca HTML formatında koyu temalı görsel transkript üretilir ve web panelde saklanır.
     #[serde(default = "default_html_transcript")]
     pub html_transcript: bool,
+    /// Yapay zekâ üyenin ilk mesajından önceliği (düşük → acil) tahmin eder; yüksek ve acil biletin adına işaret koyar.
+    pub triage: bool,
 }
 
 fn default_html_transcript() -> bool {
@@ -86,6 +88,7 @@ impl Default for TicketExtras {
             rating: false,
             sla_warn_minutes: 0,
             html_transcript: true,
+            triage: false,
         }
     }
 }
@@ -471,7 +474,7 @@ async fn open_inner(
         )
         .await?;
 
-    if extras.faq.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+    if extras.triage || extras.faq.as_deref().is_some_and(|f| !f.trim().is_empty()) {
         crate::ai::assist::expect_question(channel.id, user.id);
     }
     info!(guild = %guild_id, user = %user.id, ticket = number, "Destek bileti açıldı");

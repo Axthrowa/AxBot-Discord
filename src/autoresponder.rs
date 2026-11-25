@@ -109,7 +109,7 @@ impl AutoResponder {
         Ok(rules)
     }
 
-    /// Mesaja uyan ilk kuralın cevabı (`{kullanıcı}` doldurulmuş). Bekleme süresindeyse `None`.
+    /// Mesaja uyan ilk kuralın cevap şablonu (script motoruyla çalıştırılır). Bekleme süresindeyse `None`.
     pub async fn response_for(&self, db: &PgPool, guild_id: GuildId, channel: ChannelId, author: UserId, content: &str) -> anyhow::Result<Option<String>> {
         let rules = self.rules(db, guild_id).await?;
         if rules.is_empty() {
@@ -124,7 +124,8 @@ impl AutoResponder {
             return Ok(None);
         }
         self.last_fired.insert(key, Instant::now());
-        Ok(Some(rule.response.replace("{kullanıcı}", &format!("<@{author}>")).replace("{kullanici}", &format!("<@{author}>"))))
+        let _ = author;
+        Ok(Some(rule.response.clone()))
     }
 
     /// Ekler veya (aynı tetikleyici varsa) günceller; yeni eklendiyse `true`.
@@ -212,7 +213,7 @@ mod live_tests {
         assert!(!ar.set(&db, guild, "sa", "Aleyküm selam, hoş geldin {kullanıcı}!", MatchMode::Word, UserId::new(1)).await?);
         let channel = ChannelId::new(5);
         let reply = ar.response_for(&db, guild, channel, UserId::new(7), "Sa millet").await?;
-        assert_eq!(reply.as_deref(), Some("Aleyküm selam, hoş geldin <@7>!"));
+        assert_eq!(reply.as_deref(), Some("Aleyküm selam, hoş geldin {kullanıcı}!"));
         // Bekleme süresi: hemen tekrar cevap vermez.
         assert_eq!(ar.response_for(&db, guild, channel, UserId::new(7), "sa").await?, None);
         assert_eq!(ar.response_for(&db, guild, ChannelId::new(6), UserId::new(7), "masa").await?, None);

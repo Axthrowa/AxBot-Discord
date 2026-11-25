@@ -6,9 +6,10 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{ChannelId, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, section, Input, Options};
+use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs};
 use crate::autoresponder::{self, MatchMode};
-use crate::community::{self, CommunitySettings, Sticky};
+use super::schema::{self, Field, Kind};
+use crate::community::{self, CommunitySettings};
 use crate::streams::{self, Platform};
 use crate::web::{escape, WebState};
 use crate::youtube;
@@ -21,9 +22,6 @@ fn text_input(name: &str, value: &str, placeholder: &str, max: usize) -> String 
     )
 }
 
-fn big_textarea(name: &str, value: &str, max: usize, rows: u8, placeholder: &str) -> String {
-    format!("<textarea name=\"{name}\" rows=\"{rows}\" maxlength=\"{max}\" placeholder=\"{}\">{}</textarea>", escape(placeholder), escape(value))
-}
 
 fn channel_name(options: &Options, id: u64) -> String {
     options.channels.iter().find(|(known, _)| *known == id).map_or_else(|| "(silinmiş kanal)".to_owned(), |(_, name)| format!("# {name}"))
@@ -47,35 +45,34 @@ fn channel_opt(options: &Options, name: &str, selected: Option<u64>) -> String {
 
 // ---------------------------------------------------------------- Topluluk araçları
 
+static STICKY: Field = Field {
+    key: "sticky",
+    label: "Sabit mesajlar",
+    hint: "",
+    kind: Kind::List {
+        item: &[
+            Field { key: "channel", label: "Kanal", hint: "Boş bırakırsan yeni sabit mesaj eklenmez. Kanalda zaten varsa metni değişir.", kind: Kind::Channel },
+            Field {
+                key: "text",
+                label: "Mesaj",
+                hint: "Kanala her birkaç mesajda bir yeniden gönderilir, eskisi silinir; böylece hep en altta kalır. Kimseyi etiketlemez.",
+                kind: Kind::Text { max: community::MAX_STICKY_LEN, placeholder: "Kuralları okumadan yazmayın!" },
+            },
+        ],
+        max: community::MAX_STICKY,
+        unique: &["channel"],
+        replace: true,
+        empty: "Henüz sabit mesaj yok.",
+        add: "Yeni sabit mesaj",
+    },
+};
+
 pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<CommunitySettings>(&state.db, guild_id).await?;
 
-    let mut list = String::new();
-    if settings.sticky.is_empty() {
-        list.push_str("<p class=\"note\">Henüz sabit mesaj yok.</p>");
-    } else {
-        list.push_str("<table><tr><th>Kanal</th><th>Mesaj</th><th>Sil</th></tr>");
-        for sticky in &settings.sticky {
-            let _ = write!(
-                list,
-                "<tr><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"sticky_del\" value=\"{}\"></td></tr>",
-                escape(&channel_name(options, sticky.channel)),
-                escape(&preview(&sticky.text, 90)),
-                sticky.channel
-            );
-        }
-        list.push_str("</table>");
-    }
-    let mut out = section(
-        "Sabit mesajlar",
-        list + &field("Kanal", &channel_opt(options, "sticky_channel", None), "Boş bırakırsan yeni sabit mesaj eklenmez. Kanalda zaten varsa metni değişir.")
-            + &field(
-                "Mesaj",
-                &big_textarea("sticky_text", "", community::MAX_STICKY_LEN, 3, "Kuralları okumadan yazmayın!"),
-                "Kanala her birkaç mesajda bir yeniden gönderilir, eskisi silinir; böylece hep en altta kalır. Kimseyi etiketlemez.",
-            ),
-    );
-    out.push_str(&section(
+    let mut tabs = Tabs::default();
+    tabs.add("Mesajlar", &schema::list_section(&STICKY, &serde_json::to_value(&settings.sticky)?, options));
+    tabs.add("Oyunlar", &section(
         "Sayma oyunu",
         field(
             "Sayma kanalı",
@@ -83,7 +80,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             "Üyeler sırayla 1, 2, 3… yazar. Yanlış sayı ya da aynı kişinin art arda yazması sayımı sıfırlar; rekor tutulur.",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Oyunlar", &section(
         "Kelime zinciri",
         field(
             "Kelime zinciri kanalı",
@@ -92,7 +89,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
              ğ ile biten kelime kabul edilmez. Kanalı değiştirirsen zincir sıfırlanır. Kelimelerin sözlükte olup olmadığı denetlenmez.",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Kanallar", &section(
         "İtiraflar",
         field("İtiraf kanalı", &channel_opt(options, "confession_channel", settings.confession_channel), "Üyeler <code>/itiraf</code> ile adları görünmeden yazar.")
             + &field(
@@ -102,7 +99,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
                  Boşsa yazar hiçbir yere kaydedilmez.",
             ),
     ));
-    out.push_str(&section(
+    tabs.add("Üyeler", &section(
         "Üyeler",
         checkbox("persist_roles", settings.persist_roles, "Kalıcı roller: sunucudan ayrılıp 30 gün içinde dönen üyeye eski rollerini geri ver")
             + "<p class=\"note\">Yetki içeren, bota ait ya da botun rolünün üstündeki roller geri verilmez.</p>"
@@ -118,7 +115,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             )
             + "<p class=\"note\">AFK: üyeler <code>/afk</code> yazar; ayar gerekmez.</p>",
     ));
-    out.push_str(&section(
+    tabs.add("Kanallar", &section(
         "Klip kanalı (AxT Capture)",
         field(
             "Klip kanalı",
@@ -128,7 +125,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
              Yeni Webhook; adını kendi adın yap (sıralamada bu ad görünür), adresini kopyala ve AxT Capture → Ayarlar → Discord webhook alanına yapıştır. \
              Her üye kendi adıyla ayrı bir webhook oluşturursa sıralamada ayrı sayılır. Discord'a elle yüklenen videolar da üyenin kendi adına sayılır.</p>",
     ));
-    out.push_str(&section(
+    tabs.add("Ödüller", &section(
         "Sezon ödülleri",
         field(
             "Kazananların duyurulacağı kanal",
@@ -140,7 +137,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             "İkinci yarısını, üçüncü çeyreğini alır. 0 = yalnızca duyuru.",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Mesajlar", &section(
         "Takviye (boost) teşekkürü",
         field(
             "Teşekkür kanalı",
@@ -148,7 +145,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             "Bir üye sunucuya takviye yapınca burada teşekkür edilir. Boşsa kapalı.",
         ) + &field(
             "Mesaj",
-            &big_textarea("boost_message", &settings.boost_message, community::MAX_BOOST_MESSAGE, 3, "Boşsa hazır metin: 💖 {kullanıcı} sunucumuza takviye yaptı…"),
+            &message_editor("boost_message", Some(&settings.boost_message), "Boşsa hazır metin: 💖 {kullanıcı} sunucumuza takviye yaptı…", community::MAX_BOOST_MESSAGE, &["{kullanıcı}", "{isim}", "{sunucu}", "{sayı}"]),
             "<code>{kullanıcı}</code> etiket, <code>{isim}</code> ad, <code>{sunucu}</code> sunucu adı, <code>{sayı}</code> toplam takviye sayısı.",
         ) + &field(
             "Ek ödül rolü",
@@ -156,25 +153,11 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             "Discord'un kendi takviyeci rolüne ek olarak verilir (isteğe bağlı). Takviye bitince Discord kendi rolünü alır; bu rol kalır.",
         ),
     ));
-    Ok((out, settings.is_active()))
+    Ok((tabs.render(), settings.is_active()))
 }
 
 pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
     let failed = failed(guild_id, "topluluk ayarı");
-    let removed = input.all("sticky_del").into_iter().map(|raw| raw.parse::<u64>().map_err(|_| "hata")).collect::<Result<Vec<_>, _>>()?;
-    let new_sticky = match input.channel("sticky_channel")? {
-        Some(channel) => {
-            let text = input.raw("sticky_text");
-            if text.is_empty() {
-                return Err("bos");
-            }
-            if text.chars().count() > community::MAX_STICKY_LEN {
-                return Err("metin");
-            }
-            Some(Sticky { channel: channel.get(), text: text.to_owned() })
-        }
-        None => None,
-    };
     let counting_channel = input.channel("counting_channel")?.map(ChannelId::get);
     let word_chain_channel = input.channel("word_chain_channel")?.map(ChannelId::get);
     let confession_channel = input.channel("confession_channel")?.map(ChannelId::get);
@@ -192,14 +175,8 @@ pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'
 
     let current = state.settings.get::<CommunitySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let mut settings = (*current).clone();
-    settings.sticky.retain(|s| !removed.contains(&s.channel));
-    if let Some(sticky) = new_sticky {
-        settings.sticky.retain(|s| s.channel != sticky.channel);
-        if settings.sticky.len() >= community::MAX_STICKY {
-            return Err("limit");
-        }
-        settings.sticky.push(sticky);
-    }
+    let sticky = schema::list_apply(&STICKY, input, &serde_json::to_value(&settings.sticky).map_err(|_| "hata")?)?;
+    settings.sticky = serde_json::from_value(sticky).map_err(|_| "hata")?;
     settings.counting_channel = counting_channel;
     if settings.word_chain_channel != word_chain_channel {
         community::reset_word_chain(&state.redis, guild_id).await;
@@ -350,7 +327,7 @@ pub async fn stream_fields(state: &WebState, guild_id: GuildId, options: &Option
             + &field("Duyuru kanalı", &channel_opt(options, "sub_channel", None), "")
             + &field("Etiketlenecek rol", &Options::select("sub_role", &options.all_roles, "@ ", None, "— Yok —"), "")
             + "<p class=\"note\">YouTube anahtar gerektirmez (5 dakikada bir kontrol). Twitch ve Kick için bot sahibi <code>.env</code> dosyasına \
-               <code>TWITCH_CLIENT_ID</code> / <code>KICK_CLIENT_ID</code> ve gizli anahtarlarını yazmalı. Reddit, Bluesky, RSS ve podcast için \
+               <code>TWITCH_CLIENT_ID</code> / <code>KICK_CLIENT_ID</code> ve gizli anahtarlarını yazmalı. Reddit, Bluesky, Rumble, RSS ve podcast için \
                “Sosyal akışlar” sayfasını kullan.</p>",
     ));
     Ok((out, !videos.is_empty() || !lives.is_empty()))
@@ -459,8 +436,8 @@ pub async fn reply_fields(state: &WebState, guild_id: GuildId) -> anyhow::Result
             + &field("Eşleşme", &modes, "")
             + &field(
                 "Cevap",
-                &big_textarea("reply_text", "", 1500, 3, "Aleyküm selam {kullanıcı}!"),
-                "<code>{kullanıcı}</code> yazanı etiketler. Kanal başına 5 saniyede bir cevap verilir.",
+                &message_editor("reply_text", None, "Aleyküm selam {kullanıcı}!", 1500, &["{kullanıcı}"]),
+                &("<code>{kullanıcı}</code> yazanı etiketler, <code>{isim}</code> adını yazar. Kanal başına 5 saniyede bir cevap verilir.<br>".to_owned() + super::plugins::SCRIPT_HINT),
             ),
     ));
     Ok((out, !rules.is_empty()))
@@ -514,11 +491,58 @@ pub static INVITES: super::schema::Schema = super::schema::Schema {
             hint: "Sunucuya katıldıktan sonra bu dakika içinde ayrılanlar 'sahte/hızlı çıkış' olarak işaretlenir (varsayılan: 10 dakika, 0 = devre dışı).",
             kind: super::schema::Kind::Number { min: 0, max: 1440 },
         },
+        Field {
+            key: "invite_roles",
+            label: "Davetle rol",
+            hint: "",
+            kind: Kind::List {
+                item: &[
+                    Field {
+                        key: "code",
+                        label: "Davet",
+                        hint: "discord.gg/… bağlantısı ya da yalnızca kodu. Boş bırakırsan yeni kayıt eklenmez.",
+                        kind: Kind::Line { max: 64, placeholder: "discord.gg/ornek", check: Some(crate::invites::invite_code) },
+                    },
+                    Field { key: "role", label: "Verilecek rol", hint: "", kind: Kind::Role { give: true } },
+                    Field {
+                        key: "",
+                        label: "Bu davetle sunucuya giren üyeye rol kendiliğinden verilir (otomatik rolle birlikte). Bir davete birden çok rol için \
+                                birden çok satır ekle. Botun <b>Sunucuyu Yönet</b> izni olmalı; yoksa hangi davetin kullanıldığını göremez. \
+                                Sunucunun özel URL'si (vanity) ile gelenler bulunamaz.",
+                        hint: "",
+                        kind: Kind::Note,
+                    },
+                ],
+                max: crate::invites::MAX_INVITE_ROLES,
+                unique: &["code", "role"],
+                replace: false,
+                empty: "Henüz davetle rol yok.",
+                add: "Yeni davetle rol",
+            },
+        },
     ],
     store: super::schema::store::<crate::invites::InviteSettings>(),
     enabled_by: None,
     extra: Some(|state, guild_id, _| Box::pin(invite_extra(state, guild_id))),
+    verify: Some(|state, guild_id, old, new| Box::pin(verify_invites(state, guild_id, old, new))),
 };
+
+/// Yeni eklenen davet kodu sunucunun gerçek davetlerinden biri olmalı (yazım hatası sessizce kaydedilmesin).
+async fn verify_invites(state: &WebState, guild_id: GuildId, old: &serde_json::Value, new: &serde_json::Value) -> Result<(), &'static str> {
+    let codes = |v: &serde_json::Value| -> Vec<String> {
+        v["invite_roles"].as_array().map(|rows| rows.iter().filter_map(|r| r["code"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    let known = codes(old);
+    let added: Vec<String> = codes(new).into_iter().filter(|c| !known.contains(c)).collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let invites = guild_id.invites(&state.http).await.map_err(|e| {
+        warn!(guild = %guild_id, error = %e, "Panel: davetler okunamadı");
+        "davet_izin"
+    })?;
+    if added.iter().all(|code| invites.iter().any(|i| &i.code == code)) { Ok(()) } else { Err("davet") }
+}
 
 /// Davet sayfasında ayarların altındaki sıralama ve açıklama.
 async fn invite_extra(state: &WebState, guild_id: GuildId) -> anyhow::Result<String> {

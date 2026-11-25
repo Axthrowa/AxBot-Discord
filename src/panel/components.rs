@@ -53,7 +53,7 @@ fn picker() -> String {
          \"Sistem\" bilgisayarın açık/koyu tercihini izler.</p></div>"
     )
 }
-use super::plugins::{checkbox, checklist, field, radios, section, Options};
+use super::plugins::{checkbox, checklist, field, message_editor, preview_aside, radios, section, Options, Tabs};
 
 const SWATCHES: &[(&str, &str)] = &[
     ("--bg", "Zemin"),
@@ -86,10 +86,10 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap) -> Html<Str
     };
     let form = section(
         "Form alanları",
-        field("Metin", "<input type=\"text\" value=\"Merhaba {kullanıcı}\">", "Açıklama satırı burada durur.")
-            + &field("Sayı", "<input type=\"number\" value=\"7\" min=\"0\" max=\"30\">", "")
+        field("Metin", "<input type=\"text\" name=\"metin\" value=\"Merhaba {kullanıcı}\">", "Açıklama satırı burada durur.")
+            + &field("Sayı", "<input type=\"number\" name=\"sayi\" value=\"7\" min=\"0\" max=\"30\">", "")
             + &field("Kanal", &Options::select("kanal", &options.channels, "# ", Some(1), "— Kapalı —"), "")
-            + &field("Uzun metin", "<textarea rows=\"3\">Çok satırlı metin</textarea>", "")
+            + &field("Uzun metin", "<textarea name=\"uzun\" rows=\"3\">Çok satırlı metin</textarea>", "")
             + &checkbox("anahtar", true, "Açık anahtar")
             + &checkbox("anahtar2", false, "Kapalı anahtar")
             + &field("Seçenek", &radios("secim", &[("a", "Yetkileri al"), ("b", "At"), ("c", "Yasakla")], "a"), "")
@@ -108,11 +108,37 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap) -> Html<Str
          <span class=\"badge b-off\">KAPALI</span></div>\
          <div class=\"flash ok\" style=\"margin-top:10px\">✓ Ayarlar kaydedildi.</div><div class=\"flash err\">✕ Kanal bu sunucuya ait değil.</div>\
          <div class=\"box warn\" style=\"margin-bottom:8px\">Uyarı kutusu</div><div class=\"box err\">Hata kutusu</div>\
-         <h2>Form</h2><form onsubmit=\"return false\">{form}<div class=\"savebar\"><button>Kaydet</button>\
+         <h2>Form</h2><form>{form}<div class=\"savebar\"><button type=\"button\">Kaydet</button>\
          <a class=\"btn ghost\" href=\"#\">Vazgeç</a></div></form>\
+         <h2>Modül sayfası: sekmeler, mesaj oluşturucu ve önizleme</h2>\
+         <form><div class=\"mgrid\"><div class=\"mform\">{tabs}<div class=\"savebar\"><button type=\"button\">Kaydet</button></div></div>{preview}</div></form>\
          <h2>Tablo</h2><table><tr><th>#</th><th>Üye</th><th>Puan</th></tr>\
          <tr><td>1</td><td>Ayşe</td><td>1.240</td></tr><tr><td>2</td><td>Mehmet</td><td>980</td></tr></table>",
         picker = picker(),
+        tabs = {
+            let mut tabs = Tabs::default();
+            tabs.add(
+                "Mesajlar",
+                &section(
+                    "Hoş geldin mesajı",
+                    field("Kanal", &options.channel_select("ornek_kanal", None), "")
+                        + &field(
+                            "Mesaj",
+                            &message_editor(
+                                "ornek_mesaj",
+                                Some("Hoş geldin {kullanıcı}! **{sunucu}** artık {üye} kişi."),
+                                "Boş: hazır mesaj",
+                                1500,
+                                &["{kullanıcı}", "{isim}", "{sunucu}", "{üye}"],
+                            ),
+                            "",
+                        ),
+                ),
+            );
+            tabs.add("Roller", &section("Rol", field("Rol", &options.role_select("ornek_rol", None), "")));
+            tabs.render()
+        },
+        preview = preview_aside("Ayşe", "Örnek", 128, "AxBot"),
     );
     let html = match super::auth::session(&state, &headers).await {
         Some(session) => layout(&state, &session, Nav::Look, None, Page { title: "Görünüm", body }).await,

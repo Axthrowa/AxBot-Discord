@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use poise::serenity_prelude::{
-    self as serenity, ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage,
-    GuildId, Http,
+    self as serenity, ChannelId, ChannelType, CreateAttachment, CreateEmbed, CreateEmbedFooter,
+    CreateForumPost, CreateMessage, GuildId, Http,
     Mentionable, User, UserId,
 };
 use sqlx::PgPool;
@@ -19,6 +19,8 @@ use crate::moderation::{duration, ModAction};
 
 pub struct ModLog {
     channels: DashMap<GuildId, Option<ChannelId>>,
+    /// Kanal forum mu (forumda her kayıt ayrı gönderi açar). Kanal türü değişmediği için bir kez sorulur.
+    forums: DashMap<ChannelId, bool>,
     /// Hangi moderatör olaylarının yazılacağı (denetim kaydı ayarları).
     settings: crate::settings::PluginSettings,
 }
@@ -45,7 +47,7 @@ pub struct AutoModLog<'a> {
 
 impl ModLog {
     pub fn new(settings: crate::settings::PluginSettings) -> Self {
-        Self { channels: DashMap::new(), settings }
+        Self { channels: DashMap::new(), forums: DashMap::new(), settings }
     }
 
     pub async fn channel(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<ChannelId>> {
@@ -117,7 +119,8 @@ impl ModLog {
             .footer(CreateEmbedFooter::new(format!("Kullanıcı ID: {}", log.target.id)))
             .timestamp(serenity::Timestamp::now());
 
-        self.send(http, db, guild_id, CreateMessage::new().embed(embed)).await;
+        let title = format!("Vaka #{} | {} | {}", log.case_number, log.action.title(), log.target.tag());
+        self.send(http, db, guild_id, &title, CreateMessage::new().embed(embed)).await;
     }
 
     pub async fn automod(&self, http: &Http, db: &PgPool, guild_id: GuildId, log: AutoModLog<'_>) {
@@ -131,7 +134,8 @@ impl ModLog {
             .footer(CreateEmbedFooter::new(format!("Kullanıcı ID: {}", log.author.id)))
             .timestamp(serenity::Timestamp::now());
 
-        self.send(http, db, guild_id, CreateMessage::new().embed(embed)).await;
+        let title = format!("Auto-mod | {}", log.author.tag());
+        self.send(http, db, guild_id, &title, CreateMessage::new().embed(embed)).await;
     }
 
     /// Kapanan destek biletinin özetini ve konuşma kaydını (transcript) gönderir.
@@ -160,16 +164,29 @@ impl ModLog {
         for file in files {
             message = message.add_file(file);
         }
-        self.send(http, db, guild_id, message).await;
+        self.send(http, db, guild_id, "Bilet kapandı", message).await;
     }
 
     /// Bilete verilen memnuniyet puanı (bilet kayıtlarının gittiği kanala).
     pub async fn ticket_rated(&self, http: &Http, db: &PgPool, guild_id: GuildId, embed: CreateEmbed) {
-        self.send(http, db, guild_id, CreateMessage::new().embed(embed)).await;
+        self.send(http, db, guild_id, "Bilet puanı", CreateMessage::new().embed(embed)).await;
+    }
+
+    async fn is_forum(&self, http: &Http, channel: ChannelId) -> bool {
+        if let Some(known) = self.forums.get(&channel) {
+            return *known;
+        }
+        let Ok(serenity::Channel::Guild(c)) = http.get_channel(channel).await else {
+            return false;
+        };
+        let forum = c.kind == ChannelType::Forum;
+        self.forums.insert(channel, forum);
+        forum
     }
 
     /// Log gönderilemezse moderasyon işlemi başarısız sayılmaz; sadece loglanır.
-    async fn send(&self, http: &Http, db: &PgPool, guild_id: GuildId, message: CreateMessage) {
+    /// Kanal forumsa kayıt `title` adlı yeni bir gönderi olarak açılır.
+    async fn send(&self, http: &Http, db: &PgPool, guild_id: GuildId, title: &str, message: CreateMessage) {
         let channel = match self.channel(db, guild_id).await {
             Ok(Some(channel)) => channel,
             Ok(None) => return,
@@ -179,7 +196,13 @@ impl ModLog {
             }
         };
 
-        if let Err(e) = channel.send_message(http, message).await {
+        let sent = if self.is_forum(http, channel).await {
+            let name: String = title.chars().take(100).collect();
+            channel.create_forum_post(http, CreateForumPost::new(name, message)).await.map(|_| ())
+        } else {
+            channel.send_message(http, message).await.map(|_| ())
+        };
+        if let Err(e) = sent {
             warn!(
                 guild = %guild_id,
                 channel = %channel,

@@ -1,11 +1,14 @@
 //! Etkinlik planlama: tarihli bir etkinlik mesajı ve altında Katılıyorum / Belki / Katılmıyorum butonları.
 //!
 //! Etkinlikler `PluginSettings` deposunda durur. Başlamadan 15 dakika önce katılacaklar etiketlenerek
-//! hatırlatılır; etkinlikten 6 saat sonra kayıt silinir (mesaj kalır).
+//! hatırlatılır; etkinlikten 6 saat sonra kayıt silinir (mesaj kalır). Tekrarlanan etkinlik silinmez, bir sonraki
+//! tarihe yeni duyuruyla taşınır. Kontenjan ya da rol slotu doluysa üye bekleme listesine girer; yer açılınca
+//! sıradaki otomatik katılımcı olur. Zaman bulucu anketi (`evtp:`) birkaç tarih arasından oyla seçtirir.
 
 use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveDateTime};
+use chrono_tz::Tz;
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, ChannelId, ComponentInteraction, CreateActionRow, CreateAllowedMentions, CreateButton, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateScheduledEvent, EditMessage, GuildId, MessageId,
@@ -19,9 +22,13 @@ use crate::data::Data;
 use crate::settings::{PluginConfig, PluginSettings};
 
 pub const PREFIX: &str = "evt:";
+pub const POLL_PREFIX: &str = "evtp:";
 pub const MAX_EVENTS: usize = 20;
-/// Türkiye saati (UTC+3, yaz saati uygulaması yok).
-const TURKEY_OFFSET_SECS: i64 = 3 * 3600;
+pub const MAX_POLLS: usize = 10;
+pub const MAX_SLOTS: usize = 5;
+pub const MAX_POLL_OPTIONS: usize = 10;
+/// Anket bu kadar süre sonra kendiliğinden kapanır.
+const POLL_TTL_SECS: i64 = 14 * 86_400;
 const REMIND_BEFORE_SECS: i64 = 15 * 60;
 const FORGET_AFTER_SECS: i64 = 6 * 3600;
 const MAX_AHEAD_SECS: i64 = 366 * 86_400;
@@ -48,12 +55,105 @@ pub struct Event {
     pub reminded: bool,
     /// Discord'un kendi etkinlik listesinde (sunucu adının altındaki "Etkinlikler") açılan kopyası.
     pub discord_event: Option<u64>,
+    pub repeat: Repeat,
+    /// Tekrar tarihleri bu saat diliminde hesaplanır (yaz saatinde de aynı yerel saat).
+    pub tz: String,
+    /// Katılımcı sınırı (0 = sınırsız). Rol slotu varsa kullanılmaz.
+    pub limit: u32,
+    pub waitlist: Vec<u64>,
+    pub slots: Vec<Slot>,
+}
+
+/// Rol slotu: "Tank:2" gibi adlandırılmış, sınırlı yer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Slot {
+    pub name: String,
+    pub max: u32,
+    pub users: Vec<u64>,
+    pub waitlist: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, poise::ChoiceParameter)]
+pub enum Repeat {
+    #[default]
+    #[name = "Tekrarlanmaz"]
+    Never,
+    #[name = "Her gün"]
+    Daily,
+    #[name = "Her hafta"]
+    Weekly,
+    #[name = "İki haftada bir"]
+    Biweekly,
+    #[name = "Her ay"]
+    Monthly,
+}
+
+impl Repeat {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Never => "",
+            Self::Daily => "her gün",
+            Self::Weekly => "her hafta",
+            Self::Biweekly => "iki haftada bir",
+            Self::Monthly => "her ay",
+        }
+    }
+
+    /// iCal `RRULE` değeri.
+    pub fn rrule(self) -> Option<&'static str> {
+        match self {
+            Self::Never => None,
+            Self::Daily => Some("FREQ=DAILY"),
+            Self::Weekly => Some("FREQ=WEEKLY"),
+            Self::Biweekly => Some("FREQ=WEEKLY;INTERVAL=2"),
+            Self::Monthly => Some("FREQ=MONTHLY"),
+        }
+    }
+
+    /// `start`tan sonraki, `now`dan ileri ilk tarih (yerel saat korunur). Tekrarlanmazsa `None`.
+    pub fn next_after(self, start: i64, tz: Tz, now: i64) -> Option<i64> {
+        let step = |local: NaiveDateTime| match self {
+            Self::Never => None,
+            Self::Daily => Some(local + chrono::Duration::days(1)),
+            Self::Weekly => Some(local + chrono::Duration::days(7)),
+            Self::Biweekly => Some(local + chrono::Duration::days(14)),
+            Self::Monthly => local.checked_add_months(chrono::Months::new(1)),
+        };
+        let mut local = crate::tz::to_local(tz, start)?;
+        for _ in 0..1000 {
+            local = step(local)?;
+            // Yaz saatine geçişte o saat yoksa bir saat sonrası.
+            let unix = crate::tz::to_unix(tz, local).or_else(|| crate::tz::to_unix(tz, local + chrono::Duration::hours(1)))?;
+            if unix > now {
+                return Some(unix);
+            }
+        }
+        None
+    }
+}
+
+/// Zaman bulucu anketi: üyeler uyan tarihleri işaretler, düzenleyen en çok oyu alanı etkinliğe çevirir.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimePoll {
+    pub id: u32,
+    pub channel: u64,
+    pub message: u64,
+    pub title: String,
+    pub host: u64,
+    pub options: Vec<i64>,
+    pub votes: Vec<Vec<u64>>,
+    pub created: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventSettings {
     pub events: Vec<Event>,
+    pub polls: Vec<TimePoll>,
+    /// iCal bağlantısının gizli parçası (boşsa bağlantı kapalı).
+    pub ical_token: String,
 }
 
 impl PluginConfig for EventSettings {
@@ -64,6 +164,10 @@ impl EventSettings {
     pub fn next_id(&self) -> u32 {
         self.events.iter().map(|e| e.id).max().unwrap_or(0) + 1
     }
+
+    pub fn next_poll_id(&self) -> u32 {
+        self.polls.iter().map(|p| p.id).max().unwrap_or(0) + 1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,14 +175,16 @@ pub enum Answer {
     Going,
     Maybe,
     Declined,
+    Slot(usize),
 }
 
 impl Answer {
-    fn code(self) -> char {
+    fn code(self) -> String {
         match self {
-            Self::Going => 'g',
-            Self::Maybe => 'm',
-            Self::Declined => 'd',
+            Self::Going => "g".to_owned(),
+            Self::Maybe => "m".to_owned(),
+            Self::Declined => "d".to_owned(),
+            Self::Slot(i) => format!("s{i}"),
         }
     }
 
@@ -87,29 +193,133 @@ impl Answer {
             "g" => Some(Self::Going),
             "m" => Some(Self::Maybe),
             "d" => Some(Self::Declined),
-            _ => None,
+            _ => code.strip_prefix('s')?.parse().ok().filter(|i| *i < MAX_SLOTS).map(Self::Slot),
         }
     }
 }
 
+/// Butona basmanın sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Cevap kaydedildi.
+    Saved,
+    /// Yer yok: bekleme listesine girdi.
+    Waitlisted,
+    /// Aynı butona yeniden bastı: cevabı kalktı.
+    Removed,
+}
+
+/// "Tank:2, Healer:2, DPS:6" → slotlar. Biçim bozuksa `None`.
+pub fn parse_slots(raw: &str) -> Option<Vec<Slot>> {
+    let mut slots: Vec<Slot> = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, max) = part.rsplit_once(':')?;
+        let name: String = name.trim().chars().take(30).collect();
+        let max: u32 = max.trim().parse().ok().filter(|m| (1..=100).contains(m))?;
+        if name.is_empty() || slots.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
+            return None;
+        }
+        slots.push(Slot { name, max, ..Slot::default() });
+    }
+    (1..=MAX_SLOTS).contains(&slots.len()).then_some(slots)
+}
+
 impl Event {
-    /// Üyenin cevabını kaydeder (önceki cevabı silinir). Aynı cevaba yeniden basarsa cevabı kalkar; o zaman `false`.
-    pub fn answer(&mut self, user: u64, answer: Answer) -> bool {
+    /// Üyenin cevabını kaydeder (önceki cevabı silinir). Aynı cevaba yeniden basarsa cevabı kalkar.
+    /// İkinci değer: boşalan yere bekleme listesinden geçen üyeler.
+    pub fn answer(&mut self, user: u64, answer: Answer) -> (Outcome, Vec<u64>) {
+        // Eski düzene ait buton (slot kaldırılmış / eklenmiş): yok sayılır.
+        if matches!(answer, Answer::Slot(i) if i >= self.slots.len()) || (answer == Answer::Going && !self.slots.is_empty()) {
+            return (Outcome::Removed, Vec::new());
+        }
         let had_same = match answer {
-            Answer::Going => self.going.contains(&user),
+            Answer::Going => self.going.contains(&user) || self.waitlist.contains(&user),
             Answer::Maybe => self.maybe.contains(&user),
             Answer::Declined => self.declined.contains(&user),
+            Answer::Slot(i) => self.slots[i].users.contains(&user) || self.slots[i].waitlist.contains(&user),
         };
-        for list in [&mut self.going, &mut self.maybe, &mut self.declined] {
+        for list in [&mut self.going, &mut self.maybe, &mut self.declined, &mut self.waitlist] {
             list.retain(|u| *u != user);
         }
-        if had_same {
-            return false;
+        for slot in &mut self.slots {
+            slot.users.retain(|u| *u != user);
+            slot.waitlist.retain(|u| *u != user);
         }
-        match answer {
-            Answer::Going => self.going.push(user),
-            Answer::Maybe => self.maybe.push(user),
-            Answer::Declined => self.declined.push(user),
+        let outcome = if had_same {
+            Outcome::Removed
+        } else {
+            match answer {
+                Answer::Going if self.limit > 0 && self.going.len() >= self.limit as usize => {
+                    self.waitlist.push(user);
+                    Outcome::Waitlisted
+                }
+                Answer::Going => {
+                    self.going.push(user);
+                    Outcome::Saved
+                }
+                Answer::Maybe => {
+                    self.maybe.push(user);
+                    Outcome::Saved
+                }
+                Answer::Declined => {
+                    self.declined.push(user);
+                    Outcome::Saved
+                }
+                Answer::Slot(i) if self.slots[i].users.len() >= self.slots[i].max as usize => {
+                    self.slots[i].waitlist.push(user);
+                    Outcome::Waitlisted
+                }
+                Answer::Slot(i) => {
+                    self.slots[i].users.push(user);
+                    Outcome::Saved
+                }
+            }
+        };
+        (outcome, self.promote())
+    }
+
+    /// Boş yerlere bekleme listesinin başındakileri alır.
+    fn promote(&mut self) -> Vec<u64> {
+        let mut promoted = Vec::new();
+        while self.limit > 0 && self.going.len() < self.limit as usize && !self.waitlist.is_empty() {
+            let user = self.waitlist.remove(0);
+            self.going.push(user);
+            promoted.push(user);
+        }
+        for slot in &mut self.slots {
+            while slot.users.len() < slot.max as usize && !slot.waitlist.is_empty() {
+                let user = slot.waitlist.remove(0);
+                slot.users.push(user);
+                promoted.push(user);
+            }
+        }
+        promoted
+    }
+
+    /// Katılanlar (slotlar dahil).
+    pub fn attendees(&self) -> Vec<u64> {
+        let mut all = self.going.clone();
+        for slot in &self.slots {
+            all.extend(&slot.users);
+        }
+        all
+    }
+
+    /// Tekrarlanan etkinliği bir sonraki tarihe taşır: cevaplar sıfırlanır, slot adları kalır. Tekrarlanmazsa `false`.
+    pub fn roll_forward(&mut self, now: i64) -> bool {
+        let tz = crate::tz::parse(&self.tz).unwrap_or(crate::tz::DEFAULT);
+        let Some(next) = self.repeat.next_after(self.start, tz, now) else {
+            return false;
+        };
+        self.start = next;
+        self.reminded = false;
+        self.going.clear();
+        self.maybe.clear();
+        self.declined.clear();
+        self.waitlist.clear();
+        for slot in &mut self.slots {
+            slot.users.clear();
+            slot.waitlist.clear();
         }
         true
     }
@@ -125,15 +335,30 @@ impl Event {
             }
         };
         let mut text = format!("🗓️ <t:{0}:F> (<t:{0}:R>)", self.start);
+        if self.repeat != Repeat::Never {
+            text.push_str(&format!("\n🔁 Tekrar: **{}**", self.repeat.text()));
+        }
         if let Some(description) = self.description.as_deref().filter(|d| !d.trim().is_empty()) {
             text.push_str("\n\n");
             text.push_str(description);
         }
-        CreateEmbed::new()
-            .title(format!("📅 {}", self.title))
-            .description(text)
-            .colour(serenity::Colour::from_rgb(88, 101, 242))
-            .field(format!("✅ Katılıyor ({})", self.going.len()), names(&self.going), false)
+        let mut embed = CreateEmbed::new().title(format!("📅 {}", self.title)).description(text).colour(serenity::Colour::from_rgb(88, 101, 242));
+        if self.slots.is_empty() {
+            let count = if self.limit > 0 { format!("{}/{}", self.going.len(), self.limit) } else { self.going.len().to_string() };
+            embed = embed.field(format!("✅ Katılıyor ({count})"), names(&self.going), false);
+            if !self.waitlist.is_empty() {
+                embed = embed.field(format!("⏳ Bekleme listesi ({})", self.waitlist.len()), names(&self.waitlist), false);
+            }
+        } else {
+            for slot in &self.slots {
+                let mut value = names(&slot.users);
+                if !slot.waitlist.is_empty() {
+                    value.push_str(&format!("\n⏳ Sırada: {}", names(&slot.waitlist)));
+                }
+                embed = embed.field(format!("🎯 {} ({}/{})", slot.name, slot.users.len(), slot.max), value, true);
+            }
+        }
+        embed
             .field(format!("🤔 Belki ({})", self.maybe.len()), names(&self.maybe), true)
             .field(format!("❌ Katılmıyor ({})", self.declined.len()), names(&self.declined), true)
             .footer(CreateEmbedFooter::new(format!("Etkinlik #{} · Başlamadan 15 dk önce katılacaklara hatırlatılır", self.id)))
@@ -141,16 +366,19 @@ impl Event {
 
     pub fn buttons(&self) -> Vec<CreateActionRow> {
         let button = |answer: Answer, label: &str, style: ButtonStyle| CreateButton::new(format!("{PREFIX}{}:{}", self.id, answer.code())).label(label).style(style);
-        vec![CreateActionRow::Buttons(vec![
-            button(Answer::Going, "Katılıyorum", ButtonStyle::Success),
-            button(Answer::Maybe, "Belki", ButtonStyle::Secondary),
-            button(Answer::Declined, "Katılmıyorum", ButtonStyle::Danger),
-        ])]
+        let others = [button(Answer::Maybe, "Belki", ButtonStyle::Secondary), button(Answer::Declined, "Katılmıyorum", ButtonStyle::Danger)];
+        if self.slots.is_empty() {
+            let mut row = vec![button(Answer::Going, "Katılıyorum", ButtonStyle::Success)];
+            row.extend(others);
+            return vec![CreateActionRow::Buttons(row)];
+        }
+        let slots = self.slots.iter().enumerate().map(|(i, s)| button(Answer::Slot(i), &s.name, ButtonStyle::Success)).collect();
+        vec![CreateActionRow::Buttons(slots), CreateActionRow::Buttons(others.to_vec())]
     }
 }
 
-/// "25.12.2026 21:30" ya da "25.12 21:30" (Türkiye saati) → Unix saniyesi. `today`: yılsız yazımda kullanılacak tarih.
-pub fn parse_time(raw: &str, today: NaiveDate) -> Option<i64> {
+/// "25.12.2026 21:30" ya da "25.12 21:30" (`tz` saatiyle) → Unix saniyesi. `today`: yılsız yazımda kullanılacak tarih.
+pub fn parse_time(raw: &str, today: NaiveDate, tz: Tz) -> Option<i64> {
     let raw = raw.trim().replace(['/', '-'], ".");
     let local = NaiveDateTime::parse_from_str(&raw, "%d.%m.%Y %H:%M").ok().or_else(|| {
         // Yıl yazılmadıysa: bu yıl; tarih geçmişse gelecek yıl.
@@ -162,7 +390,7 @@ pub fn parse_time(raw: &str, today: NaiveDate) -> Option<i64> {
             NaiveDateTime::parse_from_str(&format!("{raw} {}", today.year() + 1), "%d.%m %H:%M %Y").ok()
         }
     })?;
-    Some(local.and_utc().timestamp() - TURKEY_OFFSET_SECS)
+    crate::tz::to_unix(tz, local)
 }
 
 /// Başlangıç zamanı kabul edilebilir mi? (gelecekte ve en fazla bir yıl sonra)
@@ -170,29 +398,36 @@ pub fn valid_start(start: i64, now: i64) -> bool {
     start > now + 60 && start - now <= MAX_AHEAD_SECS
 }
 
-pub fn turkey_today(now: i64) -> NaiveDate {
-    chrono::DateTime::from_timestamp(now + TURKEY_OFFSET_SECS, 0).map(|d| d.date_naive()).unwrap_or_default()
+/// "25.12 20:00, 26.12 21:00" → zamanlar (sıralı, tekrarsız). Biri okunamaz ya da geçersizse o metin `Err` olur.
+pub fn parse_options(raw: &str, today: NaiveDate, tz: Tz, now: i64) -> Result<Vec<i64>, String> {
+    let mut options = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        match parse_time(part, today, tz).filter(|t| valid_start(*t, now)) {
+            Some(t) => options.push(t),
+            None => return Err(part.chars().take(30).collect()),
+        }
+    }
+    options.sort_unstable();
+    options.dedup();
+    Ok(options)
 }
 
-/// Etkinlik mesajını gönderir ve kaydeder. Hata metni kullanıcıya gösterilir.
-#[allow(clippy::too_many_arguments)]
+/// Etkinlik mesajını gönderir ve kaydeder (`id`, `channel`, `message` burada doldurulur). Hata metni kullanıcıya gösterilir.
 pub async fn create(
     http: &serenity::Http,
     db: &PgPool,
     settings: &PluginSettings,
     guild_id: GuildId,
     channel: ChannelId,
-    host: UserId,
-    title: String,
-    description: Option<String>,
-    start: i64,
+    mut event: Event,
     discord_event: bool,
 ) -> Result<(u32, Option<String>), &'static str> {
     let current = settings.get::<EventSettings>(db, guild_id).await.map_err(|_| "Etkinlikler okunamadı.")?;
     if current.events.len() >= MAX_EVENTS {
         return Err("Aynı anda en fazla 20 etkinlik olabilir; eskilerden iptal et.");
     }
-    let mut event = Event { id: current.next_id(), channel: channel.get(), title, description, start, host: host.get(), ..Event::default() };
+    event.id = current.next_id();
+    event.channel = channel.get();
     // Açıklamadaki etiketler kimseyi bildirmez.
     let message = CreateMessage::new().embed(event.embed()).components(event.buttons()).allowed_mentions(CreateAllowedMentions::new());
     let sent = channel.send_message(http, message).await.map_err(|_| "Etkinlik mesajı gönderilemedi; botun o kanalda mesaj gönderme ve bağlantı yerleştirme izni olmalı.")?;
@@ -261,13 +496,179 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
         interaction.create_response(&ctx.http, reply("Bu etkinlik sona ermiş ya da iptal edilmiş.")).await?;
         return Ok(());
     };
-    event.answer(interaction.user.id.get(), answer);
-    let (embed, buttons) = (event.embed(), event.buttons());
+    let (outcome, promoted) = event.answer(interaction.user.id.get(), answer);
+    let (embed, buttons, title) = (event.embed(), event.buttons(), event.title.clone());
     data.settings.set(&data.db, guild_id, updated).await?;
-    // Mesaj yerinde güncellenir; ayrı bir cevap gönderilmez.
+    // Mesaj yerinde güncellenir; bekleme listesine girene ayrıca yalnızca ona görünen not gider.
     let update = CreateInteractionResponseMessage::new().embed(embed).components(buttons);
     interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update)).await?;
+    if outcome == Outcome::Waitlisted {
+        let note = serenity::CreateInteractionResponseFollowup::new().content("⏳ Yer dolu; bekleme listesine alındın. Yer açılınca otomatik katılımcı olursun.").ephemeral(true);
+        interaction.create_followup(&ctx.http, note).await?;
+    }
+    if !promoted.is_empty() {
+        let users: Vec<UserId> = promoted.iter().map(|u| UserId::new(*u)).collect();
+        let mentions: Vec<String> = users.iter().map(|u| format!("<@{u}>")).collect();
+        let text = format!("🎟️ {}: yer açıldı, **{title}** etkinliğine katılımcı olarak geçtin.", mentions.join(" "));
+        let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new().users(users));
+        if let Err(e) = interaction.channel_id.send_message(&ctx.http, message).await {
+            warn!(guild = %guild_id, error = %e, "Bekleme listesi bildirimi gönderilemedi");
+        }
+    }
     Ok(())
+}
+
+impl TimePoll {
+    pub fn embed(&self) -> CreateEmbed {
+        let lines: Vec<String> = self
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("**{}.** <t:{t}:F> — {} oy", i + 1, self.votes.get(i).map_or(0, Vec::len)))
+            .collect();
+        CreateEmbed::new()
+            .title(format!("🗳️ Zaman seçimi: {}", self.title))
+            .description(format!("Sana uyan bütün zamanları işaretle (saatler senin saat diliminde görünür).\n\n{}", lines.join("\n")))
+            .colour(serenity::Colour::from_rgb(88, 101, 242))
+            .footer(CreateEmbedFooter::new(format!("Anket #{} · Düzenleyen en çok oyu alanı etkinliğe çevirir · 14 gün açık", self.id)))
+    }
+
+    pub fn buttons(&self) -> Vec<CreateActionRow> {
+        let buttons: Vec<CreateButton> = (0..self.options.len())
+            .map(|i| CreateButton::new(format!("{POLL_PREFIX}{}:{i}", self.id)).label((i + 1).to_string()).style(ButtonStyle::Secondary))
+            .collect();
+        let mut rows: Vec<CreateActionRow> = buttons.chunks(5).map(|c| CreateActionRow::Buttons(c.to_vec())).collect();
+        rows.push(CreateActionRow::Buttons(vec![CreateButton::new(format!("{POLL_PREFIX}{}:ok", self.id)).label("📅 Etkinliğe çevir").style(ButtonStyle::Primary)]));
+        rows
+    }
+
+    /// Oyu açar/kapatır. Seçenek yoksa `false`.
+    pub fn toggle(&mut self, option: usize, user: u64) -> bool {
+        self.votes.resize(self.options.len(), Vec::new());
+        let Some(votes) = self.votes.get_mut(option) else { return false };
+        if let Some(position) = votes.iter().position(|u| *u == user) {
+            votes.remove(position);
+        } else {
+            votes.push(user);
+        }
+        true
+    }
+
+    /// En çok oy alan seçenek (eşitlikte en erken); hiç oy yoksa `None`.
+    pub fn winner(&self) -> Option<usize> {
+        let count = |i: usize| self.votes.get(i).map_or(0, Vec::len);
+        let best = (0..self.options.len()).max_by_key(|i| (count(*i), std::cmp::Reverse(*i)))?;
+        (count(best) > 0).then_some(best)
+    }
+}
+
+/// Anketi bu kanala gönderir ve kaydeder.
+pub async fn create_poll(http: &serenity::Http, db: &PgPool, settings: &PluginSettings, guild_id: GuildId, channel: ChannelId, mut poll: TimePoll) -> Result<u32, &'static str> {
+    let current = settings.get::<EventSettings>(db, guild_id).await.map_err(|_| "Anketler okunamadı.")?;
+    if current.polls.len() >= MAX_POLLS {
+        return Err("Aynı anda en fazla 10 zaman anketi olabilir.");
+    }
+    poll.id = current.next_poll_id();
+    poll.channel = channel.get();
+    poll.votes = vec![Vec::new(); poll.options.len()];
+    let message = CreateMessage::new().embed(poll.embed()).components(poll.buttons()).allowed_mentions(CreateAllowedMentions::new());
+    let sent = channel.send_message(http, message).await.map_err(|_| "Anket gönderilemedi; botun bu kanalda mesaj gönderme izni olmalı.")?;
+    poll.message = sent.id.get();
+    let id = poll.id;
+    let mut updated = (*settings.get::<EventSettings>(db, guild_id).await.map_err(|_| "Anket kaydedilemedi.")?).clone();
+    updated.polls.push(poll);
+    settings.set(db, guild_id, updated).await.map_err(|_| "Anket kaydedilemedi.")?;
+    Ok(id)
+}
+
+pub async fn handle_poll(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction) -> anyhow::Result<()> {
+    let private = |text: &str| CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true));
+    let parsed = interaction.data.custom_id.strip_prefix(POLL_PREFIX).and_then(|rest| rest.split_once(':')).and_then(|(id, rest)| Some((id.parse::<u32>().ok()?, rest.to_owned())));
+    let (Some(guild_id), Some((id, action))) = (interaction.guild_id, parsed) else {
+        return Ok(());
+    };
+    let mut updated = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
+    let Some(position) = updated.polls.iter().position(|p| p.id == id) else {
+        interaction.create_response(&ctx.http, private("Bu anket kapanmış.")).await?;
+        return Ok(());
+    };
+    let user = interaction.user.id.get();
+    if action != "ok" {
+        let Ok(option) = action.parse::<usize>() else { return Ok(()) };
+        if !updated.polls[position].toggle(option, user) {
+            return Ok(());
+        }
+        let (embed, buttons) = (updated.polls[position].embed(), updated.polls[position].buttons());
+        data.settings.set(&data.db, guild_id, updated).await?;
+        let update = CreateInteractionResponseMessage::new().embed(embed).components(buttons);
+        interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update)).await?;
+        return Ok(());
+    }
+    let manager = interaction.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| p.manage_events());
+    let poll = updated.polls[position].clone();
+    if poll.host != user && !manager {
+        interaction.create_response(&ctx.http, private("Anketi yalnızca açan kişi ya da etkinlik yöneticileri etkinliğe çevirebilir.")).await?;
+        return Ok(());
+    }
+    let Some(best) = poll.winner() else {
+        interaction.create_response(&ctx.http, private("Henüz kimse oy vermedi.")).await?;
+        return Ok(());
+    };
+    let start = poll.options[best];
+    if !valid_start(start, serenity::Timestamp::now().unix_timestamp()) {
+        interaction.create_response(&ctx.http, private("En çok oyu alan zaman geçmiş; yeni bir anket aç.")).await?;
+        return Ok(());
+    }
+    interaction.defer_ephemeral(&ctx.http).await?;
+    // Kazanan zamana oy verenler doğrudan katılımcı olur.
+    let going = poll.votes.get(best).cloned().unwrap_or_default();
+    let event = Event { title: poll.title.clone(), start, host: poll.host, going, tz: crate::tz::DEFAULT.name().to_owned(), ..Event::default() };
+    let text = match create(&ctx.http, &data.db, &data.settings, guild_id, ChannelId::new(poll.channel.max(1)), event, true).await {
+        Ok((event_id, _)) => {
+            let mut latest = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
+            latest.polls.retain(|p| p.id != id);
+            data.settings.set(&data.db, guild_id, latest).await?;
+            let embed = poll.embed().title(format!("✅ Etkinliğe çevrildi: {}", poll.title)).colour(serenity::Colour::DARK_GREEN);
+            let edit = EditMessage::new().embed(embed).components(Vec::new());
+            if let Err(e) = ChannelId::new(poll.channel.max(1)).edit_message(&ctx.http, MessageId::new(poll.message.max(1)), edit).await {
+                warn!(guild = %guild_id, error = %e, "Anket mesajı güncellenemedi");
+            }
+            format!("✅ Etkinlik #{event_id} oluşturuldu: <t:{start}:F>. Bu zamana oy verenler katılımcı olarak eklendi.")
+        }
+        Err(problem) => format!("❌ {problem}"),
+    };
+    interaction.edit_response(&ctx.http, serenity::EditInteractionResponse::new().content(text)).await?;
+    Ok(())
+}
+
+/// Sonraki tarihe taşınan etkinliğin eski duyurusunu kapatır, yenisini gönderir; Discord kopyası varsa yenisini açar.
+async fn repost(http: &serenity::Http, db: &PgPool, settings: &PluginSettings, guild_id: GuildId, before: &Event) {
+    let channel = ChannelId::new(before.channel.max(1));
+    let closed = EditMessage::new().components(Vec::new());
+    if let Err(e) = channel.edit_message(http, MessageId::new(before.message.max(1)), closed).await {
+        warn!(guild = %guild_id, error = %e, "Eski etkinlik duyurusu kapatılamadı");
+    }
+    let Ok(current) = settings.get::<EventSettings>(db, guild_id).await else { return };
+    let Some(mut event) = current.events.iter().find(|e| e.id == before.id).cloned() else { return };
+    let message = CreateMessage::new().embed(event.embed()).components(event.buttons()).allowed_mentions(CreateAllowedMentions::new());
+    let sent = match channel.send_message(http, message).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            warn!(guild = %guild_id, event = event.id, error = %e, "Tekrarlanan etkinlik duyurusu gönderilemedi");
+            return;
+        }
+    };
+    event.message = sent.id.get();
+    if before.discord_event.is_some() {
+        event.discord_event = create_discord_event(http, guild_id, &event, &sent.link()).await.ok().map(|id| id.get());
+    }
+    let mut updated = (*current).clone();
+    if let Some(slot) = updated.events.iter_mut().find(|e| e.id == event.id) {
+        *slot = event;
+    }
+    if let Err(e) = settings.set(db, guild_id, updated).await {
+        warn!(guild = %guild_id, error = ?e, "Tekrarlanan etkinlik kaydedilemedi");
+    }
 }
 
 /// Hatırlatmaları gönderir ve geçmiş etkinlikleri temizler.
@@ -283,11 +684,23 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                     let Ok(current) = settings.get::<EventSettings>(&db, guild_id).await else { continue };
                     let due = |e: &Event| !e.reminded && e.start > now && e.start - now <= REMIND_BEFORE_SECS;
                     let old = |e: &Event| now - e.start > FORGET_AFTER_SECS;
-                    if !current.events.iter().any(|e| due(e) || old(e)) {
+                    let stale_poll = |p: &TimePoll| now - p.created > POLL_TTL_SECS;
+                    if !current.events.iter().any(|e| due(e) || old(e)) && !current.polls.iter().any(stale_poll) {
                         continue;
                     }
                     let mut updated = (*current).clone();
                     let reminders: Vec<Event> = updated.events.iter().filter(|e| due(e)).cloned().collect();
+                    updated.polls.retain(|p| !stale_poll(p));
+                    // Tekrarlananlar silinmez, sonraki tarihe taşınır (eski duyuru ve kopya aşağıda yenilenir).
+                    let mut rolled: Vec<Event> = Vec::new();
+                    for event in &mut updated.events {
+                        if old(event) {
+                            let before = event.clone();
+                            if event.roll_forward(now) {
+                                rolled.push(before);
+                            }
+                        }
+                    }
                     updated.events.retain(|e| !old(e));
                     for event in &mut updated.events {
                         if due(event) {
@@ -299,8 +712,11 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                         warn!(guild = %guild_id, error = ?e, "Etkinlik durumu kaydedilemedi");
                         continue;
                     }
+                    for before in rolled {
+                        repost(&ctx.http, &db, &settings, guild_id, &before).await;
+                    }
                     for event in reminders {
-                        let users: Vec<UserId> = event.going.iter().take(MAX_PINGS).filter(|u| **u != 0).map(|u| UserId::new(*u)).collect();
+                        let users: Vec<UserId> = event.attendees().iter().take(MAX_PINGS).filter(|u| **u != 0).map(|u| UserId::new(*u)).collect();
                         let mentions: Vec<String> = users.iter().map(|u| format!("<@{u}>")).collect();
                         let text = format!("⏰ **{}** <t:{}:R> başlıyor! {}", event.title, event.start, mentions.join(" "));
                         let message = CreateMessage::new().content(text.chars().take(1900).collect::<String>()).allowed_mentions(CreateAllowedMentions::new().users(users));
@@ -316,6 +732,60 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
     });
 }
 
+/// iCal metninde özel karakterler kaçırılır.
+fn ical_text(text: &str) -> String {
+    text.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\r', "").replace('\n', "\\n")
+}
+
+/// RFC 5545: satırlar 75 baytı geçmez, devamı boşlukla başlayan satıra geçer.
+fn fold(line: &str) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in line.chars() {
+        if used + c.len_utf8() > 75 {
+            out.push_str("\r\n ");
+            used = 1;
+        }
+        out.push(c);
+        used += c.len_utf8();
+    }
+    out.push_str("\r\n");
+    out
+}
+
+fn ical_time(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y%m%dT%H%M%SZ").to_string()).unwrap_or_default()
+}
+
+/// Sunucunun etkinlik takvimi (iCal). Google Takvim, Outlook ve Apple Takvim bu bağlantıya abone olabilir.
+pub fn ical(guild_id: GuildId, guild_name: &str, settings: &EventSettings, now: i64) -> String {
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//AxBot//Etkinlikler//TR".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+        format!("X-WR-CALNAME:{}", ical_text(&format!("{guild_name} etkinlikleri"))),
+    ];
+    for event in &settings.events {
+        lines.push("BEGIN:VEVENT".to_owned());
+        lines.push(format!("UID:axbot-{guild_id}-{}@axbot", event.id));
+        lines.push(format!("DTSTAMP:{}", ical_time(now)));
+        lines.push(format!("DTSTART:{}", ical_time(event.start)));
+        lines.push(format!("DTEND:{}", ical_time(event.start + DISCORD_EVENT_LENGTH_SECS)));
+        lines.push(format!("SUMMARY:{}", ical_text(&event.title)));
+        if let Some(description) = event.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            lines.push(format!("DESCRIPTION:{}", ical_text(description)));
+        }
+        lines.push(format!("URL:https://discord.com/channels/{guild_id}/{}/{}", event.channel, event.message));
+        if let Some(rule) = event.repeat.rrule() {
+            lines.push(format!("RRULE:{rule}"));
+        }
+        lines.push("END:VEVENT".to_owned());
+    }
+    lines.push("END:VCALENDAR".to_owned());
+    lines.iter().map(|l| fold(l)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,20 +794,25 @@ mod tests {
         NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| anyhow::anyhow!("geçersiz tarih"))
     }
 
+    const TR: Tz = crate::tz::DEFAULT;
+
     #[test]
     fn parses_turkish_times() -> anyhow::Result<()> {
         let today = day(2026, 10, 11)?;
         // 25.12.2026 21:30 Türkiye = 18:30 UTC.
         let expected = day(2026, 12, 25)?.and_hms_opt(18, 30, 0).map(|t| t.and_utc().timestamp());
-        assert_eq!(parse_time("25.12.2026 21:30", today), expected);
-        assert_eq!(parse_time(" 25/12/2026 21:30 ", today), expected);
-        assert_eq!(parse_time("25.12 21:30", today), expected);
+        assert_eq!(parse_time("25.12.2026 21:30", today, TR), expected);
+        assert_eq!(parse_time(" 25/12/2026 21:30 ", today, TR), expected);
+        assert_eq!(parse_time("25.12 21:30", today, TR), expected);
         // Yılsız ve tarihi geçmiş: gelecek yıl.
         let next_year = day(2027, 1, 5)?.and_hms_opt(17, 0, 0).map(|t| t.and_utc().timestamp());
-        assert_eq!(parse_time("05.01 20:00", today), next_year);
+        assert_eq!(parse_time("05.01 20:00", today, TR), next_year);
         for bad in ["yarın akşam", "32.01.2027 10:00", "25.12.2026", "25.12.2026 25:00", ""] {
-            assert_eq!(parse_time(bad, today), None, "{bad}");
+            assert_eq!(parse_time(bad, today, TR), None, "{bad}");
         }
+        // Berlin kışın UTC+1: 21:30 → 20:30 UTC.
+        let berlin = day(2026, 12, 25)?.and_hms_opt(20, 30, 0).map(|t| t.and_utc().timestamp());
+        assert_eq!(parse_time("25.12.2026 21:30", today, chrono_tz::Europe::Berlin), berlin);
         Ok(())
     }
 
@@ -352,15 +827,94 @@ mod tests {
     #[test]
     fn one_answer_per_member_and_toggle() {
         let mut event = Event::default();
-        assert!(event.answer(1, Answer::Going));
-        assert!(event.answer(2, Answer::Going));
-        assert!(event.answer(1, Answer::Maybe));
+        assert_eq!(event.answer(1, Answer::Going).0, Outcome::Saved);
+        assert_eq!(event.answer(2, Answer::Going).0, Outcome::Saved);
+        assert_eq!(event.answer(1, Answer::Maybe).0, Outcome::Saved);
         assert_eq!((event.going.clone(), event.maybe.clone()), (vec![2], vec![1]));
         // Aynı butona yeniden basmak cevabı kaldırır.
-        assert!(!event.answer(1, Answer::Maybe));
+        assert_eq!(event.answer(1, Answer::Maybe).0, Outcome::Removed);
         assert!(event.maybe.is_empty());
-        assert!(event.answer(2, Answer::Declined));
+        assert_eq!(event.answer(2, Answer::Declined).0, Outcome::Saved);
         assert_eq!((event.going.len(), event.declined.clone()), (0, vec![2]));
-        assert_eq!(EventSettings { events: vec![Event { id: 4, ..Event::default() }] }.next_id(), 5);
+        assert_eq!(EventSettings { events: vec![Event { id: 4, ..Event::default() }], ..EventSettings::default() }.next_id(), 5);
+        assert_eq!(Answer::from_code(&Answer::Slot(3).code()), Some(Answer::Slot(3)));
+        assert_eq!(Answer::from_code("s9"), None);
+    }
+
+    #[test]
+    fn limit_and_waitlist_promote_in_order() {
+        let mut event = Event { limit: 2, ..Event::default() };
+        event.answer(1, Answer::Going);
+        event.answer(2, Answer::Going);
+        assert_eq!(event.answer(3, Answer::Going), (Outcome::Waitlisted, vec![]));
+        assert_eq!(event.answer(4, Answer::Going).0, Outcome::Waitlisted);
+        // 1 vazgeçer: sıradaki 3 katılımcı olur.
+        assert_eq!(event.answer(1, Answer::Declined), (Outcome::Saved, vec![3]));
+        assert_eq!((event.going.clone(), event.waitlist.clone()), (vec![2, 3], vec![4]));
+        // Bekleyen kendi butonuna yeniden basarsa listeden çıkar.
+        assert_eq!(event.answer(4, Answer::Going).0, Outcome::Removed);
+        assert!(event.waitlist.is_empty());
+    }
+
+    #[test]
+    fn role_slots() {
+        assert_eq!(parse_slots("Tank:1, Şifacı:2").map(|s| s.len()), Some(2));
+        for bad in ["", "Tank", "Tank:0", "Tank:1,tank:2", "a:1,b:1,c:1,d:1,e:1,f:1"] {
+            assert!(parse_slots(bad).is_none(), "{bad}");
+        }
+        let mut event = Event { slots: parse_slots("Tank:1, DPS:2").unwrap_or_default(), ..Event::default() };
+        assert_eq!(event.answer(1, Answer::Slot(0)).0, Outcome::Saved);
+        assert_eq!(event.answer(2, Answer::Slot(0)).0, Outcome::Waitlisted);
+        // Slotlu etkinlikte düz "Katılıyorum" yok sayılır.
+        assert_eq!(event.answer(3, Answer::Going).0, Outcome::Removed);
+        assert_eq!(event.answer(1, Answer::Slot(1)), (Outcome::Saved, vec![2]));
+        assert_eq!(event.attendees(), vec![2, 1]);
+        assert_eq!(event.buttons().len(), 2);
+    }
+
+    #[test]
+    fn repeats_keep_local_time_across_dst() -> anyhow::Result<()> {
+        let berlin = chrono_tz::Europe::Berlin;
+        // 21.03.2027 20:00 Berlin (kış) → bir hafta sonra yaz saati, yine 20:00 yerel.
+        let start = crate::tz::to_unix(berlin, day(2027, 3, 21)?.and_hms_opt(20, 0, 0).unwrap_or_default()).unwrap_or_default();
+        let next = Repeat::Weekly.next_after(start, berlin, start).unwrap_or_default();
+        assert_eq!(crate::tz::to_local(berlin, next).map(|t| t.format("%d.%m %H:%M").to_string()), Some("28.03 20:00".to_owned()));
+        // Birkaç tekrar kaçırılmışsa doğrudan şimdiden sonraki ilk tarihe atlanır.
+        let late = Repeat::Daily.next_after(start, berlin, start + 3 * 86_400 + 60).unwrap_or_default();
+        assert_eq!(late - start, 4 * 86_400);
+        assert_eq!(Repeat::Never.next_after(start, berlin, start), None);
+        let mut event = Event { start, repeat: Repeat::Monthly, tz: "Europe/Berlin".to_owned(), going: vec![1], reminded: true, ..Event::default() };
+        assert!(event.roll_forward(start + 10));
+        assert!(event.going.is_empty() && !event.reminded);
+        Ok(())
+    }
+
+    #[test]
+    fn time_poll_votes_and_winner() {
+        let mut poll = TimePoll { options: vec![100, 200, 300], ..TimePoll::default() };
+        assert_eq!(poll.winner(), None);
+        assert!(poll.toggle(2, 1));
+        assert!(poll.toggle(1, 2));
+        // Eşitlikte en erken seçenek kazanır.
+        assert_eq!(poll.winner(), Some(1));
+        assert!(poll.toggle(2, 3));
+        assert_eq!(poll.winner(), Some(2));
+        assert!(poll.toggle(2, 3));
+        assert!(!poll.toggle(9, 1));
+        assert_eq!(poll.buttons().len(), 2);
+    }
+
+    #[test]
+    fn ical_feed_is_valid_text() {
+        let settings = EventSettings {
+            events: vec![Event { id: 3, title: "Oyun gecesi; herkes, gelsin".to_owned(), start: 1_800_000_000, repeat: Repeat::Weekly, ..Event::default() }],
+            ..EventSettings::default()
+        };
+        let text = ical(GuildId::new(5), "Sunucu", &settings, 1_700_000_000);
+        assert!(text.contains("SUMMARY:Oyun gecesi\\; herkes\\, gelsin\r\n"));
+        assert!(text.contains("RRULE:FREQ=WEEKLY\r\n"));
+        assert!(text.contains("DTSTART:20270115T080000Z\r\n"));
+        assert!(text.lines().all(|l| l.len() <= 75));
+        assert!(fold(&"ş".repeat(60)).lines().all(|l| l.len() <= 75));
     }
 }

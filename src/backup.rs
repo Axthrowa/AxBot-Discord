@@ -1,12 +1,17 @@
 //! Sunucu yedeği: rollerin ve kanalların yapısı (adlar, renkler, izinler, kategoriler, konu, yavaş mod…).
 //!
 //! Geri yükleme YIKICI DEĞİLDİR: hiçbir şeyi silmez ya da değiştirmez; yalnızca yedekte olup sunucuda
-//! (aynı adla) bulunmayan rolleri ve kanalları yeniden oluşturur. Mesajlar, üyeler ve kanala özel
-//! izinler yedeklenmez.
+//! (aynı adla) bulunmayan rolleri ve kanalları yeniden oluşturur. Üyeler yedeklenmez.
+//!
+//! İsteğe bağlı olarak ban listesi ve her metin kanalının son mesajları da yedeklenir. Mesajlar geri
+//! yüklenirken webhook ile, yazanın adı ve avatarıyla gönderilir.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use poise::serenity_prelude::{self as serenity, ChannelId, ChannelType, CreateChannel, EditRole, GuildId, Permissions};
+use poise::serenity_prelude::{
+    self as serenity, ChannelId, ChannelType, CreateAllowedMentions, CreateChannel, CreateWebhook, EditRole, ExecuteWebhook, GetMessages, GuildId, Permissions,
+    UserId, UserPagination,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::warn;
@@ -15,6 +20,10 @@ use crate::db::snowflake;
 
 pub const MAX_BACKUPS: i64 = 5;
 pub const MAX_NAME: usize = 50;
+/// Mesaj yedeği: en fazla bu kadar metin kanalının son `MESSAGES_PER_CHANNEL` mesajı.
+pub const MESSAGE_CHANNELS: usize = 25;
+pub const MESSAGES_PER_CHANNEL: u8 = 20;
+const MAX_BANS: usize = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleSnap {
@@ -56,10 +65,177 @@ pub struct ChannelSnap {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct BanSnap {
+    pub user: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MessageSnap {
+    pub author: u64,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub content: String,
+    pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Snapshot {
     pub guild_name: String,
     pub roles: Vec<RoleSnap>,
     pub channels: Vec<ChannelSnap>,
+    pub bans: Vec<BanSnap>,
+    /// Kanal adı → eskiden yeniye son mesajlar.
+    pub messages: BTreeMap<String, Vec<MessageSnap>>,
+}
+
+impl Snapshot {
+    pub fn message_count(&self) -> usize {
+        self.messages.values().map(Vec::len).sum()
+    }
+}
+
+/// Ban listesini ekler (botun 'Üyeleri Yasakla' izni yoksa boş kalır).
+pub async fn add_bans(http: &serenity::Http, guild_id: GuildId, snapshot: &mut Snapshot) {
+    let mut after: Option<UserId> = None;
+    while snapshot.bans.len() < MAX_BANS {
+        let page = match guild_id.bans(http, after.map(UserPagination::After), Some(u8::MAX)).await {
+            Ok(page) => page,
+            Err(e) => {
+                warn!(guild = %guild_id, error = %e, "Ban listesi yedeklenemedi");
+                return;
+            }
+        };
+        let Some(last) = page.last().map(|b| b.user.id) else { return };
+        let full = page.len() == usize::from(u8::MAX);
+        snapshot.bans.extend(page.into_iter().map(|b| BanSnap { user: b.user.id.get(), reason: b.reason }));
+        if !full {
+            return;
+        }
+        after = Some(last);
+    }
+}
+
+/// Metin kanallarının son mesajlarını ekler (botun okuyamadığı kanallar atlanır).
+pub async fn add_messages(http: &serenity::Http, cache: &serenity::Cache, guild_id: GuildId, snapshot: &mut Snapshot) {
+    let channels: Vec<(ChannelId, String)> = cache
+        .guild(guild_id)
+        .map(|g| {
+            let mut list: Vec<&serenity::GuildChannel> = g.channels.values().filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !is_hidden(c)).collect();
+            list.sort_by_key(|c| c.position);
+            list.into_iter().map(|c| (c.id, c.name.clone())).collect()
+        })
+        .unwrap_or_default();
+    for (channel, name) in channels {
+        if snapshot.messages.len() >= MESSAGE_CHANNELS || snapshot.messages.contains_key(&name) {
+            continue;
+        }
+        let Ok(mut messages) = channel.messages(http, GetMessages::new().limit(MESSAGES_PER_CHANNEL)).await else { continue };
+        messages.reverse();
+        let kept: Vec<MessageSnap> = messages
+            .into_iter()
+            .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
+            .map(|m| MessageSnap {
+                author: m.author.id.get(),
+                name: m.author.global_name.clone().unwrap_or_else(|| m.author.name.clone()),
+                avatar: m.author.avatar_url(),
+                content: m.content,
+                attachments: m.attachments.into_iter().map(|a| a.url).collect(),
+            })
+            .collect();
+        if !kept.is_empty() {
+            snapshot.messages.insert(name, kept);
+        }
+    }
+}
+
+/// Yedekteki ama sunucuda yasaklı olmayan kullanıcıları yeniden yasaklar.
+pub async fn restore_bans(http: &serenity::Http, guild_id: GuildId, snapshot: &Snapshot) -> (usize, usize) {
+    let mut current = Snapshot::default();
+    add_bans(http, guild_id, &mut current).await;
+    let banned: HashSet<u64> = current.bans.iter().map(|b| b.user).collect();
+    let (mut done, mut failed) = (0, 0);
+    for ban in snapshot.bans.iter().filter(|b| b.user != 0 && !banned.contains(&b.user)) {
+        let reason: String = format!("Yedekten: {}", ban.reason.as_deref().unwrap_or("sebep yok")).chars().take(500).collect();
+        match guild_id.ban_with_reason(http, UserId::new(ban.user), 0, &reason).await {
+            Ok(()) => done += 1,
+            Err(e) => {
+                warn!(guild = %guild_id, user = ban.user, error = %e, "Yedekten ban uygulanamadı");
+                failed += 1;
+            }
+        }
+    }
+    (done, failed)
+}
+
+/// Webhook kullanıcı adında "discord" ve "clyde" geçemez; uzunluk 1-80.
+fn webhook_name(name: &str) -> String {
+    let mut clean = name.to_owned();
+    for banned in ["discord", "Discord", "DISCORD", "clyde", "Clyde", "CLYDE"] {
+        clean = clean.replace(banned, "");
+    }
+    let clean: String = clean.trim().chars().take(80).collect();
+    if clean.is_empty() { "Üye".to_owned() } else { clean }
+}
+
+/// Yedekteki mesajları aynı adlı metin kanallarına webhook ile gönderir (çağıran, yalnızca yeni açılan kanalları bırakır). Dönen: (gönderilen, kanal sayısı).
+pub async fn restore_messages(http: &serenity::Http, guild_id: GuildId, snapshot: &Snapshot) -> (usize, usize) {
+    let channels = guild_id.channels(http).await.unwrap_or_default();
+    let (mut sent, mut used) = (0, 0);
+    for (name, messages) in &snapshot.messages {
+        let Some(channel) = channels.values().find(|c| &c.name == name && matches!(c.kind, ChannelType::Text | ChannelType::News)) else { continue };
+        let webhook = match channel.id.create_webhook(http, CreateWebhook::new("AxBot geri yükleme").audit_log_reason("Yedekten mesaj geri yükleme")).await {
+            Ok(webhook) => webhook,
+            Err(e) => {
+                warn!(guild = %guild_id, channel = %name, error = %e, "Geri yükleme webhook'u açılamadı");
+                continue;
+            }
+        };
+        used += 1;
+        for message in messages {
+            let mut content = message.content.clone();
+            for url in &message.attachments {
+                content.push('\n');
+                content.push_str(url);
+            }
+            let content: String = content.chars().take(2000).collect();
+            let mut builder = ExecuteWebhook::new().content(content).username(webhook_name(&message.name)).allowed_mentions(CreateAllowedMentions::new());
+            if let Some(avatar) = &message.avatar {
+                builder = builder.avatar_url(avatar);
+            }
+            if webhook.execute(http, true, builder).await.is_ok() {
+                sent += 1;
+            }
+        }
+        if let Err(e) = webhook.delete(http).await {
+            warn!(guild = %guild_id, error = %e, "Geri yükleme webhook'u silinemedi");
+        }
+    }
+    (sent, used)
+}
+
+/// Kullanıcı verisini silerken: bütün yedeklerden bu kişinin mesajlarını çıkarır. Dönen: güncellenen yedek sayısı.
+pub async fn forget_author(db: &PgPool, user: u64) -> anyhow::Result<u64> {
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, data FROM guild_backups WHERE data LIKE $1")
+        .bind(format!("%\"author\":{user}%"))
+        .fetch_all(db)
+        .await?;
+    let mut changed = 0;
+    for (id, data) in rows {
+        let Ok(mut snapshot) = serde_json::from_str::<Snapshot>(&data) else { continue };
+        let before = snapshot.message_count();
+        for messages in snapshot.messages.values_mut() {
+            messages.retain(|m| m.author != user);
+        }
+        snapshot.messages.retain(|_, m| !m.is_empty());
+        if snapshot.message_count() != before {
+            sqlx::query("UPDATE guild_backups SET data = $1 WHERE id = $2").bind(serde_json::to_string(&snapshot)?).bind(id).execute(db).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 fn kind_code(kind: ChannelType) -> Option<&'static str> {
@@ -143,7 +319,7 @@ pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
         })
         .collect();
     channels.sort_by(|a, b| a.position.cmp(&b.position).then(a.name.cmp(&b.name)));
-    Some(Snapshot { guild_name: guild.name.clone(), roles, channels })
+    Some(Snapshot { guild_name: guild.name.clone(), roles, channels, ..Snapshot::default() })
 }
 
 pub struct Stored {
@@ -152,6 +328,8 @@ pub struct Stored {
     pub created_unix: i64,
     pub roles: usize,
     pub channels: usize,
+    pub bans: usize,
+    pub messages: usize,
 }
 
 /// Elle alınan yedekler (otomatik yedekler kendi sınırıyla ayrı sayılır).
@@ -202,13 +380,14 @@ pub fn spawn_auto(ctx: serenity::Context, db: PgPool, settings: crate::settings:
                     if !auto_due(&current, now) {
                         continue;
                     }
-                    let Some(snapshot) = take(&ctx.cache, guild_id) else { continue };
+                    let Some(mut snapshot) = take(&ctx.cache, guild_id) else { continue };
                     // Önce zaman yazılır: hata olsa bile her saat yeniden denenip yedek yığılmaz.
                     if let Err(e) = settings.set(&db, guild_id, BackupSettings { last_unix: now, ..(*current).clone() }).await {
                         warn!(guild = %guild_id, error = ?e, "Otomatik yedek zamanı kaydedilemedi");
                         continue;
                     }
                     let name = format!("{AUTO_PREFIX} {}", chrono::Utc::now().format("%Y-%m-%d"));
+                    add_bans(&ctx.http, guild_id, &mut snapshot).await;
                     let saved = async {
                         save(&db, guild_id, &name, &snapshot).await?;
                         sqlx::query(
@@ -252,7 +431,7 @@ pub async fn list(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<Stored>>
         .into_iter()
         .map(|(id, name, created_unix, data)| {
             let snapshot: Snapshot = serde_json::from_str(&data).unwrap_or_default();
-            Stored { id, name, created_unix, roles: snapshot.roles.len(), channels: snapshot.channels.len() }
+            Stored { id, name, created_unix, roles: snapshot.roles.len(), channels: snapshot.channels.len(), bans: snapshot.bans.len(), messages: snapshot.message_count() }
         })
         .collect())
 }
@@ -265,6 +444,12 @@ pub async fn load(db: &PgPool, guild_id: GuildId, id: i64) -> anyhow::Result<Opt
         .fetch_optional(db)
         .await?;
     Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+}
+
+/// Numarayla herhangi bir sunucunun yedeği (başka sunucuya kopyalamak için; yetki çağıran yerde denetlenir).
+pub async fn load_any(db: &PgPool, id: i64) -> anyhow::Result<Option<(GuildId, Snapshot)>> {
+    let row: Option<(i64, String)> = sqlx::query_as("SELECT guild_id, data FROM guild_backups WHERE id = $1").bind(id).fetch_optional(db).await?;
+    Ok(row.and_then(|(guild, data)| Some((GuildId::new(u64::try_from(guild).ok().filter(|g| *g != 0)?), serde_json::from_str(&data).ok()?))))
 }
 
 pub async fn delete(db: &PgPool, guild_id: GuildId, id: i64) -> anyhow::Result<bool> {
@@ -596,6 +781,7 @@ mod tests {
                 guild_name: "Gaming Hub".to_owned(),
                 roles: vec![role("Admin"), role("Oyuncu")],
                 channels: vec![channel("genel-sohbet", "text"), channel("ses-odasi", "voice")],
+                ..Snapshot::default()
             },
             settings: Some(serde_json::json!({"leveling": {"rate": 1.5}})),
         };
@@ -622,8 +808,8 @@ mod tests {
 
     #[test]
     fn only_missing_items_are_restored() {
-        let backup = Snapshot { guild_name: "S".to_owned(), roles: vec![role("Üye"), role("VIP")], channels: vec![channel("genel", "text"), channel("genel", "voice"), channel("Sohbet", "category")] };
-        let now = Snapshot { guild_name: "S".to_owned(), roles: vec![role("Üye")], channels: vec![channel("genel", "text")] };
+        let backup = Snapshot { guild_name: "S".to_owned(), roles: vec![role("Üye"), role("VIP")], channels: vec![channel("genel", "text"), channel("genel", "voice"), channel("Sohbet", "category")], ..Snapshot::default() };
+        let now = Snapshot { guild_name: "S".to_owned(), roles: vec![role("Üye")], channels: vec![channel("genel", "text")], ..Snapshot::default() };
         let (roles, channels) = missing(&backup, &now);
         assert_eq!(roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["VIP"]);
         // Aynı adlı ama farklı türdeki kanal eksik sayılır.
@@ -633,12 +819,33 @@ mod tests {
 
     #[test]
     fn snapshots_survive_json_and_old_formats() -> anyhow::Result<()> {
-        let backup = Snapshot { guild_name: "S".to_owned(), roles: vec![role("VIP")], channels: vec![channel("genel", "text")] };
+        let backup = Snapshot { guild_name: "S".to_owned(), roles: vec![role("VIP")], channels: vec![channel("genel", "text")], ..Snapshot::default() };
         assert_eq!(serde_json::from_str::<Snapshot>(&serde_json::to_string(&backup)?)?, backup);
         // Eksik alanlı eski kayıt varsayılanlarla okunur.
         let old: Snapshot = serde_json::from_str(r#"{"channels":[{"name":"a","kind":"text","position":1}]}"#)?;
         assert_eq!(old.channels.first().map(|c| c.slowmode), Some(0));
         Ok(())
+    }
+
+    #[test]
+    fn bans_and_messages_are_optional_in_old_backups() -> anyhow::Result<()> {
+        let old: Snapshot = serde_json::from_str(r#"{"guild_name":"S","roles":[],"channels":[]}"#)?;
+        assert!(old.bans.is_empty() && old.messages.is_empty());
+        let mut full = Snapshot::default();
+        full.bans.push(BanSnap { user: 7, reason: Some("spam".to_owned()) });
+        full.messages.insert("genel".to_owned(), vec![MessageSnap { author: 9, name: "Ali".to_owned(), content: "selam".to_owned(), ..MessageSnap::default() }]);
+        let json = serde_json::to_string(&full)?;
+        // forget_author bu kalıpla arar.
+        assert!(json.contains("\"author\":9"));
+        assert_eq!(serde_json::from_str::<Snapshot>(&json)?.message_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn webhook_names_are_allowed() {
+        assert_eq!(webhook_name("Discord Fan"), "Fan");
+        assert_eq!(webhook_name("clyde"), "Üye");
+        assert_eq!(webhook_name(&"a".repeat(100)).len(), 80);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Data {
     /// Arka plandaki yayın kontrol görevi ile paylaşılır.
     pub streams: Arc<Streams>,
     pub music: Music,
+    /// Yardımcı bot hesabının çaları (`MUSIC_HELPER_TOKEN` doluysa).
+    pub music_helper: Option<Music>,
     pub scheduler: Arc<Scheduler>,
     /// Etiketler (`!ad`); mesaj başına okunduğu için bellekte.
     pub tags: Arc<Tags>,
@@ -66,4 +68,19 @@ pub struct Data {
     pub started_at: Instant,
     #[allow(dead_code)]
     pub event_bus: tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
+}
+
+impl Data {
+    /// Üyenin ses kanalına göre çalar (ana bot ya da yardımcı bot); bkz. `music::use_helper`.
+    pub async fn player(&self, guild_id: poise::serenity_prelude::GuildId, user_channel: Option<poise::serenity_prelude::ChannelId>) -> &Music {
+        let Some(helper) = &self.music_helper else { return &self.music };
+        let main_at = self.music.channel_in(guild_id).await;
+        let helper_at = helper.channel_in(guild_id).await;
+        if crate::music::use_helper(main_at, helper_at, user_channel) { helper } else { &self.music }
+    }
+
+    /// Sunucudaki tüm çalarlar (ana bot önce).
+    pub fn players(&self) -> impl Iterator<Item = &Music> {
+        std::iter::once(&self.music).chain(self.music_helper.as_ref())
+    }
 }

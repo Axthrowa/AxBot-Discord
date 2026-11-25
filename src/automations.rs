@@ -592,21 +592,29 @@ pub fn matches(automation: &Automation, facts: &Facts<'_>) -> bool {
 }
 
 /// Şablon: `{kullanıcı}` (etiket), `{isim}`, `{sunucu}`, `{kanal}`, `{rol}`, `{mesaj}`, `{yayinci}`, `{baslik}`.
+/// Script motoru da kullanılabilir (`{eğer:…}`, `{sayaç:…}`…); bkz. `crate::script`.
 pub fn render(template: &str, user: &User, guild: &str, channel: Option<u64>, role: Option<u64>, content: &str) -> String {
+    let pick = |n: usize| usize::try_from(crate::rand_util::below(n as u64)).unwrap_or(0);
+    crate::script::Script::new(&vars(user, guild, channel, role, content), &[], &pick).render(template)
+}
+
+pub fn vars(user: &User, guild: &str, channel: Option<u64>, role: Option<u64>, content: &str) -> Vec<(&'static str, String)> {
     let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
     let quoted: String = content.chars().take(300).collect();
-    template
-        .replace("{kullanıcı}", &user.id.mention().to_string())
-        .replace("{kullanici}", &user.id.mention().to_string())
-        .replace("{isim}", &name)
-        .replace("{sunucu}", guild)
-        .replace("{kanal}", &channel.map(|c| format!("<#{c}>")).unwrap_or_default())
-        .replace("{rol}", &role.map(|r| format!("<@&{r}>")).unwrap_or_default())
-        .replace("{mesaj}", &quoted)
-        .replace("{yayinci}", &quoted)
-        .replace("{yayıncı}", &quoted)
-        .replace("{baslik}", &quoted)
-        .replace("{başlık}", &quoted)
+    let mention = user.id.mention().to_string();
+    vec![
+        ("kullanıcı", mention.clone()),
+        ("kullanici", mention),
+        ("isim", name),
+        ("sunucu", guild.to_owned()),
+        ("kanal", channel.map(|c| format!("<#{c}>")).unwrap_or_default()),
+        ("rol", role.map(|r| format!("<@&{r}>")).unwrap_or_default()),
+        ("mesaj", quoted.clone()),
+        ("yayinci", quoted.clone()),
+        ("yayıncı", quoted.clone()),
+        ("baslik", quoted.clone()),
+        ("başlık", quoted),
+    ]
 }
 
 /// Yayın bildirimleri için şablon: `{sunucu}`, `{kanal}`, `{yayinci}`, `{platform}`, `{baslik}`.
@@ -895,6 +903,7 @@ async fn execute(
     target: Option<ChannelId>,
 ) {
     let guild = ctx.cache.guild(event.guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    let vars = vars(event.user, &guild, event.facts.channel, event.facts.role, event.facts.content);
     let fill = |template: &str| render(template, event.user, &guild, event.facts.channel, event.facts.role, event.facts.content);
     let failed = |what: &str, e: serenity::Error| {
         debug!(guild = %event.guild_id, automation = automation.id, error = %e, "Otomasyon eylemi başarısız: {what}");
@@ -904,14 +913,14 @@ async fn execute(
         if let Some(channel) = automation.message_channel.or(target.map(ChannelId::get)).or(event.facts.channel).filter(|c| *c != 0) {
             // Üye her zaman etiketlenebilir; rol etiketleri yalnızca kural izin veriyorsa bildirim gönderir.
             let mentions = CreateAllowedMentions::new().users(vec![event.user.id]).all_roles(automation.ping_roles);
-            let message = CreateMessage::new().content(fill(template)).allowed_mentions(mentions);
+            let message = CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await).allowed_mentions(mentions);
             if let Err(e) = ChannelId::new(channel).send_message(&ctx.http, message).await {
                 failed("mesaj", e);
             }
         }
     }
     if let Some(template) = automation.dm.as_deref().filter(|m| !m.trim().is_empty()) {
-        if let Err(e) = event.user.direct_message(ctx, CreateMessage::new().content(fill(template))).await {
+        if let Err(e) = event.user.direct_message(ctx, CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await)).await {
             failed("özel mesaj", e);
         }
     }

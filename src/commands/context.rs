@@ -15,7 +15,7 @@ use crate::error::Error;
 type AppContext<'a> = poise::ApplicationContext<'a, Data, Error>;
 
 /// Mesajı Türkçeye çevirir (yalnızca sen görürsün).
-#[poise::command(context_menu_command = "Çevir (Türkçe)", guild_only, user_cooldown = 10)]
+#[poise::command(context_menu_command = "Çevir (Türkçe)", user_cooldown = 10, install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
 pub async fn cevir_mesaj(ctx: Context<'_>, message: serenity::Message) -> Result<(), Error> {
     let text: String = message.content.trim().chars().take(1500).collect();
     if text.is_empty() {

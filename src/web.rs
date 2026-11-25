@@ -49,6 +49,8 @@ pub fn router(state: WebState) -> Router {
     Router::new()
         .route("/", get(|| async { "AxBot çalışıyor ✅" }))
         .route("/itiraz/{token}", get(show_form).post(submit_form))
+        .route("/dogrula/{token}", get(crate::webverify::show).post(crate::webverify::submit))
+        .route("/takvim/{guild}/{file}", get(calendar))
         .merge(crate::panel::router())
         // En büyük form (moderasyon sayfasındaki 500 kelimelik listeler; Türkçe harfler adres kodlamasında
         // 6 bayta çıkar) için yeterli; daha büyük istekler reddedilir.
@@ -195,6 +197,26 @@ fn server_error(e: &anyhow::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Html(page("Bir sorun oluştu", "<p>Lütfen biraz sonra tekrar dene.</p>"))).into_response()
 }
 
+/// Sunucu etkinliklerinin iCal akışı: `/takvim/<sunucu>/<gizli anahtar>.ics`.
+async fn calendar(State(state): State<WebState>, Path((guild, file)): Path<(u64, String)>) -> Response {
+    let not_found = || (StatusCode::NOT_FOUND, "Takvim bulunamadı").into_response();
+    let (Some(token), Some(guild_id)) = (file.strip_suffix(".ics"), std::num::NonZeroU64::new(guild).map(|g| poise::serenity_prelude::GuildId::new(g.get()))) else {
+        return not_found();
+    };
+    let Ok(settings) = state.settings.get::<crate::rsvp::EventSettings>(&state.db, guild_id).await else {
+        return not_found();
+    };
+    // Sabit süreli karşılaştırma: anahtar tahmin edilemesin.
+    let expected = settings.ical_token.as_bytes();
+    let matches = !expected.is_empty() && expected.len() == token.len() && expected.iter().zip(token.as_bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if !matches {
+        return not_found();
+    }
+    let name = state.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_else(|| "Sunucu".to_owned());
+    let body = crate::rsvp::ical(guild_id, &name, &settings, poise::serenity_prelude::Timestamp::now().unix_timestamp());
+    ([(header::CONTENT_TYPE, "text/calendar; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
 /// HTML'e güvenle yazmak için özel karakterleri kaçışlar.
 pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -209,7 +231,7 @@ fn strip_markdown(text: &str) -> String {
     text.replace("**", "").replace('_', "")
 }
 
-fn page(title: &str, body: &str) -> String {
+pub fn page(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
 <html lang="tr">

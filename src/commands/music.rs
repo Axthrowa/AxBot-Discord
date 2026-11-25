@@ -19,6 +19,12 @@ use crate::music::{format_duration, TrackInfo, MAX_QUEUE};
 
 const QUEUE_PAGE: usize = 10;
 
+/// Üyenin ses kanalındaki (ya da ona atanacak) çalar: ana bot veya yardımcı bot.
+async fn player<'a>(ctx: Context<'a>, guild_id: GuildId) -> &'a crate::music::Music {
+    let user = voice_channel_of(ctx, guild_id, ctx.author().id);
+    ctx.data().player(guild_id, user).await
+}
+
 /// Şarkı çalar veya sıraya ekler (şarkı adı ya da YouTube/Spotify/SoundCloud bağlantısı).
 #[poise::command(slash_command, guild_only, rename = "çal", category = "Müzik")]
 pub async fn cal(
@@ -30,7 +36,7 @@ pub async fn cal(
     query: String,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
 
     let Some(user_channel) = voice_channel_of(ctx, guild_id, ctx.author().id) else {
         return private(ctx, "🔇 Önce bir ses kanalına katıl.").await;
@@ -192,7 +198,7 @@ async fn reply_enqueued(ctx: Context<'_>, guild_id: GuildId, info: &TrackInfo, p
 
 /// Çalan şarkının kartını cevap olarak gönderir ve kaydeder.
 async fn send_card(ctx: Context<'_>, guild_id: GuildId) -> Result<(), Error> {
-    let music = ctx.data().music.clone();
+    let music = player(ctx, guild_id).await.clone();
     let http = Arc::clone(&ctx.serenity_context().http);
     let channel_id = ctx.channel_id();
 
@@ -222,7 +228,7 @@ async fn play_spotify(
     id: &str,
     room: usize,
 ) -> Result<(), Error> {
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let list = match crate::music::extra::spotify(&ctx.data().http_client, &kind, id).await {
         Ok(list) => list,
         Err(e) => {
@@ -295,7 +301,7 @@ async fn play_playlist(
     url: &str,
     room: usize,
 ) -> Result<(), Error> {
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let playlist = match music.playlist(url, ctx.author().id, guild_id, room).await {
         Ok(playlist) => playlist,
         Err(message) => {
@@ -380,7 +386,7 @@ pub async fn durdur(ctx: Context<'_>) -> Result<(), Error> {
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
-    ctx.data().music.stop_and_leave(guild_id).await;
+    player(ctx, guild_id).await.stop_and_leave(guild_id).await;
     ctx.say("⏹️ Müzik durduruldu, kuyruk temizlendi.").await?;
     Ok(())
 }
@@ -391,7 +397,7 @@ pub async fn ayril(ctx: Context<'_>) -> Result<(), Error> {
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
-    ctx.data().music.stop_and_leave(guild_id).await;
+    player(ctx, guild_id).await.stop_and_leave(guild_id).await;
     ctx.say("👋 Ses kanalından ayrıldım.").await?;
     Ok(())
 }
@@ -429,7 +435,7 @@ pub async fn devam(ctx: Context<'_>) -> Result<(), Error> {
 pub async fn simdi(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let lang = crate::i18n::resolve_discord_lang(&ctx);
-    if ctx.data().music.card_state(guild_id).await.is_none() {
+    if player(ctx, guild_id).await.card_state(guild_id).await.is_none() {
         let msg = crate::i18n::t(lang, "music.queue_empty", &[]);
         return private(ctx, &msg).await;
     }
@@ -442,7 +448,7 @@ pub async fn sira(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let lang = crate::i18n::resolve_discord_lang(&ctx);
     let empty_msg = crate::i18n::t(lang, "music.queue_empty", &[]);
-    let Some(call) = ctx.data().music.songbird().get(guild_id) else {
+    let Some(call) = player(ctx, guild_id).await.songbird().get(guild_id) else {
         return private(ctx, &empty_msg).await;
     };
     let handles = call.lock().await.queue().current_queue();
@@ -450,7 +456,7 @@ pub async fn sira(ctx: Context<'_>) -> Result<(), Error> {
         return private(ctx, &empty_msg).await;
     }
 
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let infos: Vec<TrackInfo> = handles
         .iter()
         .filter_map(|h| music.track_info(h.uuid()))
@@ -500,15 +506,15 @@ pub async fn ses(
     };
     let data = ctx.data();
     let Some(lvl) = level else {
-        let current = (data.music.volume_of(guild_id) * 100.0).round() as u16;
+        let current = (player(ctx, guild_id).await.volume_of(guild_id) * 100.0).round() as u16;
         let def = data.music.settings(guild_id).default_volume;
         return private(ctx, &format!("🔊 Şu anki ses seviyesi: **%{current}** (Sunucu varsayılanı: %{def})")).await;
     };
 
     let volume = f32::from(lvl) / 100.0;
     // Çalan ve sıradaki tüm şarkılara uygulanır; kart da hemen güncellenir.
-    data.music.apply_volume(guild_id, volume).await;
-    data.music.refresh_card_now(&ctx.serenity_context().http, guild_id).await;
+    player(ctx, guild_id).await.apply_volume(guild_id, volume).await;
+    player(ctx, guild_id).await.refresh_card_now(&ctx.serenity_context().http, guild_id).await;
 
     if varsayilan.unwrap_or(false) {
         let mut settings = data.music.settings(guild_id);
@@ -663,7 +669,7 @@ async fn m_radyo(
     let Some(user_channel) = voice_channel_of(ctx, guild_id, ctx.author().id) else {
         return private(ctx, "🔇 Önce bir ses kanalına katıl.").await;
     };
-    if let Some(call) = ctx.data().music.songbird().get(guild_id) {
+    if let Some(call) = player(ctx, guild_id).await.songbird().get(guild_id) {
         let handler = call.lock().await;
         let bot_channel = handler.current_channel().map(|c| ChannelId::new(c.0.get()));
         if bot_channel.is_some_and(|c| c != user_channel) && !handler.queue().is_empty() {
@@ -672,9 +678,8 @@ async fn m_radyo(
     }
     ctx.defer().await?;
     let station = choice.station();
-    let result = ctx
-        .data()
-        .music
+    let result = player(ctx, guild_id)
+        .await
         .play_radio(
             Arc::clone(&ctx.serenity_context().http),
             guild_id,
@@ -702,7 +707,7 @@ async fn m_sozler(
     query: Option<String>,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let query = match query {
         Some(q) => q,
         None => {
@@ -798,7 +803,7 @@ async fn m_filtre(
     let Some((guild_id, _call)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
-    ctx.data().music.set_filter(guild_id, filter);
+    player(ctx, guild_id).await.set_filter(guild_id, filter);
     let text = if filter == crate::music::filters::Filter::Off {
         "🎚️ Filtre kapatıldı; sıradaki şarkı normal çalacak.".to_owned()
     } else {
@@ -822,13 +827,13 @@ async fn m_sar(
     let Some(current) = call.lock().await.queue().current() else {
         return private(ctx, "Şu an çalan bir şarkı yok.").await;
     };
-    let offset = ctx.data().music.position_offset_of(guild_id);
+    let offset = player(ctx, guild_id).await.position_offset_of(guild_id);
     let cur_pos = current.get_info().await.ok().map(|s| s.position + offset);
     let target = match crate::music::extra::parse_seek_timestamp(&position, cur_pos) {
         Ok(t) => t,
         Err(msg) => return private(ctx, &format!("❌ {msg}")).await,
     };
-    let info = ctx.data().music.track_info(current.uuid());
+    let info = player(ctx, guild_id).await.track_info(current.uuid());
     match info.as_ref().and_then(|i| i.duration) {
         None => return private(ctx, "Bu yayın/şarkı sarılamıyor.").await,
         Some(total) if target >= total => {
@@ -837,10 +842,10 @@ async fn m_sar(
         Some(_) => {}
     }
     ctx.defer().await?;
-    match ctx.data().music.seek_to(&ctx.serenity_context().http, guild_id, target).await {
+    match player(ctx, guild_id).await.seek_to(&ctx.serenity_context().http, guild_id, target).await {
         Ok(()) => {
             ctx.say(format!("⏩ **{}** konumuna sarıldı.", format_duration(target))).await?;
-            ctx.data().music.refresh_card_now(&ctx.serenity_context().http, guild_id).await;
+            player(ctx, guild_id).await.refresh_card_now(&ctx.serenity_context().http, guild_id).await;
         }
         Err(e) => {
             tracing::warn!(guild = %guild_id, error = %e, "Sarılamadı");
@@ -862,7 +867,7 @@ async fn m_sil(
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
-    match ctx.data().music.remove_at(guild_id, usize::try_from(index)?).await {
+    match player(ctx, guild_id).await.remove_at(guild_id, usize::try_from(index)?).await {
         Some(info) => {
             ctx.say(format!("🗑️ Kuyruktan çıkarıldı: **{}**", info.title)).await?;
         }
@@ -887,7 +892,7 @@ async fn m_tasi(
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
-    match ctx.data().music.move_track(guild_id, usize::try_from(from)?, usize::try_from(to)?).await {
+    match player(ctx, guild_id).await.move_track(guild_id, usize::try_from(from)?, usize::try_from(to)?).await {
         Some(title) => {
             ctx.say(format!("↕️ **{title}** artık {to}. sırada.")).await?;
         }
@@ -916,7 +921,7 @@ fn voice_channel_of(ctx: Context<'_>, guild_id: GuildId, user: serenity::UserId)
 /// değilse kullanıcıya açıklama yazıp `None` döner.
 async fn same_channel_call(ctx: Context<'_>) -> Result<Option<(GuildId, Arc<Mutex<Call>>)>, Error> {
     let guild_id = guild_id(ctx)?;
-    let Some(call) = ctx.data().music.songbird().get(guild_id) else {
+    let Some(call) = player(ctx, guild_id).await.songbird().get(guild_id) else {
         private(ctx, "Şu an bir ses kanalında değilim.").await?;
         return Ok(None);
     };
@@ -944,8 +949,8 @@ async fn same_channel_call(ctx: Context<'_>) -> Result<Option<(GuildId, Arc<Mute
 /// DJ rolü ayarlıysa: rolü olanlar, sunucuyu yönetenler, şarkıyı ekleyen ve kanalda botla baş başa kalan üye müziği yönetebilir.
 async fn dj_allowed(ctx: Context<'_>, guild_id: GuildId, channel: ChannelId) -> bool {
     let author = ctx.author().id;
-    let requester = ctx.data().music.card_state(guild_id).await.map(|(t, _)| t.requester);
-    ctx.data().music.can_manage(
+    let requester = player(ctx, guild_id).await.card_state(guild_id).await.map(|(t, _)| t.requester);
+    player(ctx, guild_id).await.can_manage(
         &ctx.serenity_context().cache,
         guild_id,
         author,
@@ -983,7 +988,7 @@ async fn m_soyle(ctx: Context<'_>, #[description = "Okunacak metin (en fazla 200
         announce: false,
         spotify_url: None,
     };
-    match data.music.enqueue(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), input, info).await {
+    match player(ctx, guild_id).await.enqueue(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), input, info).await {
         Ok(enqueued) if enqueued.position == 0 => private(ctx, "🗣️ Okunuyor.").await,
         Ok(enqueued) => private(ctx, &format!("🗣️ Sıraya eklendi ({}. sırada); çalan şarkılardan sonra okunacak.", enqueued.position)).await,
         Err(e) => {
@@ -1033,11 +1038,11 @@ async fn m_liste_kaydet(ctx: Context<'_>, #[description = "Listenin adı"] #[max
     let Some(name) = playlists::normalize_name(&ad) else {
         return private(ctx, "Liste adı 1-40 karakter olmalı.").await;
     };
-    let Some(call) = ctx.data().music.songbird().get(guild_id) else {
+    let Some(call) = player(ctx, guild_id).await.songbird().get(guild_id) else {
         return private(ctx, "Kaydedilecek bir sıra yok; önce `/çal` ile şarkı ekle.").await;
     };
     let handles = call.lock().await.queue().current_queue();
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let tracks: Vec<SavedTrack> = handles.iter().filter_map(|h| music.track_info(h.uuid())).take(playlists::MAX_TRACKS).map(|i| SavedTrack { title: i.title, url: i.url }).collect();
     if tracks.is_empty() {
         return private(ctx, "Kaydedilecek bir sıra yok; önce `/çal` ile şarkı ekle.").await;
@@ -1066,7 +1071,7 @@ async fn m_liste_cal(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
         return private(ctx, "Bu adda bir listen yok. `/müzik listelerim` ile bakabilirsin.").await;
     };
     ctx.defer().await?;
-    let music = &ctx.data().music;
+    let music = player(ctx, guild_id).await;
     let count = tracks.len();
     let items = music.saved_inputs(tracks, ctx.author().id, guild_id);
     if let Err(e) = music.enqueue_many(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), items).await {
@@ -1099,8 +1104,8 @@ async fn m_liste_sil(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
 
 fn title_of(ctx: Context<'_>, id: uuid::Uuid) -> String {
     ctx.data()
-        .music
-        .track_info(id)
+        .players()
+        .find_map(|m| m.track_info(id))
         .map_or_else(|| "şarkı".to_owned(), |i| i.title)
 }
 

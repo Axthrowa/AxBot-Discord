@@ -73,47 +73,27 @@ pub struct Vars {
     pub args: Vec<String>,
 }
 
-/// Cevap şablonu, tek geçişte (üyenin yazdığı metin yeniden işlenmez):
-/// `{kullanıcı}` `{isim}` `{kimlik}` `{sunucu}` `{kanal}` `{üye_sayısı}` `{argümanlar}` `{1}`…`{9}` `{rastgele:a|b|c}`.
-/// Bilinmeyen `{…}` olduğu gibi kalır.
-pub fn render(template: &str, vars: &Vars, pick: impl Fn(usize) -> usize) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let Some(end) = tail.find('}') else {
-            out.push_str(tail);
-            return out;
-        };
-        let key = &tail[1..end];
-        let value = match key {
-            "kullanıcı" | "kullanici" => Some(vars.mention.clone()),
-            "isim" => Some(vars.name.clone()),
-            "kimlik" => Some(vars.user_id.clone()),
-            "sunucu" => Some(vars.guild.clone()),
-            "kanal" => Some(vars.channel.clone()),
-            "üye_sayısı" | "uye_sayisi" => Some(vars.members.to_string()),
-            "argümanlar" | "argumanlar" => Some(vars.args.join(" ")),
-            _ => {
-                if let Some(choices) = key.strip_prefix("rastgele:") {
-                    let choices: Vec<&str> = choices.split('|').collect();
-                    choices.get(pick(choices.len())).map(|c| (*c).to_owned())
-                } else if let Ok(n @ 1..=9) = key.parse::<usize>() {
-                    Some(vars.args.get(n - 1).cloned().unwrap_or_default())
-                } else {
-                    None
-                }
-            }
-        };
-        match value {
-            Some(v) => out.push_str(&v),
-            None => out.push_str(&tail[..=end]),
-        }
-        rest = &tail[end + 1..];
+impl Vars {
+    /// Script motoruna verilen değişkenler (Türkçe karakterli ve karaktersiz yazımlar).
+    pub fn list(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("kullanıcı", self.mention.clone()),
+            ("kullanici", self.mention.clone()),
+            ("isim", self.name.clone()),
+            ("kimlik", self.user_id.clone()),
+            ("sunucu", self.guild.clone()),
+            ("kanal", self.channel.clone()),
+            ("üye_sayısı", self.members.to_string()),
+            ("uye_sayisi", self.members.to_string()),
+        ]
     }
-    out.push_str(rest);
-    out
+}
+
+/// Cevap şablonu (script motoru, sayaçlar hariç): `{kullanıcı}` `{isim}` `{kimlik}` `{sunucu}` `{kanal}` `{üye_sayısı}`
+/// `{argümanlar}` `{1}`…`{9}` `{rastgele:a|b|c}`, `{eğer:…}` vb. Üyenin yazdığı metin yeniden işlenmez.
+#[cfg(test)]
+fn render(template: &str, vars: &Vars, pick: impl Fn(usize) -> usize + Sync) -> String {
+    crate::script::Script::new(&vars.list(), &vars.args, &pick).render(template)
 }
 
 /// Derlenmiş regex önbelleği (geçersiz ifade `None`); mesaj başına derleme yapılmaz.
@@ -180,7 +160,7 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
         members,
         args,
     };
-    let text = render(&command.response, &vars, |n| usize::try_from(crate::rand_util::below(n as u64)).unwrap_or(0));
+    let text = crate::script::run(&data.redis, guild_id, &command.response, &vars.list(), &vars.args).await;
     // Cevap yöneticinin yazdığı metindir; yine de yalnızca komutu yazan kişi etiketlenir.
     let mut reply = CreateMessage::new().allowed_mentions(CreateAllowedMentions::new().users(vec![msg.author.id]));
     reply = if command.embed {

@@ -1,0 +1,538 @@
+// Panel kabuğu: ikon şeridinden alan seçimi, Ctrl+K komut paleti, dil seçimi.
+// Satır içi betik yasak (CSP), bu yüzden her şey burada olay dinleyicisiyle bağlanır.
+(function () {
+  var shell = document.querySelector(".shell");
+  var en = document.documentElement.lang === "en";
+  var text = en
+    ? { search: "Search modules and pages…", none: "No results", dialog: "Command palette" }
+    : { search: "Modül ya da sayfa ara…", none: "Sonuç yok", dialog: "Komut paleti" };
+
+  // ---- Alan seçimi: şeritteki alan, modül listesinde o alanı gösterir (sayfa değişmez).
+  document.querySelectorAll(".rail [data-area]").forEach(function (link) {
+    link.addEventListener("click", function (e) {
+      var area = link.getAttribute("data-area");
+      var block = document.querySelector('.list .area[data-area="' + area + '"]');
+      if (!block) return;
+      e.preventDefault();
+      document.querySelectorAll(".list .area").forEach(function (a) { a.classList.toggle("on", a === block); });
+      document.querySelectorAll(".rail [data-area]").forEach(function (r) { r.classList.toggle("on", r === link); });
+      if (shell) shell.classList.add("listopen");
+    });
+  });
+  // Dar ekranda liste açılır pencere gibi; içeride bir bağlantıya ya da dışarıya basınca kapanır.
+  document.addEventListener("click", function (e) {
+    if (shell && shell.classList.contains("listopen") && !e.target.closest(".list, .rail")) shell.classList.remove("listopen");
+  });
+
+  // ---- Dil seçimi.
+  document.querySelectorAll("[data-lang]").forEach(function (link) {
+    link.addEventListener("click", function (e) {
+      e.preventDefault();
+      document.cookie = "lang=" + link.getAttribute("data-lang") + ";path=/;max-age=31536000;SameSite=Lax";
+      location.reload();
+    });
+  });
+
+  // ---- Komut paleti: sayfadaki bütün gezinme bağlantılarında arar.
+  var items = [];
+  var seen = {};
+  document.querySelectorAll(".rail a[href], .list a[href], .top .pop a[href]").forEach(function (a) {
+    var href = a.getAttribute("href");
+    var label = (a.getAttribute("title") || a.textContent || "").trim();
+    if (!label || href === "#" || seen[href + label]) return;
+    seen[href + label] = true;
+    var group = a.closest(".area");
+    var area = group && group.querySelector(".lt");
+    items.push({ href: href, label: label, hint: area ? area.textContent : "" });
+  });
+
+  var overlay = document.createElement("div");
+  overlay.className = "palette";
+  overlay.hidden = true;
+  overlay.innerHTML = '<div class="pbox" role="dialog"><input type="text"><ul role="listbox"></ul></div>';
+  overlay.querySelector(".pbox").setAttribute("aria-label", text.dialog);
+  overlay.querySelector("input").setAttribute("placeholder", text.search);
+  overlay.querySelector("input").setAttribute("aria-label", text.search);
+  document.body.appendChild(overlay);
+  var input = overlay.querySelector("input");
+  var list = overlay.querySelector("ul");
+  var shown = [];
+  var cursor = 0;
+
+  function fold(text) {
+    return text.toLocaleLowerCase("tr").replace(/ı/g, "i").replace(/ğ/g, "g").replace(/ü/g, "u").replace(/ş/g, "s").replace(/ö/g, "o").replace(/ç/g, "c");
+  }
+  function render() {
+    var q = fold(input.value.trim());
+    shown = items.filter(function (it) { return !q || fold(it.label + " " + it.hint).indexOf(q) >= 0; }).slice(0, 12);
+    cursor = Math.min(cursor, Math.max(shown.length - 1, 0));
+    list.innerHTML = "";
+    if (!shown.length) {
+      var empty = document.createElement("li");
+      empty.className = "empty";
+      empty.textContent = text.none;
+      list.appendChild(empty);
+      return;
+    }
+    shown.forEach(function (it, i) {
+      var li = document.createElement("li");
+      li.setAttribute("role", "option");
+      li.className = i === cursor ? "on" : "";
+      li.textContent = it.label;
+      if (it.hint) {
+        var small = document.createElement("small");
+        small.textContent = it.hint;
+        li.appendChild(small);
+      }
+      li.addEventListener("mousedown", function (e) { e.preventDefault(); location.href = it.href; });
+      list.appendChild(li);
+    });
+  }
+  function open() {
+    overlay.hidden = false;
+    input.value = "";
+    cursor = 0;
+    render();
+    input.focus();
+  }
+  function close() { overlay.hidden = true; }
+
+  document.addEventListener("keydown", function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); overlay.hidden ? open() : close(); }
+    else if (e.key === "Escape" && !overlay.hidden) close();
+  });
+  input.addEventListener("input", function () { cursor = 0; render(); });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowDown") { e.preventDefault(); cursor = Math.min(cursor + 1, shown.length - 1); render(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); cursor = Math.max(cursor - 1, 0); render(); }
+    else if (e.key === "Enter" && shown[cursor]) location.href = shown[cursor].href;
+  });
+  overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(); });
+  document.querySelectorAll("[data-palette]").forEach(function (b) { b.addEventListener("click", open); });
+})();
+
+// Kaydedilmemiş değişiklikler: `.savebar` içeren her form izlenir. Değişen alan sayısı
+// kaydet çubuğunda ve üst çubukta görünür; "Geri al" formu ilk hâline döndürür,
+// kaydetmeden sayfadan çıkarken tarayıcı uyarır.
+(function () {
+  var en = document.documentElement.lang === "en";
+  var badge = document.querySelector("[data-dirty]");
+  var forms = Array.prototype.filter.call(document.querySelectorAll("form"), function (f) { return f.querySelector(".savebar"); });
+  if (!forms.length) return;
+  var submitting = false;
+
+  function snapshot(form) {
+    var out = {};
+    new FormData(form).forEach(function (v, k) {
+      if (k === "csrf" || typeof v !== "string") return;
+      (out[k] = out[k] || []).push(v);
+    });
+    return out;
+  }
+  function changed(a, b) {
+    var n = 0, seen = {};
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) {
+      if (seen[k]) return;
+      seen[k] = true;
+      if ((a[k] || []).join("\u0000") !== (b[k] || []).join("\u0000")) n++;
+    });
+    return n;
+  }
+  function label(n) {
+    return en ? n + (n === 1 ? " unsaved change" : " unsaved changes") : n + " kaydedilmemiş değişiklik";
+  }
+  function total() {
+    return forms.reduce(function (sum, f) { return sum + (f._dirty || 0); }, 0);
+  }
+  function refresh() {
+    var n = total();
+    if (badge) { badge.hidden = !n; badge.textContent = "● " + label(n); }
+  }
+
+  forms.forEach(function (form) {
+    var bar = form.querySelector(".savebar");
+    var info = document.createElement("span");
+    info.className = "sbinfo";
+    var undo = document.createElement("button");
+    undo.type = "button";
+    undo.className = "ghost";
+    undo.textContent = en ? "Undo" : "Geri al";
+    undo.hidden = true;
+    bar.appendChild(undo);
+    bar.appendChild(info);
+    var start = snapshot(form);
+    function update() {
+      form._dirty = changed(start, snapshot(form));
+      bar.classList.toggle("on", form._dirty > 0);
+      undo.hidden = !form._dirty;
+      info.textContent = form._dirty ? label(form._dirty) : "";
+      refresh();
+    }
+    form.addEventListener("input", update);
+    form.addEventListener("change", update);
+    undo.addEventListener("click", function () { form.reset(); update(); });
+    form.addEventListener("submit", function () { submitting = true; });
+  });
+
+  window.addEventListener("beforeunload", function (e) {
+    if (submitting || !total()) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
+})();
+
+/* Eklenti kartı anahtarı: sayfayı yenilemeden (kaydırma yerinde kalsın) kaydeder; hata olursa normal gönderim. */
+(function () {
+  const en = document.documentElement.lang === "en";
+  document.querySelectorAll("form.swf").forEach(function (form) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      const btn = form.querySelector("button.sw");
+      const next = form.querySelector('input[name="acik"]');
+      if (!btn || !next || btn.disabled) return;
+      btn.disabled = true;
+      fetch(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)), credentials: "same-origin" })
+        .then(function (res) {
+          if (!res.ok || res.url.indexOf("durum=kaydedildi") < 0) throw new Error("kaydedilemedi");
+          const on = next.value === "1";
+          next.value = on ? "0" : "1";
+          btn.classList.toggle("on", on);
+          btn.setAttribute("aria-checked", String(on));
+          const title = on ? (en ? "Turn commands off" : "Komutları kapat") : (en ? "Turn commands on" : "Komutları aç");
+          btn.title = title;
+          btn.setAttribute("aria-label", title);
+          const card = form.closest(".pcard");
+          if (card) card.classList.toggle("moff", !on);
+          btn.disabled = false;
+        })
+        .catch(function () { form.submit(); });
+    });
+  });
+})();
+
+/* Modül sayfası sekmeleri: çubuk yalnızca JS varken görünür; seçili sekme adreste (#sekme-N) kalır.
+   Dar ekranda sağdaki Discord önizlemesi ayrı bir "Önizleme" sekmesi olur. */
+(function () {
+  var bar = document.querySelector(".tabs[role=tablist]");
+  var prev = document.getElementById("onizleme");
+  if (!bar && !prev) return;
+  var en = document.documentElement.lang === "en";
+  if (!bar) {
+    // Tek bölümlü sayfa: çubuk yalnızca dar ekrandaki önizleme sekmesi için kurulur.
+    var form = document.querySelector(".mform");
+    if (!form) return;
+    bar = document.createElement("div");
+    bar.className = "tabs only-narrow"; bar.setAttribute("role", "tablist");
+    var first = document.createElement("button");
+    first.type = "button"; first.setAttribute("role", "tab"); first.id = "sekme-0"; first.setAttribute("aria-controls", "bolum-0");
+    first.textContent = en ? "Settings" : "Ayarlar";
+    var whole = document.createElement("div"); whole.id = "bolum-0";
+    form.parentNode.insertBefore(bar, form);
+    form.parentNode.insertBefore(whole, form);
+    whole.appendChild(form);
+    bar.appendChild(first);
+  }
+  var tabs = Array.prototype.slice.call(bar.querySelectorAll("[role=tab]"));
+  var panels = tabs.map(function (t) { return document.getElementById(t.getAttribute("aria-controls")); });
+  if (prev) {
+    var pt = document.createElement("button");
+    pt.type = "button"; pt.setAttribute("role", "tab"); pt.className = "tab-narrow"; pt.id = "sekme-onizleme";
+    pt.setAttribute("aria-controls", "onizleme"); pt.textContent = en ? "Preview" : "Önizleme";
+    bar.appendChild(pt); tabs.push(pt); panels.push(null);
+  }
+  function show(i, focus) {
+    var preview = tabs[i].id === "sekme-onizleme";
+    tabs.forEach(function (t, j) {
+      var on = i === j;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      if (panels[j]) panels[j].hidden = !on;
+    });
+    if (prev) prev.classList.toggle("on", preview);
+    if (focus) tabs[i].focus();
+    // Adres #sekmeN: bir öğenin kimliğiyle aynı olursa tarayıcı Tab gezinmesini oradan başlatır (içeriğe geç bağlantısı atlanır).
+    if (!preview) history.replaceState(null, "", "#sekme" + i);
+  }
+  function visible() { return tabs.filter(function (t) { return t.offsetParent !== null; }); }
+  tabs.forEach(function (t, i) {
+    t.addEventListener("click", function () { show(i, false); });
+    t.addEventListener("keydown", function (e) {
+      var v = visible(), at = v.indexOf(t), next = null;
+      if (e.key === "ArrowRight") next = v[(at + 1) % v.length];
+      else if (e.key === "ArrowLeft") next = v[(at - 1 + v.length) % v.length];
+      else if (e.key === "Home") next = v[0];
+      else if (e.key === "End") next = v[v.length - 1];
+      if (next) { e.preventDefault(); show(tabs.indexOf(next), true); }
+    });
+  });
+  // Geçersiz alan gizli sekmedeyse tarayıcı onu gösteremez ve form sessizce gönderilmez: o sekmeye geç.
+  document.addEventListener("invalid", function (e) {
+    panels.forEach(function (p, j) { if (p && p.hidden && p.contains(e.target)) show(j, false); });
+  }, true);
+  // Geniş ekrana dönülünce önizleme sekmesi kaybolur: ilk sekmeye dön.
+  window.addEventListener("resize", function () {
+    if (prev && prev.classList.contains("on") && tabs[tabs.length - 1].offsetParent === null) show(0, false);
+  });
+  var start = tabs.findIndex(function (t, i) { return location.hash === "#sekme" + i || location.hash === "#" + t.id; });
+  // Kaydedince aynı sekmeye dönülsün: yönlendirme, gönderilen adresin #parçasını korur.
+  var owner = panels[0] && panels[0].closest("form");
+  if (owner) owner.addEventListener("submit", function () { owner.action = owner.action.split("#")[0] + location.hash; });
+  bar.hidden = false;
+  show(start > 0 ? start : 0, false);
+})();
+
+/* Mesaj oluşturucu: değişken düğmeleri imlecin olduğu yere ekler; sağdaki önizleme son seçilen
+   kutuyu örnek değerlerle (panele giren üye, sunucu adı) ve Discord biçimlemesiyle gösterir. */
+(function () {
+  var box = document.getElementById("onizleme");
+  if (!box) return;
+  var en = document.documentElement.lang === "en";
+  var out = box.querySelector("[data-prev]"), note = box.querySelector("[data-prev-note]");
+  var current = document.querySelector("textarea[data-msg]");
+  var user = box.dataset.user || "", guild = box.dataset.guild || "", members = box.dataset.members || "0";
+  var sample = {
+    "{isim}": user, "{sunucu}": guild, "{üye}": members, "{üye_sayısı}": members, "{seviye}": "5", "{yaş}": "20", "{sayı}": "3",
+    "{kanal}": "#" + (en ? "general" : "genel"), "{rol}": "@" + (en ? "Member" : "Üye"), "{mesaj}": en ? "hello" : "merhaba",
+    "{argümanlar}": en ? "hello world" : "merhaba dünya", "{başlık}": en ? "Sample headline" : "Örnek başlık",
+    "{bağlantı}": "https://example.com/haber", "{kaynak}": "RSS"
+  };
+  // Yalnızca karşılama / veda metinleri `|` ile birden çok metne bölünür (bkz. greetings).
+  var SPLIT = ["welcome_message", "goodbye_message"];
+  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function md(s) {
+    s = esc(s).split("{kullanıcı}").join("<span class=\"dmention\">@" + esc(user) + "</span>");
+    Object.keys(sample).forEach(function (k) { s = s.split(k).join(esc(sample[k])); });
+    s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/__(.+?)__/g, "<u>$1</u>").replace(/\*(.+?)\*/g, "<i>$1</i>")
+      .replace(/~~(.+?)~~/g, "<s>$1</s>").replace(/`([^`]+)`/g, "<code>$1</code>");
+    return s.replace(/\n/g, "<br>");
+  }
+  function render() {
+    if (!current) return;
+    var text = current.value, empty = !text.trim();
+    if (empty) text = current.placeholder;
+    var parts = SPLIT.indexOf(current.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
+    var many = !empty && parts.length > 1;
+    out.innerHTML = md(many ? parts[0].trim() : text);
+    out.classList.toggle("dmuted", empty);
+    note.textContent = empty
+      ? (en ? "Empty: a ready-made text is sent." : "Boş bırakılırsa hazır metin gönderilir.")
+      : many ? (en ? "One of " + parts.length + " texts is picked at random; showing the first."
+                   : parts.length + " metinden biri rastgele seçilir; ilki gösteriliyor.") : "";
+  }
+  document.querySelectorAll(".msged").forEach(function (ed) {
+    var ta = ed.querySelector("textarea");
+    ta.addEventListener("focus", function () { current = ta; render(); });
+    ta.addEventListener("input", function () { current = ta; render(); });
+    ed.querySelectorAll("[data-var]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        ta.setRangeText(b.dataset.var, ta.selectionStart, ta.selectionEnd, "end");
+        ta.focus();
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    });
+  });
+  // "Geri al" (form.reset) sonrası önizleme de dönsün.
+  document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
+  render();
+})();
+
+/* Aramalı kanal / rol seçici: `select[data-pick]` gizlenir (değeri o taşır), yerine yazınca süzen liste gelir.
+   Kanal türü ikonu, rol rengi ve verilemeyen roller (soluk, nedeniyle) #secici JSON'undan okunur. */
+(function () {
+  var en = document.documentElement.lang === "en";
+  var meta = { colours: {}, locked: [], news: [] };
+  var raw = document.getElementById("secici");
+  if (raw) { try { meta = JSON.parse(raw.textContent); } catch (e) { /* bilgi yoksa düz liste */ } }
+  var count = 0;
+  function lower(s) { return s.toLocaleLowerCase("tr"); }
+  document.querySelectorAll("select[data-pick]").forEach(function (sel) {
+    var kind = sel.dataset.pick;
+    var items = Array.prototype.map.call(sel.options, function (o) {
+      return { value: o.value, label: o.textContent.replace(/^[#@] /, ""), locked: null, colour: null };
+    });
+    if (sel.hasAttribute("data-kilitli")) {
+      meta.locked.forEach(function (r) { items.push({ value: r.id, label: r.name, locked: r.why, colour: r.c }); });
+    }
+    var id = "secici-" + (++count);
+    var wrap = document.createElement("div"); wrap.className = "cbx";
+    var input = document.createElement("input");
+    input.type = "text"; input.className = "cbx-in"; input.autocomplete = "off";
+    input.setAttribute("role", "combobox"); input.setAttribute("aria-expanded", "false");
+    input.setAttribute("aria-controls", id); input.setAttribute("aria-autocomplete", "list");
+    var label = sel.closest("label");
+    var caption = label && label.querySelector(":scope > span");
+    if (caption) input.setAttribute("aria-label", caption.textContent);
+    var list = document.createElement("ul");
+    list.id = id; list.className = "cbx-list"; list.setAttribute("role", "listbox"); list.hidden = true;
+    wrap.appendChild(input); wrap.appendChild(list);
+    sel.hidden = true;
+    sel.parentNode.insertBefore(wrap, sel.nextSibling);
+    var shown = [], cursor = 0;
+
+    function current() { var o = sel.options[sel.selectedIndex]; return o ? o.textContent : ""; }
+    function icon(it) {
+      if (!it.value) return "";
+      if (kind === "kanal") {
+        return "<svg class=\"i\" aria-hidden=\"true\"><use href=\"/panel/icons.svg#" + (meta.news.indexOf(it.value) >= 0 ? "megaphone" : "hash") + "\"/></svg>";
+      }
+      if (kind === "rol") return "<i class=\"dot\" style=\"background:" + (it.colour || meta.colours[it.value] || "var(--muted)") + "\"></i>";
+      return "";
+    }
+    function draw() {
+      list.innerHTML = "";
+      shown.forEach(function (it, i) {
+        var li = document.createElement("li");
+        li.id = id + "-" + i; li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", String(i === cursor));
+        li.innerHTML = icon(it) + "<span></span>" + (it.locked ? "<small></small>" : "");
+        li.querySelector("span").textContent = it.label;
+        if (it.locked) {
+          li.className = "locked"; li.setAttribute("aria-disabled", "true");
+          li.querySelector("small").textContent = it.locked;
+        }
+        li.addEventListener("mousedown", function (e) { e.preventDefault(); pick(it); });
+        list.appendChild(li);
+      });
+      if (!shown.length) {
+        var none = document.createElement("li");
+        none.className = "none"; none.textContent = en ? "No match" : "Eşleşme yok";
+        list.appendChild(none);
+      }
+      input.setAttribute("aria-activedescendant", shown.length ? id + "-" + cursor : "");
+      var active = list.children[cursor];
+      if (active) active.scrollIntoView({ block: "nearest" });
+    }
+    function render(q) {
+      q = lower(q);
+      shown = items.filter(function (it) { return !q || lower(it.label).indexOf(q) >= 0; });
+      cursor = Math.max(0, shown.findIndex(function (it) { return it.value === sel.value && !it.locked; }));
+      draw();
+    }
+    function open() {
+      if (!list.hidden) return;
+      list.hidden = false; input.setAttribute("aria-expanded", "true");
+      input.select(); render("");
+    }
+    function close() { list.hidden = true; input.setAttribute("aria-expanded", "false"); input.value = current(); }
+    function pick(it) {
+      if (it.locked) return;
+      sel.value = it.value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      close();
+    }
+    input.addEventListener("focus", open);
+    input.addEventListener("click", open);
+    input.addEventListener("blur", close);
+    input.addEventListener("input", function () {
+      list.hidden = false; input.setAttribute("aria-expanded", "true"); render(input.value);
+    });
+    input.addEventListener("keydown", function (e) {
+      if (list.hidden) {
+        if (e.key === "ArrowDown" || e.key === "Enter") { e.preventDefault(); open(); }
+        return;
+      }
+      if (e.key === "ArrowDown") { e.preventDefault(); cursor = Math.min(cursor + 1, shown.length - 1); draw(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); cursor = Math.max(cursor - 1, 0); draw(); }
+      else if (e.key === "Enter") { e.preventDefault(); if (shown[cursor]) pick(shown[cursor]); }
+      else if (e.key === "Escape") { e.preventDefault(); close(); }
+    });
+    // "Geri al" (form.reset) sonrası görünen ad da dönsün.
+    if (sel.form) sel.form.addEventListener("reset", function () { setTimeout(close, 0); });
+    input.value = current();
+  });
+})();
+
+// Otomasyon simülasyonu (Test Et). CSP satır içi betiğe izin vermediği için burada; sonuç textContent ile yazılır.
+(() => {
+  const en = document.documentElement.lang === "en";
+  const T = (tr, eng) => (en ? eng : tr);
+  const el = (tag, text, color) => {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = String(text);
+    if (color) node.style.color = color;
+    return node;
+  };
+  const list = (title, items) => {
+    const box = el("div"); box.style.marginBottom = "8px";
+    box.append(el("strong", title));
+    const ul = el("ul"); ul.style.margin = "4px 0 0 16px"; ul.style.padding = "0";
+    items.forEach(li => ul.append(li));
+    box.append(ul);
+    return box;
+  };
+  function render(box, data) {
+    const wrap = el("div");
+    wrap.style.cssText = "background:var(--sunken);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:.85em";
+    const badge = data.matched
+      ? el("b", T("● Koşullar eşleşti (eylemler çalıştırılır)", "● Conditions matched (actions would run)"), "var(--ok)")
+      : el("b", T("○ Koşullar eşleşmedi (eylemler çalıştırılmaz)", "○ Conditions not matched (actions would not run)"), "var(--err)");
+    const head = el("div"); head.style.marginBottom = "8px"; head.append(badge); wrap.append(head);
+    wrap.append(list(T("Koşul kontrolleri:", "Condition checks:"), (data.condition_results || []).map(c => {
+      const li = el("li");
+      li.append(el("span", c.passed ? "✓ " : "✗ ", c.passed ? "var(--ok)" : "var(--err)"), el("b", c.name + ": "), document.createTextNode(c.reason));
+      return li;
+    })));
+    if (data.rendered_message) {
+      const row = el("div"); row.style.marginBottom = "6px";
+      row.append(el("b", T("Mesaj önizleme: ", "Message preview: ")), el("code", data.rendered_message));
+      wrap.append(row);
+    }
+    if (data.planned_actions && data.planned_actions.length) {
+      wrap.append(list(T("Planlanan eylemler:", "Planned actions:"), data.planned_actions.map(a => {
+        const li = el("li");
+        li.append(el("b", a.action_type), document.createTextNode(" (" + a.target + "): " + a.preview));
+        return li;
+      })));
+    }
+    const wc = data.webhook_check;
+    if (wc) {
+      const row = el("div");
+      row.append(el("b", T("Webhook denetimi: ", "Webhook check: ")), document.createTextNode(wc.ssrf_status));
+      if (wc.probe_attempted && wc.probe_status_code) row.append(el("span", T(" | Yanıt: HTTP ", " | Response: HTTP ") + wc.probe_status_code + " (" + wc.probe_latency_ms + " ms)", "var(--ok)"));
+      else if (wc.probe_attempted && wc.probe_error) row.append(el("span", T(" | Hata: ", " | Error: ") + wc.probe_error, "var(--err)"));
+      wrap.append(row);
+    }
+    box.replaceChildren(wrap);
+  }
+  document.addEventListener("click", async e => {
+    const toggle = e.target.closest("[data-dryrun-toggle]");
+    if (toggle) {
+      const box = document.getElementById("dryrun-box-" + toggle.dataset.dryrunToggle);
+      if (box) { box.hidden = !box.hidden; toggle.setAttribute("aria-expanded", String(!box.hidden)); }
+      return;
+    }
+    const run = e.target.closest("[data-dryrun]");
+    if (!run) return;
+    const id = run.dataset.dryrun;
+    const value = name => document.getElementById("dr-" + name + "-" + id);
+    const box = value("res");
+    const csrf = run.closest("form")?.querySelector("input[name=csrf]")?.value || "";
+    box.hidden = false;
+    box.replaceChildren(el("span", T("Simülasyon çalıştırılıyor…", "Running simulation…"), "var(--muted)"));
+    run.disabled = true;
+    try {
+      const r = await fetch("/panel/sunucu/" + run.dataset.guild + "/otomasyon/test", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF": csrf },
+        body: JSON.stringify({
+          automation_id: Number(id),
+          input: {
+            trigger: run.dataset.trigger,
+            content: value("content").value,
+            streamer: value("streamer").value,
+            platform: value("streamer").value,
+            title: value("title").value,
+            probe_webhook: value("probe").checked,
+          },
+        }),
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      render(box, await r.json());
+    } catch (err) {
+      box.replaceChildren(el("span", T("Simülasyon isteği başarısız: ", "Simulation request failed: ") + err.message, "var(--err)"));
+    } finally {
+      run.disabled = false;
+    }
+  });
+})();

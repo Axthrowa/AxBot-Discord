@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use super::auth;
 use super::pages::forbidden;
-use super::plugins::{field, section, Input, Options};
+use super::plugins::{field, section, Input, Options, Tabs};
 use crate::ai::characters::{self, AiSettings, Character};
 use crate::presence::{self, BotProfile, Presence, ProfileError};
 use crate::web::{escape, WebState};
@@ -61,7 +61,8 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
                  <code>GEMINI_API_KEY</code> yazılıp bot yeniden başlatılmalı. Ayarlar yine de kaydedilir.</p>"
             .to_owned(),
     };
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Sohbet kanalları",
         provider
             + &field(
@@ -69,9 +70,9 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
                 &super::plugins::checklist("ai_channel", &options.channels, "# ", &selected),
                 "Bu kanallara yazılan her mesaja yapay zekâ cevap verir. Kanaldan çıkarılan kanalın sohbet geçmişi silinir.",
             ),
-    );
+    ));
 
-    out.push_str(&section(
+    tabs.add("Kişilik", &section(
         "Sunucu kişiliği",
         field(
             "Arka plan hikâyesi",
@@ -81,7 +82,7 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
         ),
     ));
 
-    out.push_str(&section(
+    tabs.add("Bilgi bankası", &section(
         "Bilgi bankası",
         field(
             "Sunucu hakkında bilgiler",
@@ -97,7 +98,7 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
         ),
     ));
 
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "Yapay zekâ moderasyonu",
         super::plugins::checkbox("moderation", settings.moderation, "Gizlenmiş küfürleri yakala (ör. “a.q”, “4mk”, “s*k”)")
             + "<p class=\"note\">Kelime listesinin kaçırdığı, harflerin arasına nokta / yıldız / rakam konmuş yazımlar yapay zekâya sorulur; açıkça küfürse mesaj silinir \
@@ -119,7 +120,7 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
     if per_channel.is_empty() {
         per_channel.push_str("<p class=\"note\">Önce yukarıdan bir sohbet kanalı seçip kaydet; sonra burada o kanalın karakterini seçebilirsin.</p>");
     }
-    out.push_str(&section("Kanal karakterleri", per_channel + "<p class=\"note\">Karakter değişince o kanalın sohbet geçmişi sıfırlanır. Discord'dan: <code>/ai karakter</code>.</p>"));
+    tabs.add("Karakterler", &section("Kanal karakterleri", per_channel + "<p class=\"note\">Karakter değişince o kanalın sohbet geçmişi sıfırlanır. Discord'dan: <code>/ai karakter</code>.</p>"));
 
     let mut list = String::new();
     if settings.characters.is_empty() {
@@ -138,7 +139,7 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
         }
         list.push_str("</table>");
     }
-    out.push_str(&section(
+    tabs.add("Karakterler", &section(
         "Özel karakterler",
         list + &field("Yeni karakterin adı", &text_input("new_name", "", "Kaptan Zeki", characters::MAX_NAME_LEN), "Boş bırakırsan yeni karakter eklenmez.")
             + &field(
@@ -147,7 +148,7 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
                 "",
             ),
     ));
-    Ok((out, !selected.is_empty()))
+    Ok((tabs.render(), !selected.is_empty()))
 }
 
 pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
