@@ -26,7 +26,8 @@ const EMOJI_MAX_BYTES: usize = 256 * 1024;
     rename = "ara",
     subcommands("ara_youtube", "ara_twitch", "ara_anime", "ara_manga", "ara_pokemon", "ara_sozluk", "ara_imgur", "ara_kripto", "ara_gaz"),
     subcommand_required,
-    category = "Araçlar"
+    category = "Araçlar",
+    install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel"
 )]
 pub async fn ara(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())

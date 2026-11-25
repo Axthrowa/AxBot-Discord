@@ -54,6 +54,9 @@ impl EventHandler for TrackNotifier {
                         t.announce = false;
                         announce.then(|| t.clone())
                     });
+                    if let Some(info) = music.tracks.get(&id).map(|t| t.clone()) {
+                        crate::listens::on_track_start(Weak::clone(&self.music), id, info);
+                    }
                     let guild_id = music.tracks.get(&id).map(|t| t.guild_id);
                     if let Some(info) = info {
                         // Kart çizimi kuyruk kilidi ister; olay görevinde değil, ayrı görevde yapılır.
@@ -149,14 +152,15 @@ impl EventHandler for IdleLeaver {
                     info!(guild = %self.guild_id, mins = settings.max_session_mins, "Maksimum oturum süresi doldu, ses kanalından ayrılınıyor");
                     music.session_started.remove(&self.guild_id);
                     music.empty_channels.remove(&self.guild_id);
-                    let songbird = Arc::clone(&music.songbird);
+                    let music = Arc::clone(&music);
                     let http = Arc::clone(&self.http);
                     let guild_id = self.guild_id;
                     let channel = music.text_channels.get(&guild_id).map(|c| *c);
                     tokio::spawn(async move {
-                        if let Err(e) = songbird.remove(guild_id).await {
+                        if let Err(e) = music.songbird.remove(guild_id).await {
                             warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
                         }
+                        music.restore_bitrate(guild_id).await;
                         if let Some(channel) = channel {
                             let _ = channel
                                 .say(&http, "⏳ Maksimum oturum süresi dolduğu için ses kanalından ayrıldım.")
@@ -190,14 +194,14 @@ impl EventHandler for IdleLeaver {
         music.session_started.remove(&self.guild_id);
         music.empty_channels.remove(&self.guild_id);
         // Ayrılma sürücünün kendisini kapatır; olay görevinin içinden değil, ayrı görevde yapılır.
-        let songbird = Arc::clone(&music.songbird);
         let http = Arc::clone(&self.http);
         let guild_id = self.guild_id;
         let channel = music.text_channels.get(&guild_id).map(|c| *c);
         tokio::spawn(async move {
-            if let Err(e) = songbird.remove(guild_id).await {
+            if let Err(e) = music.songbird.remove(guild_id).await {
                 warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
             }
+            music.restore_bitrate(guild_id).await;
             if let Some(channel) = channel {
                 let _ = channel
                     .say(&http, "💤 Bir süredir müzik çalmadığı için ses kanalından ayrıldım.")

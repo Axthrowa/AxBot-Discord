@@ -66,6 +66,7 @@ songbird = { version = "0.6", default-features = false, features = [
 symphonia = { version = "0.5", features = ["all"] }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 
 # HTTP / DNS (serenity'nin kullandığı reqwest ile aynı sürüm olmalı)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
@@ -88,6 +89,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Zaman (yapay zekâya güncel tarih vermek için)
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 
 # Yapılandırma
 dotenvy = "0.15"

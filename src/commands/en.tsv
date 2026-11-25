@@ -51,6 +51,10 @@ C | ai karakter | character | Picks the character the bot plays in this channel.
 P | ai karakter | ad | name | Character name; leave empty to return to the default
 C | ai durum | status | Shows the AI provider and enabled channels.
 C | ai sıfırla | reset | Deletes this channel's AI chat history (the bot forgets the conversation).
+C | ai otomasyon | automation | Turns a rule you describe into an automation; saved after you confirm the preview.
+P | ai otomasyon | istek | request | What should happen? (e.g. give the Member role to new members)
+C | ai sunucu-kur | server-setup | AI suggests roles and channels; confirm to create the missing ones.
+P | ai sunucu-kur | açıklama | description | What kind of server? (e.g. a Valorant team server)
 C | yaz | write | Has the AI write a short text (announcement, poem, description...).
 P | yaz | istek | prompt | What should it write? (e.g. a short announcement for the server rules)
 C | hayal-et | imagine | Has the AI draw a picture of what you describe.
@@ -81,19 +85,38 @@ P | üye-notu sil | numara | number | Note number (from the note list)
 C | etkinlik | event | Plan an event: members tell with buttons whether they will join.
 C | etkinlik oluştur | create | Posts an event announcement in this channel.
 P | etkinlik oluştur | başlık | title | Event name
-P | etkinlik oluştur | zaman | time | Turkey time: 25.12.2026 21:30 (without a year, the nearest date)
+P | etkinlik oluştur | zaman | time | In your time zone (/timezone, default Turkey): 25.12.2026 21:30
 P | etkinlik oluştur | açıklama | description | Details (optional)
 P | etkinlik oluştur | discord_etkinliği | discord_event | Also add it to Discord's Events list? (default: yes)
+P | etkinlik oluştur | tekrar | repeat | Should the event repeat? (default: no)
+K | etkinlik oluştur | tekrar | Tekrarlanmaz | Does not repeat
+K | etkinlik oluştur | tekrar | Her gün | Every day
+K | etkinlik oluştur | tekrar | Her hafta | Every week
+K | etkinlik oluştur | tekrar | İki haftada bir | Every two weeks
+K | etkinlik oluştur | tekrar | Her ay | Every month
+P | etkinlik oluştur | kontenjan | capacity | Maximum attendees (a waitlist opens when full)
+P | etkinlik oluştur | slotlar | slots | Role slots, e.g. Tank:2, Healer:2, DPS:6 (at most 5)
 C | etkinlik liste | list | Lists upcoming events.
 C | etkinlik iptal | cancel | Cancels an event.
 P | etkinlik iptal | numara | number | Event number (from the event list)
+C | etkinlik zaman-bul | find-time | Suggest a few times, members vote; turn the winner into an event.
+P | etkinlik zaman-bul | başlık | title | Event name
+P | etkinlik zaman-bul | seçenekler | options | 2-10 comma separated times in your zone: 25.12 20:00, 26.12 21:00
+C | etkinlik takvim | calendar | Gives a subscription link for Google Calendar, Outlook or Apple Calendar.
+P | etkinlik takvim | yenile | renew | Invalidate the old link and create a new one
+C | saat-dilimi | timezone | Sets your time zone for event times (leave empty to see the current one).
+P | saat-dilimi | bölge | zone | For example Europe/Berlin or America/New_York (start typing for a list)
 C | yedek | backup | Back up or restore the server's role and channel structure.
-C | yedek al | create | Saves the current structure of roles and channels.
+C | yedek al | create | Saves the current structure of roles and channels (optionally bans and recent messages).
 P | yedek al | ad | name | Backup name (optional)
+P | yedek al | banlar | bans | Also back up the ban list? (default: yes)
+P | yedek al | mesajlar | messages | Also back up the last 20 messages of each text channel? (default: no)
 C | yedek liste | list | Lists saved backups.
 C | yedek yükle | restore | Recreates roles and channels from the backup that are missing (deletes nothing).
-P | yedek yükle | numara | number | Backup number (from the backup list)
+P | yedek yükle | numara | number | Backup number (from the backup list; can be another server's backup)
 P | yedek yükle | onay | confirm | Choose True to really create them; empty only shows what would happen
+P | yedek yükle | banlar | bans | Also apply the bans in the backup (default: no)
+P | yedek yükle | mesajlar | messages | Post the backed up messages into recreated channels via webhook (default: no)
 C | yedek sil | delete | Deletes a backup.
 P | yedek sil | numara | number | Backup number (from the backup list)
 C | yedek şablon-oluştur | template-create | Creates a shareable Xenon-style template code from the server structure.
@@ -237,6 +260,7 @@ P | eğlence 8top | soru | question | Yes/no question
 C | eğlence zar | dice | Roll dice.
 P | eğlence zar | adet | count | How many dice (1-10, default 1)
 P | eğlence zar | yüz | sides | Sides per die (2-100, default 6)
+P | eğlence zar | ifade | expression | Dice expression (e.g. 2d6+3, d20); overrides count and sides
 C | eğlence seç | choose | Picks randomly from the options (separate with commas).
 P | eğlence seç | seçenekler | options | Separate with commas (e.g. pizza, burger, tacos)
 C | eğlence doğruluk-cesaret | truth-or-dare | Truth or dare?
@@ -245,11 +269,35 @@ P | eğlence anket | soru | question | Poll question
 P | eğlence anket | seçenekler | options | Separate with commas (2-10 options)
 P | eğlence anket | süre | duration | E.g. 5dk, 30dk, 1sa30dk, 2sa, 1g (number only = minutes; default 1g)
 C | eğlence klipler | clips | Top clip sharers in the clip channel (AxT Capture or uploaded videos).
+C | rp | rp | Role-play characters: write "prefix:text" and the message is sent as the character.
+C | rp oluştur | create | Creates a character or updates one with the same name.
+P | rp oluştur | ad | name | Character name (shown on messages)
+P | rp oluştur | önek | prefix | Short prefix you type before the message (e.g. e for "e: Hello")
+P | rp oluştur | avatar | avatar | Link to the avatar image (https://…)
+C | rp sil | delete | Deletes one of your characters.
+P | rp sil | ad | name | Character to delete
+C | rp liste | list | Shows your characters.
 C | hayvan | animal | Animal catching game.
 C | hayvan koleksiyon | collection | Animals you have caught.
 P | hayvan koleksiyon | kullanıcı | user | Member to look at (empty = you)
 C | hayvan sıralama | leaderboard | Members with the most species.
 C | hayvan liste | list | All animals and their rarity.
+C | hayvan takas | trade | Trades an animal with a member or gives it as a gift.
+P | hayvan takas | üye | member | Member to trade with
+P | hayvan takas | ver | give | Animal you give
+P | hayvan takas | al | take | Animal you want in return (empty = gift)
+C | hayvan düello | duel | Challenges a member with your animal; the winner takes the bet.
+P | hayvan düello | rakip | opponent | Member to challenge
+P | hayvan düello | hayvan | animal | Animal you send into the duel
+P | hayvan düello | bahis | bet | Money each of you puts in (empty = no bet)
+C | hayvan sat | sell | Lists your animal on the server market.
+P | hayvan sat | hayvan | animal | Animal to sell
+P | hayvan sat | fiyat | price | Price
+C | hayvan pazar | market | Listings on the server market (cheapest first).
+C | hayvan al | buy | Buys a listing from the market.
+P | hayvan al | numara | number | Listing number (/hayvan pazar)
+C | hayvan ilan-kaldır | unlist | Removes your listing; the animal returns to your collection.
+P | hayvan ilan-kaldır | numara | number | Listing number
 C | hayvan kanal | channel | Sets the channel where animals appear (empty = game off).
 P | hayvan kanal | kanal | channel | Chat channel where animals appear
 C | duyuru | announce | Fancy (embed) announcements.
@@ -372,6 +420,17 @@ P | vurgu ekle | kelime | word | Word or short phrase (at least 3 letters; e.g. 
 C | vurgu sil | remove | Removes a word (or all of them).
 P | vurgu sil | kelime | word | Word to remove (empty = all)
 C | vurgu liste | list | Shows your highlight words.
+C | fm | fm | Music stats and ListenBrainz.
+C | fm bağla | link | Links your ListenBrainz account; songs you listen to on AxBot are sent there.
+P | fm bağla | token | token | Your ListenBrainz user token (listenbrainz.org/settings)
+C | fm kopar | unlink | Removes your ListenBrainz link.
+C | fm kim-dinliyor | who-listens | Shows who listens to an artist the most in this server.
+P | fm kim-dinliyor | sanatçı | artist | Artist name
+C | fm taçlar | crowns | A member's crowns: artists they listen to the most in this server.
+P | fm taçlar | üye | member | Whose crowns (yours if empty)
+C | fm haftalık | weekly | Music chart of the last 7 days (image).
+P | fm haftalık | üye | member | Whose chart (yours if empty)
+P | fm haftalık | sunucu | server | Chart of the whole server
 C | tavsiye | recommend | Movie, series or game recommendations.
 C | tavsiye film | movie | Recommends a movie (feelm.org / TMDB).
 P | tavsiye film | tür | genre | Genre (e.g. Horror, Sci-fi)
@@ -500,7 +559,7 @@ P | youtube ekle | rol | role | Role to mention in the announcement
 C | youtube sil | remove | Stops following a YouTube channel.
 P | youtube sil | ad | name | Channel name (as listed) or UC... ID
 C | youtube liste | list | Followed YouTube channels.
-C | akış | feed | Reddit, Bluesky, RSS and podcast announcements.
+C | akış | feed | Reddit, Bluesky, Rumble, RSS and podcast announcements.
 C | akış ekle | add | Follows a source; new posts are announced in the chosen channel.
 P | akış ekle | tür | type | Source type
 K | akış ekle | tür | Reddit (subreddit adı) | Reddit (subreddit name)
@@ -510,7 +569,8 @@ K | akış ekle | tür | Podcast (RSS adresi) | Podcast (RSS URL)
 K | akış ekle | tür | X / Twitter (kullanıcı adı; RSS köprüsü gerekir) | X / Twitter (username; needs an RSS bridge)
 K | akış ekle | tür | Instagram (kullanıcı adı; RSS köprüsü gerekir) | Instagram (username; needs an RSS bridge)
 K | akış ekle | tür | TikTok (kullanıcı adı; RSS köprüsü gerekir) | TikTok (username; needs an RSS bridge)
-P | akış ekle | kaynak | source | Subreddit name, Bluesky handle or https feed URL
+K | akış ekle | tür | Rumble (kanal adı; video ve canlı yayınlar) | Rumble (channel name; videos and live streams)
+P | akış ekle | kaynak | source | Subreddit name, Bluesky handle, Rumble channel name or https feed URL
 P | akış ekle | kanal | channel | Channel for the announcements
 P | akış ekle | rol | role | Role to mention in the announcement
 P | akış ekle | mesaj | message | Custom text: {başlık} {bağlantı} {kaynak}
@@ -607,6 +667,15 @@ C | mod uyar | warn | Warns a member; the warning is saved and the member gets a
 P | mod uyar | üye | member | Member to warn
 P | mod uyar | sebep | reason | Warning reason
 P | mod uyar | puan | points | Warning weight (default 1); automatic punishments use the point total
+C | mod ara | search | Searches server messages; only you see the results.
+P | mod ara | kelime | text | Word or phrase in the message
+P | mod ara | üye | member | Who wrote the message
+P | mod ara | kanal | channel | Search only in this channel
+P | mod ara | içerik | has | Attachment the message must have
+K | mod ara | içerik | Bağlantı | Link
+K | mod ara | içerik | Dosya | File
+K | mod ara | içerik | Resim | Image
+K | mod ara | içerik | Video | Video
 C | mod uyarılar | warnings | Lists a user's active warnings.
 P | mod uyarılar | kullanıcı | user | User whose warnings to show
 C | mod uyarı-sil | delete-warning | Removes a warning by case number (it stays in the history).

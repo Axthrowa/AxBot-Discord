@@ -19,6 +19,10 @@ pub const PURGE_AFTER_DAYS: i64 = 30;
 /// Üyenin kişisel verisi (bütün sunucularda). `$1` = kullanıcı kimliği.
 const USER_SQL: &[&str] = &[
     "DELETE FROM animal_catches WHERE user_id = $1",
+    "DELETE FROM animal_market WHERE seller_id = $1",
+    "DELETE FROM music_listens WHERE user_id = $1",
+    "DELETE FROM listenbrainz_links WHERE user_id = $1",
+    "DELETE FROM rp_characters WHERE user_id = $1",
     "DELETE FROM appeal_tokens WHERE user_id = $1",
     "DELETE FROM birthdays WHERE user_id = $1",
     "DELETE FROM economy_inventory WHERE user_id = $1",
@@ -27,6 +31,7 @@ const USER_SQL: &[&str] = &[
     "DELETE FROM highlights WHERE user_id = $1",
     "DELETE FROM invite_joins WHERE user_id = $1",
     "DELETE FROM marriages WHERE user_a = $1 OR user_b = $1",
+    "DELETE FROM user_timezones WHERE user_id = $1",
     "DELETE FROM member_achievements WHERE user_id = $1",
     "DELETE FROM member_prestige WHERE user_id = $1",
     "DELETE FROM member_profiles WHERE user_id = $1",
@@ -38,6 +43,7 @@ const USER_SQL: &[&str] = &[
     "DELETE FROM user_playlists WHERE user_id = $1",
     "DELETE FROM member_daily_stats WHERE user_id = $1",
     "DELETE FROM member_voice_stats WHERE user_id = $1",
+    "DELETE FROM verify_marks WHERE user_id = $1",
 ];
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
@@ -52,6 +58,8 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM economy_inventory WHERE guild_id = $1",
     "DELETE FROM ai_channels WHERE guild_id = $1",
     "DELETE FROM animal_catches WHERE guild_id = $1",
+    "DELETE FROM animal_market WHERE guild_id = $1",
+    "DELETE FROM music_listens WHERE guild_id = $1",
     "DELETE FROM appeal_tokens WHERE guild_id = $1",
     "DELETE FROM automod_allowed_words WHERE guild_id = $1",
     "DELETE FROM automod_settings WHERE guild_id = $1",
@@ -82,6 +90,7 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM stream_subscriptions WHERE guild_id = $1",
     "DELETE FROM tags WHERE guild_id = $1",
     "DELETE FROM temp_voice_channels WHERE guild_id = $1",
+    "DELETE FROM verify_marks WHERE guild_id = $1",
     "DELETE FROM ticket_settings WHERE guild_id = $1",
     "DELETE FROM tickets WHERE guild_id = $1",
     "DELETE FROM warn_punishments WHERE guild_id = $1",
@@ -103,6 +112,7 @@ pub async fn delete_user(db: &PgPool, redis: &ConnectionManager, guilds: &[Guild
         rows += sqlx::query(*sql).bind(id).execute(&mut *tx).await?.rows_affected();
     }
     tx.commit().await?;
+    rows += crate::backup::forget_author(db, user.get()).await?;
 
     let now = serenity::Timestamp::now().unix_timestamp();
     let mut pipe = redis::pipe();
@@ -209,7 +219,7 @@ pub const POLICY_TR: &str = "\
 
 ## Hangi veriler tutulur
 - **Discord kimlikleri:** sunucu, kanal, rol ve kullanıcı kimlikleri (sayılar). Ad ve avatar saklanmaz; gerektiğinde Discord'dan okunur.
-- **Etkinlik verileri:** XP ve seviye, ekonomi hesabı (cüzdan, banka, envanter, hisseler), başarımlar, prestij, itibar puanı, rütbe kartı ayarı, doğum günü (verirsen), kişisel çalma listeleri, haber tercihleri, vurgu kelimeleri, davetle gelme kaydı.
+- **Etkinlik verileri:** XP ve seviye, ekonomi hesabı (cüzdan, banka, envanter, hisseler), başarımlar, prestij, itibar puanı, rütbe kartı ayarı, doğum günü ve saat dilimi (verirsen), kişisel çalma listeleri, rol yapma karakterlerin (ad, önek, avatar bağlantısı), AxBot'un çaldığı ve dinlediğin şarkılar (sanatçı, şarkı adı, zaman), haber tercihleri, vurgu kelimeleri, davetle gelme kaydı.
 - **Moderasyon ve destek kayıtları:** uyarı, susturma, yasak gibi vakalar ve sebepleri, yetkili notları, karantina, biletler, ban itirazları, başvuru cevapları, öneriler.
 - **Sunucu ayarları:** yöneticilerin bot ve panel üzerinden yaptığı ayarlar ve sunucu yapısı yedekleri (roller, kanallar, izinler; mesaj içeriği değil).
 
@@ -218,10 +228,15 @@ Mesajlar kalıcı olarak saklanmaz. İstisnalar:
 - Sunucuda kayıt kanalı ve \"mesaj silindi\" kaydı açıksa, silinen mesajı kayda yazabilmek için mesajların bir kopyası **en fazla 6 saat** bellekte (Redis) tutulur.
 - Yapay zekâ sohbetinde kanalın son mesajları, sohbetin devamı için **1 saat** tutulur.
 - Otomatik moderasyon, spam ve tekrar tespiti için kısa süreli sayaçlar tutar (dakikalar).
+- Sunucu yöneticisi yedek alırken mesaj yedeğini seçerse, her metin kanalının **son 20 mesajı** (yazan, ad, avatar, içerik, ek bağlantıları) yedekte durur; yedek silinene kadar tutulur. `/bilgi verilerimi-sil` senin mesajlarını bütün yedeklerden de çıkarır.
+
+## Web doğrulama
+Sunucu web doğrulamayı açtıysa, doğrulama sayfası tarayıcına rastgele bir tanıtıcı çerez koyar. Çerezin ve IP adresinin **sunucuya özel, tuzlu özeti** (ham değer değil) **30 gün** tutulur; aynı tarayıcı ya da IP başka bir hesapla doğrulanırsa sunucu yetkililerine \"olası alt hesap\" uyarısı gider.
 
 ## Üçüncü taraflar
 - Yapay zekâya yazdığın mesajlar cevap üretilmesi için yapay zekâ sağlayıcısına (NVIDIA NIM, yedek olarak Google Gemini) gönderilir.
 - Müzik, arama ve bildirim özellikleri YouTube, Spotify, Twitch, Kick, Reddit gibi servislerden herkese açık veri okur; bu servislere senin kişisel verin gönderilmez.
+- `/fm bağla` ile ListenBrainz hesabını bağlarsan, AxBot'ta dinlediğin şarkıların sanatçı ve adı ListenBrainz'e gönderilir; verdiğin token yalnızca bunun için saklanır. `/fm kopar` ile durdurursun.
 - Veriler satılmaz, reklam için kullanılmaz.
 
 ## Silme
@@ -238,19 +253,24 @@ pub const POLICY_EN: &str = "\
 
 ## What is stored
 - **Discord IDs:** server, channel, role and user IDs (numbers). Names and avatars are not stored; they are read from Discord when needed.
-- **Activity data:** XP and levels, economy account (wallet, bank, inventory, shares), achievements, prestige, reputation, rank card style, birthday (if you set it), personal playlists, news preferences, highlight words, invite joins.
+- **Activity data:** XP and levels, economy account (wallet, bank, inventory, shares), achievements, prestige, reputation, rank card style, birthday and time zone (if you set them), personal playlists, role-play characters (name, prefix, avatar link), songs AxBot played while you listened (artist, title, time), news preferences, highlight words, invite joins.
 - **Moderation and support records:** cases such as warnings, timeouts and bans with their reasons, staff notes, quarantines, tickets, ban appeals, application answers, suggestions.
 - **Server settings:** settings made by admins in the bot and the dashboard, and server structure backups (roles, channels, permissions; no message content).
 
 ## Message content
 Messages are not stored permanently. Exceptions:
 - If a server has a log channel with \"message deleted\" logging on, a copy of messages is kept in memory (Redis) for **at most 6 hours** so deleted messages can be logged.
+- If a server admin includes messages when taking a backup, the **last 20 messages** of each text channel (author, name, avatar, content, attachment links) stay in the backup until it is deleted. `/info delete-my-data` also removes your messages from every backup.
 - In AI chat, the channel's recent messages are kept for **1 hour** to continue the conversation.
 - Auto-moderation keeps short-lived counters (minutes) for spam and repetition checks.
+
+## Web verification
+If a server turns on web verification, the verification page sets a random ID cookie in your browser. A **salted, server-specific hash** of that cookie and of your IP address (not the raw values) is kept for **30 days**; if the same browser or IP verifies another account, the server's staff get a \"possible alt account\" alert.
 
 ## Third parties
 - Messages you send to the AI are sent to the AI provider (NVIDIA NIM, Google Gemini as a fallback) to generate a reply.
 - Music, search and notification features read public data from services such as YouTube, Spotify, Twitch, Kick and Reddit; your personal data is not sent to them.
+- If you link ListenBrainz with `/fm bağla`, the artist and title of songs you listen to on AxBot are sent to ListenBrainz; your token is stored only for this. `/fm kopar` stops it.
 - Data is never sold or used for advertising.
 
 ## Deletion

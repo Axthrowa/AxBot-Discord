@@ -22,7 +22,7 @@ pub fn dangerous() -> Permissions {
 }
 
 /// Rol dağıtılabilir mi? Değilse sebebini döner.
-pub fn check_role(ctx: &serenity::Context, guild_id: GuildId, role: &Role) -> Result<(), String> {
+pub fn check_role(ctx: impl AsRef<serenity::Cache>, guild_id: GuildId, role: &Role) -> Result<(), String> {
     if role.id == guild_id.everyone_role() {
         return Err("@everyone dağıtılamaz.".to_owned());
     }
@@ -42,9 +42,10 @@ pub fn check_role(ctx: &serenity::Context, guild_id: GuildId, role: &Role) -> Re
     Ok(())
 }
 
-pub fn bot_top_position(ctx: &serenity::Context, guild_id: GuildId) -> u16 {
-    let bot_id = ctx.cache.current_user().id;
-    ctx.cache.guild(guild_id).map_or(0, |guild| {
+pub fn bot_top_position(ctx: impl AsRef<serenity::Cache>, guild_id: GuildId) -> u16 {
+    let cache = ctx.as_ref();
+    let bot_id = cache.current_user().id;
+    cache.guild(guild_id).map_or(0, |guild| {
         guild.members.get(&bot_id).map_or(0, |bot| {
             bot.roles
                 .iter()

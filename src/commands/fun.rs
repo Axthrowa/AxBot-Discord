@@ -771,7 +771,16 @@ async fn zar(
     #[min = 2]
     #[max = 100]
     sides: Option<u8>,
+    #[rename = "ifade"]
+    #[description = "Zar ifadesi (ör. 2d6+3, d20); verilirse adet ve yüz yok sayılır"]
+    #[max_length = 20]
+    expr: Option<String>,
 ) -> Result<(), Error> {
+    if let Some(expr) = expr {
+        let text = crate::proxy::roll_text(&expr).unwrap_or_else(|| "❌ Geçersiz ifade. Örnek: `2d6+3` (1-20 zar, 2-1000 yüz).".to_owned());
+        ctx.say(text).await?;
+        return Ok(());
+    }
     let (count, sides) = (count.unwrap_or(1), sides.unwrap_or(6));
     let rolls: Vec<u64> = (0..count).map(|_| 1 + crate::rand_util::below(u64::from(sides))).collect();
     let total: u64 = rolls.iter().sum();
@@ -1063,7 +1072,18 @@ async fn button_poll(ctx: Context<'_>, question: &str, options: &[String], lengt
 #[poise::command(
     slash_command,
     guild_only,
-    subcommands("hayvan_koleksiyon", "hayvan_siralama", "hayvan_liste", "hayvan_kanal"),
+    subcommands(
+        "hayvan_koleksiyon",
+        "hayvan_siralama",
+        "hayvan_liste",
+        "hayvan_takas",
+        "hayvan_duello",
+        "hayvan_sat",
+        "hayvan_pazar",
+        "hayvan_al",
+        "hayvan_ilan_kaldir",
+        "hayvan_kanal"
+    ),
     subcommand_required,
     category = "Eğlence"
 )]
@@ -1129,13 +1149,225 @@ async fn hayvan_liste(ctx: Context<'_>) -> Result<(), Error> {
     };
     let lines = ANIMALS
         .iter()
-        .map(|a| format!("{} **{}** · _{}_ · {}", a.emoji, a.name, a.rarity.label(), economy::cash(guild_id, a.rarity.reward())))
+        .map(|a| {
+            let season = if a.season.is_some() { format!(" · 📅 {}", a.season_label()) } else { String::new() };
+            format!("{} **{}** · _{}_ · {}{season}", a.emoji, a.name, a.rarity.label(), economy::cash(guild_id, a.rarity.reward()))
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    let embed = game_embed("📖 Hayvan ansiklopedisi", lines)
-        .footer(CreateEmbedFooter::new("Yaygın %60 · Nadir %25 · Epik %11 · Efsanevi %4"));
+    let embed = game_embed("📖 Hayvan ansiklopedisi", lines).footer(CreateEmbedFooter::new(format!(
+        "Yaygın %60 · Nadir %25 · Epik %11 · Efsanevi %4 · Sezonluk %{} (yalnızca kendi aylarında)",
+        content::SEASONAL_CHANCE
+    )));
     ctx.send(CreateReply::default().embed(embed)).await?;
     Ok(())
+}
+
+/// Komutu kullananın koleksiyonundaki hayvanlar.
+async fn autocomplete_mine(ctx: Context<'_>, partial: &str) -> Vec<String> {
+    let Some(guild) = ctx.guild_id() else {
+        return Vec::new();
+    };
+    let owned = animals::collection(&ctx.data().db, guild, ctx.author().id).await.unwrap_or_default();
+    let key = crate::games::hangman::tr_lower(partial);
+    owned
+        .iter()
+        .filter_map(|(id, _)| content::find_animal(id))
+        .filter(|a| crate::games::hangman::tr_lower(a.name).contains(&key))
+        .map(|a| a.name.to_owned())
+        .take(25)
+        .collect()
+}
+
+async fn autocomplete_any(_ctx: Context<'_>, partial: &str) -> Vec<String> {
+    let key = crate::games::hangman::tr_lower(partial);
+    ANIMALS.iter().filter(|a| crate::games::hangman::tr_lower(a.name).contains(&key)).map(|a| a.name.to_owned()).take(25).collect()
+}
+
+fn named_animal(input: &str) -> Result<&'static content::Animal, String> {
+    content::find_animal(input).ok_or_else(|| format!("“{input}” diye bir hayvan yok. `/hayvan liste` ile bakabilirsin."))
+}
+
+async fn owns(ctx: Context<'_>, guild: serenity::GuildId, animal: &content::Animal) -> Result<bool, Error> {
+    Ok(animals::collection(&ctx.data().db, guild, ctx.author().id).await?.iter().any(|(id, _)| id == animal.id))
+}
+
+/// Teklif mesajı: yalnızca hedef üye etiketlenir, Kabul / Reddet düğmeleriyle.
+async fn send_offer(ctx: Context<'_>, offer: animals::Offer, text: String) -> Result<(), Error> {
+    let target = match &offer {
+        animals::Offer::Trade { to, .. } | animals::Offer::Duel { to, .. } => *to,
+    };
+    let id = ctx.data().animals.offer(offer);
+    let buttons = vec![
+        CreateButton::new(format!("{}offer:{id}:ok", animals::PREFIX)).label("Kabul").style(ButtonStyle::Success),
+        CreateButton::new(format!("{}offer:{id}:no", animals::PREFIX)).label("Reddet").style(ButtonStyle::Danger),
+    ];
+    ctx.send(
+        CreateReply::default()
+            .content(format!("{text}\n-# 10 dakika içinde cevaplanmazsa geçersiz olur."))
+            .components(vec![CreateActionRow::Buttons(buttons)])
+            .allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![target])),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Hayvanını bir üyeyle takas eder ya da ona hediye eder.
+#[poise::command(slash_command, guild_only, rename = "takas")]
+async fn hayvan_takas(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Takas yapacağın üye"]
+    member: serenity::User,
+    #[description = "Vereceğin hayvan"]
+    #[autocomplete = "autocomplete_mine"]
+    ver: String,
+    #[description = "Karşılığında istediğin hayvan (boşsa hediye)"]
+    #[autocomplete = "autocomplete_any"]
+    al: Option<String>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    if member.id == ctx.author().id || member.bot {
+        return reply_private(ctx, "Kendinle ya da bir botla takas yapamazsın.").await;
+    }
+    let give = match named_animal(&ver) {
+        Ok(a) => a,
+        Err(e) => return reply_private(ctx, e).await,
+    };
+    let want = match al.as_deref().map(named_animal).transpose() {
+        Ok(a) => a,
+        Err(e) => return reply_private(ctx, e).await,
+    };
+    if !owns(ctx, guild, give).await? {
+        return reply_private(ctx, format!("Koleksiyonunda {} {} yok.", give.emoji, give.name)).await;
+    }
+    let text = match want {
+        Some(w) => format!(
+            "🤝 {}, {} sana {} **{}** veriyor; karşılığında senin {} **{}** hayvanını istiyor.",
+            member.mention(), ctx.author().mention(), give.emoji, give.name, w.emoji, w.name
+        ),
+        None => format!("🎁 {}, {} sana {} **{}** hediye etmek istiyor.", member.mention(), ctx.author().mention(), give.emoji, give.name),
+    };
+    send_offer(ctx, animals::Offer::Trade { from: ctx.author().id, to: member.id, give, want }, text).await
+}
+
+/// Hayvanınla bir üyeye meydan okur; kazanan bahsi alır.
+#[poise::command(slash_command, guild_only, rename = "düello")]
+async fn hayvan_duello(
+    ctx: Context<'_>,
+    #[description = "Meydan okuyacağın üye"] rakip: serenity::User,
+    #[description = "Düelloya sokacağın hayvan"]
+    #[autocomplete = "autocomplete_mine"]
+    hayvan: String,
+    #[description = "İkinizin de koyacağı para (boşsa bahissiz)"]
+    #[min = 1]
+    #[max = 1_000_000]
+    bahis: Option<i64>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    if rakip.id == ctx.author().id || rakip.bot {
+        return reply_private(ctx, "Kendinle ya da bir botla düello yapamazsın.").await;
+    }
+    let animal = match named_animal(&hayvan) {
+        Ok(a) => a,
+        Err(e) => return reply_private(ctx, e).await,
+    };
+    if !owns(ctx, guild, animal).await? {
+        return reply_private(ctx, format!("Koleksiyonunda {} {} yok.", animal.emoji, animal.name)).await;
+    }
+    let bet = bahis.unwrap_or(0);
+    if bet > 0 && economy::account(&ctx.data().db, guild, ctx.author().id).await?.wallet < bet {
+        return reply_private(ctx, "Cüzdanında bu bahse yetecek para yok.").await;
+    }
+    let stake = if bet > 0 { format!(" Bahis: **{}** (kazanan ikisini de alır).", economy::cash(guild, bet)) } else { String::new() };
+    let text = format!(
+        "⚔️ {}, {} seni {} **{}** ile düelloya çağırıyor!{stake}\nKabul edersen en güçlü hayvanınla girersin; güç = nadirlik + zar.",
+        rakip.mention(), ctx.author().mention(), animal.emoji, animal.name
+    );
+    send_offer(ctx, animals::Offer::Duel { from: ctx.author().id, to: rakip.id, animal, bet }, text).await
+}
+
+/// Hayvanını sunucu pazarında satışa koyar.
+#[poise::command(slash_command, guild_only, rename = "sat")]
+async fn hayvan_sat(
+    ctx: Context<'_>,
+    #[description = "Satacağın hayvan"]
+    #[autocomplete = "autocomplete_mine"]
+    hayvan: String,
+    #[description = "Fiyat"]
+    #[min = 1]
+    #[max = 1_000_000]
+    fiyat: i64,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let animal = match named_animal(&hayvan) {
+        Ok(a) => a,
+        Err(e) => return reply_private(ctx, e).await,
+    };
+    match animals::sell(&ctx.data().db, guild, ctx.author().id, animal, fiyat).await? {
+        animals::Sell::Listed(id) => {
+            ctx.say(format!(
+                "🏷️ {} **{}** pazarda: **{}** · ilan `#{id}`. Alan olursa para cüzdanına gelir; `/hayvan ilan-kaldır numara:{id}` ile geri alabilirsin.",
+                animal.emoji, animal.name, economy::cash(guild, fiyat)
+            ))
+            .await?;
+            Ok(())
+        }
+        animals::Sell::NotOwned => reply_private(ctx, format!("Koleksiyonunda {} {} yok.", animal.emoji, animal.name)).await,
+        animals::Sell::TooMany => reply_private(ctx, format!("En fazla {} açık ilanın olabilir.", animals::MAX_LISTINGS)).await,
+    }
+}
+
+/// Sunucu pazarındaki ilanlar (en ucuzdan).
+#[poise::command(slash_command, guild_only, rename = "pazar")]
+async fn hayvan_pazar(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let listings = animals::market(&ctx.data().db, guild, 20).await?;
+    let description = if listings.is_empty() {
+        "Pazarda ilan yok. `/hayvan sat` ile ilk ilanı sen ver.".to_owned()
+    } else {
+        listings
+            .iter()
+            .map(|l| format!("`#{}` {} **{}** · _{}_ — **{}** · {}", l.id, l.animal.emoji, l.animal.name, l.animal.rarity.label(), economy::cash(guild, l.price), l.seller.mention()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let embed = game_embed("🛒 Hayvan pazarı", description).footer(CreateEmbedFooter::new("Satın almak için: /hayvan al numara:<ilan>"));
+    ctx.send(CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+/// Pazardaki bir ilanı satın alır.
+#[poise::command(slash_command, guild_only, rename = "al")]
+async fn hayvan_al(ctx: Context<'_>, #[description = "İlan numarası (/hayvan pazar)"] #[min = 1] numara: i64) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    match animals::buy(&ctx.data().db, guild, ctx.author().id, numara).await? {
+        animals::Buy::Bought(l) => {
+            ctx.send(
+                CreateReply::default()
+                    .content(format!(
+                        "✅ {} {} **{}** hayvanını {} karşılığında satın aldı.",
+                        ctx.author().mention(), l.seller.mention(), format_args!("{} {}", l.animal.emoji, l.animal.name), economy::cash(guild, l.price)
+                    ))
+                    .allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![l.seller])),
+            )
+            .await?;
+            Ok(())
+        }
+        animals::Buy::NotFound => reply_private(ctx, "Bu numarada bir ilan yok (satılmış ya da kaldırılmış olabilir).").await,
+        animals::Buy::Own => reply_private(ctx, "Kendi ilanını alamazsın; `/hayvan ilan-kaldır` ile geri alabilirsin.").await,
+        animals::Buy::Poor(price) => reply_private(ctx, format!("Cüzdanında yeterli para yok ({} gerekli).", economy::cash(guild, price))).await,
+    }
+}
+
+/// Kendi ilanını kaldırır; hayvan koleksiyonuna döner.
+#[poise::command(slash_command, guild_only, rename = "ilan-kaldır")]
+async fn hayvan_ilan_kaldir(ctx: Context<'_>, #[description = "İlan numarası"] #[min = 1] numara: i64) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    match animals::unlist(&ctx.data().db, guild, ctx.author().id, numara).await? {
+        Some(a) => reply_private(ctx, format!("🗑️ İlan kaldırıldı; {} {} koleksiyonuna döndü.", a.emoji, a.name)).await,
+        None => reply_private(ctx, "Bu numarada senin bir ilanın yok.").await,
+    }
 }
 
 /// Hayvanların belireceği kanalı ayarlar (boşsa oyun kapanır).

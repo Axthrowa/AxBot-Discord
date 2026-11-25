@@ -7,19 +7,45 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use poise::serenity_prelude::{ChannelId, GuildId, RoleId};
+use poise::serenity_prelude::{ChannelId, ChannelType, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, section, Input, Options};
+use super::plugins::{checkbox, checklist, field, section, Input, Options, Tabs};
 use crate::automod::config::{self, WordList, MAX_CUSTOM_WORDS};
-use crate::automod::rules::{clean_domains, ModSettings, RestrictKind, Restricted, Rule, RuleAction, LOG_EVENTS};
+use super::schema::{self, Field, Kind};
+use crate::automod::rules::{clean_domains, ModSettings, RestrictKind, Rule, RuleAction, LOG_EVENTS, LOG_GROUPS};
 use crate::guild_config::Setting;
 use crate::moderation::{self, duration, Punishment, PunishmentRule};
 use crate::web::{escape, WebState};
 
 const MAX_DOMAINS: usize = 100;
-const MAX_RESTRICTED: usize = 25;
 const MAX_PUNISHMENTS: usize = 10;
+
+fn restrict_choices() -> Vec<(&'static str, &'static str)> {
+    RestrictKind::ALL.iter().map(|(_, code, label)| (*code, *label)).collect()
+}
+
+static RESTRICTED: Field = Field {
+    key: "restricted",
+    label: "Kısıtlı kanallar",
+    hint: "",
+    kind: Kind::List {
+        item: &[
+            Field { key: "channel", label: "Kanal", hint: "Boş bırakırsan yeni kısıtlı kanal eklenmez. Kanal zaten listedeyse türü değişir.", kind: Kind::Channel },
+            Field {
+                key: "kind",
+                label: "İzin verilen",
+                hint: "Uymayan mesajlar silinir. \"Sadece komutlar\": eğik çizgi komutları ve <code>!etiket</code> mesajları.",
+                kind: Kind::Choice(restrict_choices),
+            },
+        ],
+        max: 25,
+        unique: &["channel"],
+        replace: true,
+        empty: "Henüz kısıtlı kanal yok.",
+        add: "Yeni kısıtlı kanal",
+    },
+};
 
 fn number_input(name: &str, value: impl std::fmt::Display, min: u32, max: u32) -> String {
     format!("<input type=\"number\" name=\"{name}\" value=\"{value}\" min=\"{min}\" max=\"{max}\">")
@@ -44,12 +70,13 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     let punishments = moderation::punishments(&state.db, guild_id).await?;
     let s = &legacy.settings;
 
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", s.enabled, "Otomatik moderasyon açık")
             + &checkbox("exempt_staff", s.exempt_staff, "Yetkililer muaf (sunucu sahibi, Yönetici ve Mesajları Yönet izni olanlar)")
             + "<p class=\"note\">Botlar otomatik moderasyondan hiçbir zaman etkilenmez.</p>",
-    );
+    ));
 
     // Kurallar: her biri için eylem seçimi.
     let mut rules = String::from("<table><tr><th>Kural</th><th style=\"width:260px\">Eylem</th></tr>");
@@ -63,9 +90,9 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         let _ = write!(rules, "<tr><td><b>{}</b><div class=\"note\">{}</div></td><td>{select}</td></tr>", escape(name), escape(about));
     }
     rules.push_str("</table><p class=\"note\">\"Üyeyi uyar\" seçilirse bot adına bir uyarı kaydedilir; uyarılar aşağıdaki otomatik cezaları tetikleyebilir.</p>");
-    out.push_str(&section("Otomatik moderasyon kuralları", rules));
+    tabs.add("Kurallar", &section("Otomatik moderasyon kuralları", rules));
 
-    out.push_str(&section(
+    tabs.add("Kurallar", &section(
         "Eşikler",
         field("Büyük harf oranı (%)", &number_input("caps_percent", settings.caps_percent, 30, 100), "Mesajdaki harflerin en az bu kadarı büyükse.")
             + &field("Büyük harf: en az harf sayısı", &number_input("caps_min_letters", settings.caps_min_letters, 5, 200), "Daha kısa mesajlar sayılmaz.")
@@ -73,11 +100,11 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &field("Spoiler sınırı", &number_input("spoiler_limit", settings.spoiler_limit, 1, 50), "")
             + &field("Bahsetme sınırı", &number_input("mention_limit", settings.mention_limit, 1, 50), "")
             + &field("Tekrar sınırı", &number_input("repeat_limit", settings.repeat_limit, 2, 20), "Aynı mesaj bir dakikada bu kadar kez gönderilirse.")
-            + &field("Spam: mesaj sayısı", &number_input("spam_max_messages", s.spam_max_messages, 2, 30), "")
-            + &field("Spam: süre (saniye)", &number_input("spam_window_secs", s.spam_window_secs, 2, 60), "Bu sürede yukarıdaki sayıdan fazla mesaj gönderilirse."),
+            + &field("Spam: ısı sınırı", &number_input("spam_max_messages", s.spam_max_messages, 2, 30), "Düz mesaj 1 puan; etiket, bağlantı ve ek dosya puanı artırır (mesaj başına en çok 5). Süre içinde sınırı aşan spam sayılır.")
+            + &field("Spam: süre (saniye)", &number_input("spam_window_secs", s.spam_window_secs, 2, 60), "Isı bu süre sonunda sıfırlanır."),
     ));
 
-    out.push_str(&section(
+    tabs.add("Kurallar", &section(
         "Kelime listeleri",
         field(
             "Yasaklı kelimeler (her satıra bir tane)",
@@ -91,7 +118,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         ),
     ));
 
-    out.push_str(&section(
+    tabs.add("Kurallar", &section(
         "İzin verilen alan adları",
         field(
             "Harici bağlantı kuralından muaf siteler",
@@ -100,13 +127,13 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         ),
     ));
 
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section(
         "Muaf roller",
         "<p class=\"note\" style=\"margin:0 0 8px\">Bu rollerden birine sahip üyeler otomatik moderasyondan etkilenmez.</p>".to_owned()
             + &checklist("exempt_role", &options.all_roles, "@ ", &settings.exempt_roles),
     ));
 
-    out.push_str(&section(
+    tabs.add("Cezalar", &section(
         "Karantina",
         field(
             "Karantina rolü",
@@ -116,7 +143,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     ));
 
     let shortcuts: Vec<String> = settings.reason_shortcuts.iter().map(|(name, text)| format!("{name} = {text}")).collect();
-    out.push_str(&section(
+    tabs.add("Cezalar", &section(
         "Sebep kısayolları",
         field(
             "Kısa ad = tam sebep (her satıra bir tane)",
@@ -126,42 +153,13 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     ));
 
     // Kısıtlı kanallar.
-    let mut restricted = String::new();
-    if settings.restricted.is_empty() {
-        restricted.push_str("<p class=\"note\">Henüz kısıtlı kanal yok.</p>");
-    } else {
-        restricted.push_str("<table><tr><th>Kanal</th><th>İzin verilen</th><th>Kaldır</th></tr>");
-        for entry in &settings.restricted {
-            let name = options
-                .channels
-                .iter()
-                .find(|(id, _)| *id == entry.channel)
-                .map_or_else(|| "(silinmiş kanal)".to_owned(), |(_, name)| format!("# {name}"));
-            let _ = write!(
-                restricted,
-                "<tr><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"restricted_del\" value=\"{}\"></td></tr>",
-                escape(&name),
-                entry.kind.label(),
-                entry.channel
-            );
-        }
-        restricted.push_str("</table>");
-    }
-    let mut kinds = String::from("<select name=\"restricted_kind\">");
-    for (_, code, label) in RestrictKind::ALL {
-        let _ = write!(kinds, "<option value=\"{code}\">{label}</option>");
-    }
-    kinds.push_str("</select>");
-    out.push_str(&section(
-        "Kısıtlı kanallar",
-        restricted
-            + "<div style=\"height:14px\"></div>"
-            + &field("Yeni kısıtlı kanal", &options.channel_select("restricted_channel", None), "")
-            + &field("İzin verilen içerik", &kinds, "Uymayan mesajlar silinir. \"Sadece komutlar\": eğik çizgi komutları ve <code>!etiket</code> mesajları.")
-            + &checkbox("restricted_reply", settings.restricted_reply, "Mesaj silinince kanalda kısa bir uyarı göster")
-            + &checkbox("restricted_dm", settings.restricted_dm, "Mesaj silinince yazara özelden haber ver"),
-    ));
-    out.push_str(&section(
+    tabs.add("Kurallar", &(schema::list_section(&RESTRICTED, &serde_json::to_value(&settings.restricted)?, options)
+        + &section(
+            "Kısıtlı kanallarda silinince",
+            checkbox("restricted_reply", settings.restricted_reply, "Mesaj silinince kanalda kısa bir uyarı göster")
+                + &checkbox("restricted_dm", settings.restricted_dm, "Mesaj silinince yazara özelden haber ver"),
+        )));
+    tabs.add("Gelişmiş", &section(
         "Takma ad denetimi",
         checkbox("nick_filter", settings.nick_filter, "Yasaklı kelime içeren takma adları değiştir")
             + &checkbox("dehoist", settings.dehoist, "Listede üste çıkmak için başa konan işaretleri (!, ., 0…) temizle")
@@ -190,7 +188,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         }
         table.push_str("</table>");
     }
-    out.push_str(&section(
+    tabs.add("Cezalar", &section(
         "Otomatik cezalar",
         table
             + "<div style=\"height:14px\"></div>"
@@ -204,7 +202,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &field("Ceza süresi", &text_input("punish_duration", "örn. 1sa, 1g"), "Susturmada boşsa 1 saat; yasakta boşsa kalıcı; atmada kullanılmaz.")
             + &field("Sayılan süre", &text_input("punish_window", "örn. 1sa, 7g"), "Boşsa üyenin tüm aktif uyarıları sayılır; doluysa sadece bu süre içindekiler."),
     ));
-    Ok((out, s.enabled))
+    Ok((tabs.render(), s.enabled))
 }
 
 /// Metin kutusundaki kelimeleri doğrular; ilk geçersiz kelimede hata.
@@ -306,16 +304,8 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     settings.quarantine_role = input.role("quarantine_role")?.map(RoleId::get);
     settings.reason_shortcuts = moderation::parse_shortcuts(input.raw("reason_shortcuts")).map_err(|_| "kisayol")?;
 
-    let removed: Vec<u64> = input.all("restricted_del").into_iter().map(|raw| raw.parse().map_err(|_| "kanal")).collect::<Result<_, _>>()?;
-    settings.restricted.retain(|r| !removed.contains(&r.channel));
-    if let Some(channel) = input.channel("restricted_channel")? {
-        let kind = RestrictKind::from_code(input.raw("restricted_kind")).ok_or("hata")?;
-        settings.restricted.retain(|r| r.channel != channel.get());
-        settings.restricted.push(Restricted { channel: channel.get(), kind });
-    }
-    if settings.restricted.len() > MAX_RESTRICTED {
-        return Err("limit");
-    }
+    let restricted = schema::list_apply(&RESTRICTED, input, &serde_json::to_value(&settings.restricted).map_err(|_| "hata")?)?;
+    settings.restricted = serde_json::from_value(restricted).map_err(|_| "hata")?;
     settings.restricted_reply = input.checked("restricted_reply");
     settings.restricted_dm = input.checked("restricted_dm");
     settings.nick_filter = input.checked("nick_filter");
@@ -358,7 +348,8 @@ pub async fn log_fields(state: &WebState, guild_id: GuildId, options: &Options) 
     let settings = state.settings.get::<ModSettings>(&state.db, guild_id).await?;
     let mod_channel = state.modlog.channel(&state.db, guild_id).await?;
 
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Kayıt kanalları",
         field(
             "Olay kayıt kanalı",
@@ -366,10 +357,17 @@ pub async fn log_fields(state: &WebState, guild_id: GuildId, options: &Options) 
             "Mesaj, üye, rol, ses, kanal ve sunucu olayları. Sadece yetkililerin gördüğü bir kanal seç.",
         ) + &field(
             "Moderasyon kayıt kanalı",
-            &options.channel_select("mod_channel", mod_channel),
-            "Yasaklama, atma, susturma, uyarı vakaları, otomatik moderasyon ve bilet kayıtları. Aynı kanal olabilir.",
+            &Options::select("mod_channel", &mod_channels(state, guild_id, options), "# ", mod_channel.map(ChannelId::get), "— Kapalı —"),
+            "Yasaklama, atma, susturma, uyarı vakaları, otomatik moderasyon ve bilet kayıtları. Aynı kanal olabilir. Forum kanalı seçersen her kayıt ayrı bir gönderi olur.",
         ),
+    ));
+    let mut groups = String::from(
+        "<p class=\"note\" style=\"margin:0 0 8px\">İstersen her olay grubunu ayrı bir kanala gönder. Boş bırakılan grup yukarıdaki olay kayıt kanalına gider.</p>",
     );
+    for (key, name) in LOG_GROUPS {
+        groups += &field(name, &Options::select(&format!("group_{key}"), &options.channels, "# ", settings.log.group_channels.get(key).copied(), "— Olay kayıt kanalı —"), "");
+    }
+    tabs.add("Ayarlar", &section("Olay türüne göre kanal", groups));
 
     let mut events = String::new();
     let mut group = "";
@@ -391,19 +389,28 @@ pub async fn log_fields(state: &WebState, guild_id: GuildId, options: &Options) 
     if !group.is_empty() {
         events.push_str("</div>");
     }
-    out.push_str(&section("Kaydedilecek olaylar", events));
+    tabs.add("Olaylar", &section("Kaydedilecek olaylar", events));
 
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "Yok sayılan kanallar",
         "<p class=\"note\" style=\"margin:0 0 8px\">Bu kanallarda düzenlenen ve silinen mesajlar kaydedilmez.</p>".to_owned()
             + &checklist("ignored_channel", &options.channels, "# ", &settings.log.ignored_channels),
     ));
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "Ek ayarlar",
         checkbox("skip_bots", settings.log.skip_bots, "Botların yaptığı işlemleri kaydetme")
             + &checkbox("hide_avatars", settings.log.hide_avatars, "Kayıtlarda profil resmi gösterme"),
     ));
-    Ok((out, cfg.event_log_channel.is_some()))
+    Ok((tabs.render(), cfg.event_log_channel.is_some()))
+}
+
+/// Moderasyon kaydı forum kanalına da gidebilir (her vaka ayrı gönderi).
+fn mod_channels(state: &WebState, guild_id: GuildId, options: &Options) -> Vec<(u64, String)> {
+    let mut list = options.channels.clone();
+    if let Some(guild) = state.cache.guild(guild_id) {
+        list.extend(guild.channels.values().filter(|c| c.kind == ChannelType::Forum).map(|c| (c.id.get(), c.name.clone())));
+    }
+    list
 }
 
 pub async fn log_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
@@ -412,12 +419,18 @@ pub async fn log_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) ->
         "hata"
     };
     let channel = input.channel("channel")?;
-    let mod_channel: Option<ChannelId> = input.channel("mod_channel")?;
+    let mod_channel = input.id("mod_channel", &mod_channels(state, guild_id, input.options), "kanal")?.map(ChannelId::new);
     let enabled = input.all("event");
     if enabled.iter().any(|key| !LOG_EVENTS.iter().any(|(known, _, _)| known == key)) {
         return Err("hata");
     }
     let ignored = input.ids("ignored_channel", &input.options.channels, "kanal")?;
+    let mut group_channels = std::collections::BTreeMap::new();
+    for (key, _) in LOG_GROUPS {
+        if let Some(channel) = input.channel(&format!("group_{key}"))? {
+            group_channels.insert(key.to_owned(), channel.get());
+        }
+    }
 
     let current = state.settings.get::<ModSettings>(&state.db, guild_id).await.map_err(failed)?;
     let mut settings = (*current).clone();
@@ -425,6 +438,7 @@ pub async fn log_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) ->
     settings.log.ignored_channels = ignored;
     settings.log.skip_bots = input.checked("skip_bots");
     settings.log.hide_avatars = input.checked("hide_avatars");
+    settings.log.group_channels = group_channels;
 
     state.configs.set(&state.db, guild_id, Setting::EventLog(channel)).await.map_err(failed)?;
     state.modlog.set_channel(&state.db, guild_id, mod_channel).await.map_err(failed)?;
@@ -438,15 +452,16 @@ pub async fn log_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) ->
 pub async fn native_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     use crate::nativeautomod::{self, NativeAutomodSettings};
     let settings = state.settings.get::<NativeAutomodSettings>(&state.db, guild_id).await?;
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Filtreler", &section(
         "Hazır filtreler (Discord'un kendi listeleri)",
         checkbox("profanity", settings.profanity, "Küfür ve argo")
             + &checkbox("sexual", settings.sexual, "Cinsel içerik")
             + &checkbox("slurs", settings.slurs, "Hakaret ve nefret söylemi")
             + "<p class=\"note\">Discord bu listeleri kendisi günceller (İngilizce ağırlıklıdır). Türkçe küfürler için aşağıdaki kelime listesini ya da "
             + "<b>Moderasyon</b> sayfasındaki botun kendi filtresini kullan.</p>",
-    );
-    out.push_str(&section(
+    ));
+    tabs.add("Filtreler", &section(
         "Yasaklı kelimeler",
         field(
             "Kelimeler",
@@ -458,7 +473,7 @@ pub async fn native_fields(state: &WebState, guild_id: GuildId, options: &Option
             "0 = susturma, yalnızca engelle. En fazla 4 hafta.",
         ),
     ));
-    out.push_str(&section(
+    tabs.add("Spam", &section(
         "Toplu etiket ve spam",
         field(
             "Bir mesajda en fazla kaç etiket",
@@ -466,7 +481,7 @@ pub async fn native_fields(state: &WebState, guild_id: GuildId, options: &Option
             "0 = kapalı. Ör. 5: altıncı farklı kişiyi/rolü etiketleyen mesaj engellenir.",
         ) + &checkbox("native_spam", settings.spam, "Discord'un spam sezgisini aç (şüpheli bağlantı ve toplu mesajlar)"),
     ));
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section(
         "Ortak ayarlar",
         field("Engellenen mesajlar şu kanala bildirilsin", &options.channel_select("alert_channel", settings.alert_channel.filter(|c| *c != 0).map(ChannelId::new)), "Boşsa bildirilmez.")
             + &field(
@@ -483,7 +498,7 @@ pub async fn native_fields(state: &WebState, guild_id: GuildId, options: &Option
             + "<b>Sunucuyu Yönet</b> izni olmalı (susturma için <b>Üyelere Zaman Aşımı Uygula</b> da). Discord sunucu başına yalnızca bir hazır filtre "
             + "ve bir spam kuralına izin verir: sunucuda zaten varsa önce onu kapat.</p>",
     ));
-    Ok((out, settings.is_active()))
+    Ok((tabs.render(), settings.is_active()))
 }
 
 pub async fn native_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {

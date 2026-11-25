@@ -142,6 +142,9 @@ async fn form_ekle(
         .filter(|q| !q.is_empty())
         .take(modals::MAX_FIELDS)
         .collect();
+    if applications::validate_questions(&questions).is_err() {
+        return reply_private(ctx, "❌ Sorulardan biri geçersiz. Seçim sorusu `[seç] Soru | A | B` biçiminde, en az 2 seçenekli olmalı; daha uzun formlar için paneli kullan.").await;
+    }
     if let Err(e) = applications::create_form(&ctx.data().db, guild_id, &name, &questions, review_channel.id, rol.as_ref().map(|r| r.id)).await {
         return reply_private(ctx, format!("❌ {e}")).await;
     }

@@ -68,13 +68,6 @@ impl Target {
 
 /// Kayıt kanalı ayarlıysa ve `event` açıksa hedefi döner (çağıran yoksa hemen çıkar).
 async fn target(data: &Data, guild_id: GuildId, event: &str) -> Option<Target> {
-    let channel = match data.guild_configs.get(&data.db, guild_id).await {
-        Ok(cfg) => cfg.event_log_channel?,
-        Err(e) => {
-            warn!(guild = %guild_id, error = ?e, "Sunucu ayarları okunamadı");
-            return None;
-        }
-    };
     let settings = match data.settings.get::<ModSettings>(&data.db, guild_id).await {
         Ok(settings) => settings,
         Err(e) => {
@@ -82,7 +75,21 @@ async fn target(data: &Data, guild_id: GuildId, event: &str) -> Option<Target> {
             Arc::new(ModSettings::default())
         }
     };
-    settings.log.logs(event).then_some(Target { channel, settings })
+    if !settings.log.logs(event) {
+        return None;
+    }
+    // Olayın grubuna ayrı kanal seçildiyse oraya, yoksa genel olay kanalına.
+    let channel = match settings.log.channel_for(event) {
+        Some(id) => ChannelId::new(id),
+        None => match data.guild_configs.get(&data.db, guild_id).await {
+            Ok(cfg) => cfg.event_log_channel?,
+            Err(e) => {
+                warn!(guild = %guild_id, error = ?e, "Sunucu ayarları okunamadı");
+                return None;
+            }
+        },
+    };
+    Some(Target { channel, settings })
 }
 
 async fn send(ctx: &serenity::Context, channel: ChannelId, embed: CreateEmbed) {

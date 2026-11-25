@@ -10,7 +10,7 @@ use tracing::warn;
 use super::auth;
 use super::can_manage;
 use super::pages::forbidden;
-use super::plugins::{checkbox, checklist, field, section, textarea, Input, Options, TEMPLATE_HINT};
+use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs, MESSAGE_MAX, TEMPLATE_HINT};
 use crate::cards::{self, WelcomeSettings, DEFAULT_SUBTITLE, DEFAULT_TITLE};
 use crate::guild_config::Setting;
 use crate::members::DEFAULT_DM;
@@ -18,6 +18,8 @@ use crate::web::{escape, WebState};
 
 const CARD_TEXT_MAX: usize = 100;
 const URL_MAX: usize = 300;
+/// Karşılama mesajı değişkenleri (`members::welcome_message`).
+const JOIN_VARS: &[&str] = &["{kullanıcı}", "{isim}", "{sunucu}", "{üye}"];
 
 fn text_input(name: &str, value: Option<&str>, placeholder: &str, max: usize) -> String {
     format!(
@@ -46,23 +48,53 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     }
     themes.push_str("</div>");
 
-    let mut out = section(
-        "Hoş geldin mesajı",
-        field("Kanal", &options.channel_select("welcome_channel", cfg.welcome_channel), "")
-            + &field(
-                "Mesaj",
-                &textarea("welcome_message", cfg.welcome_message.as_deref(), "Boş: temalı hazır mesajlar"),
-                TEMPLATE_HINT,
-            ),
+    let mut tabs = Tabs::default();
+    tabs.add(
+        "Mesajlar",
+        &section(
+            "Hoş geldin mesajı",
+            field("Kanal", &options.channel_select("welcome_channel", cfg.welcome_channel), "")
+                + &field(
+                    "Mesaj",
+                    &message_editor("welcome_message", cfg.welcome_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, JOIN_VARS),
+                    TEMPLATE_HINT,
+                ),
+        ),
+    );
+    tabs.add(
+        "Mesajlar",
+        &section(
+            "Veda mesajı",
+            field("Kanal", &options.channel_select("goodbye_channel", cfg.goodbye_channel), "")
+                + &field(
+                    "Mesaj",
+                    &message_editor("goodbye_message", cfg.goodbye_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
+                    "Ayrılan kişi etiketlenmez; <code>{isim}</code> kullan.",
+                ),
+        ),
+    );
+    tabs.add(
+        "Mesajlar",
+        &section(
+            "Özelden karşılama",
+            checkbox("dm", settings.dm, "Yeni üyeye özel mesaj gönder")
+                + &field(
+                    "Özel mesaj",
+                    &message_editor("dm_message", settings.dm_message.as_deref(), DEFAULT_DM, MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
+                    "Değişkenler: <code>{isim}</code>, <code>{sunucu}</code>, <code>{üye}</code>. Üyenin özel mesajları kapalıysa gönderilemez.",
+                ),
+        ),
+    );
+    tabs.add(
+        "Mesajlar",
+        &section(
+            "Hazır mesaj temaları",
+            themes + "<p class=\"note\">Mesaj kutuları boşken karşılama ve vedalar bu temaların GIF'li hazır mesajlarından seçilir. \
+                       Hiçbiri seçili değilse hepsi karışık kullanılır.</p>",
+        ),
     );
 
-    out.push_str(&section(
-        "Hazır mesaj temaları",
-        themes + "<p class=\"note\">Mesaj kutuları boşken karşılama ve vedalar bu temaların GIF'li hazır mesajlarından seçilir. \
-                   Hiçbiri seçili değilse hepsi karışık kullanılır.</p>",
-    ));
-
-    out.push_str(&section(
+    tabs.add("Kart", &section(
         "Karşılama kartı",
         checkbox("card", settings.card, "Karşılama mesajına resimli kart ekle (temalı GIF'in yerine geçer)")
             + &field("Başlık", &text_input("card_title", settings.card_title.as_deref(), DEFAULT_TITLE, CARD_TEXT_MAX), "")
@@ -100,27 +132,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             ),
     ));
 
-    out.push_str(&section(
-        "Özelden karşılama",
-        checkbox("dm", settings.dm, "Yeni üyeye özel mesaj gönder")
-            + &field(
-                "Özel mesaj",
-                &textarea("dm_message", settings.dm_message.as_deref(), DEFAULT_DM),
-                "Değişkenler: <code>{isim}</code>, <code>{sunucu}</code>, <code>{üye}</code>. Üyenin özel mesajları kapalıysa gönderilemez.",
-            ),
-    ));
-
-    out.push_str(&section(
-        "Veda mesajı",
-        field("Kanal", &options.channel_select("goodbye_channel", cfg.goodbye_channel), "")
-            + &field(
-                "Mesaj",
-                &textarea("goodbye_message", cfg.goodbye_message.as_deref(), "Boş: temalı hazır mesajlar"),
-                "Ayrılan kişi etiketlenmez; <code>{isim}</code> kullan.",
-            ),
-    ));
-
-    out.push_str(&section(
+    tabs.add("Roller", &section(
         "Yeni üyelere verilecek roller",
         field(
             "Otomatik rol",
@@ -136,7 +148,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     ));
 
     let enabled = cfg.welcome_channel.is_some() || cfg.goodbye_channel.is_some() || cfg.autorole.is_some() || settings.dm;
-    Ok((out, enabled))
+    Ok((tabs.render(), enabled))
 }
 
 fn short_text(input: &Input<'_>, key: &str, max: usize) -> Result<Option<String>, &'static str> {
@@ -196,6 +208,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         },
         // Captcha ayarı Doğrulama sayfasındadır.
         captcha: current.captcha,
+        web_verify: current.web_verify,
     };
 
     // 2) Kaydet.
@@ -218,6 +231,8 @@ pub async fn verify_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Rol seçilmezse doğrulama kapalıdır. Kanalların @everyone için gizli, bu rol için görünür olmalı.",
         ) + &checkbox("captcha", settings.captcha, "Resimli kod (captcha) sor — botların otomatik geçmesini zorlaştırır")
             + &checkbox("math", cfg.verify_math, "Basit bir toplama sorusu sor (captcha açıksa onun yerine captcha sorulur)")
+            + &checkbox("web_verify", settings.web_verify, "Web doğrulama: üye butona basınca kişiye özel bir bağlantı açar, doğrulama web sayfasında yapılır")
+            + "<p class=\"note\">Web doğrulamada aynı tarayıcıdan ya da aynı IP'den başka bir hesap doğrulanırsa olay kayıt kanalına                “olası alt hesap” uyarısı gider (rol yine verilir). Çerez ve IP'nin yalnızca tuzlu özeti 30 gün tutulur. Panelin internetten                erişilebilir (https) bir adresi yoksa normal buton doğrulaması kullanılır.</p>"
             + "<p class=\"note\">Üyelerin basacağı <b>Doğrula</b> butonlu mesajı Discord'da <code>/doğrulama kur</code> ile gönderirsin; \
                buradaki ayarlar o mesaja anında yansır.</p>",
     );
@@ -233,6 +248,7 @@ pub async fn verify_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
     let current = state.settings.get::<WelcomeSettings>(&state.db, guild_id).await.map_err(failed)?;
     let mut settings = (*current).clone();
     settings.captcha = input.checked("captcha");
+    settings.web_verify = input.checked("web_verify");
     state.configs.set(&state.db, guild_id, Setting::Verify(role, input.checked("math"))).await.map_err(failed)?;
     state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
     Ok(())

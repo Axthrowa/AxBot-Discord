@@ -52,6 +52,19 @@ pub async fn handle_button(ctx: &serenity::Context, data: &Data, interaction: &C
         return reply(ctx, interaction, "Zaten doğrulanmışsın. ✅").await;
     }
 
+    // Web doğrulama: kişiye özel bağlantı (panelin https adresi yoksa aşağıdaki buton doğrulamasına düşer).
+    if interaction.data.custom_id == BUTTON {
+        if let Some(link) = crate::webverify::link_for(data, guild_id, interaction.user.id).await {
+            let button = CreateButton::new_link(link).label("Doğrulama sayfasını aç").emoji('🔗');
+            let response = CreateInteractionResponseMessage::new()
+                .content("🔒 Doğrulamayı tarayıcında tamamla. Bağlantı sana özel, **10 dakika** geçerli; kimseyle paylaşma.")
+                .components(vec![CreateActionRow::Buttons(vec![button])])
+                .ephemeral(true);
+            interaction.create_response(ctx, CreateInteractionResponse::Message(response)).await?;
+            return Ok(());
+        }
+    }
+
     // Captcha resmindeki "Kodu gir" butonu: kod zaten Redis'te, sadece giriş penceresi açılır.
     if interaction.data.custom_id == CODE_BUTTON {
         let modal = CreateModal::new(MODAL, "Doğrulama").components(vec![modals::text_field(
@@ -111,7 +124,7 @@ pub async fn handle_button(ctx: &serenity::Context, data: &Data, interaction: &C
         interaction.create_response(ctx, CreateInteractionResponse::Modal(modal)).await?;
         return Ok(());
     }
-    let text = grant(ctx, guild_id, interaction.user.id, role).await;
+    let text = grant(&ctx.cache, &ctx.http, guild_id, interaction.user.id, role).await;
     reply(ctx, interaction, &text).await
 }
 
@@ -132,26 +145,22 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
     let text = match expected {
         None => "⏰ Sorunun süresi doldu; butona tekrar bas.".to_owned(),
         // Captcha kodunda büyük/küçük harf ve aradaki boşluklar önemsenmez.
-        Some(expected) if answers_match(&expected, &given) => grant(ctx, guild_id, modal.user.id, role).await,
+        Some(expected) if answers_match(&expected, &given) => grant(&ctx.cache, &ctx.http, guild_id, modal.user.id, role).await,
         Some(_) => "❌ Yanlış cevap. Butona tekrar basıp yeni bir soru alabilirsin.".to_owned(),
     };
     modal_reply(ctx, modal, &text).await
 }
 
 /// Rolü verir ve kullanıcıya gösterilecek sonucu döner.
-async fn grant(ctx: &serenity::Context, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId) -> String {
+pub async fn grant(cache: &serenity::Cache, http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId) -> String {
     // Rol sonradan yetki kazandıysa güvenlik için verilmez.
-    let checked = ctx
-        .cache
-        .guild(guild_id)
-        .and_then(|g| g.roles.get(&role).cloned())
-        .map(|r| reaction_roles::check_role(ctx, guild_id, &r));
+    let checked = cache.guild(guild_id).and_then(|g| g.roles.get(&role).cloned()).map(|r| reaction_roles::check_role(cache, guild_id, &r));
     match checked {
         None => return "Doğrulama rolü artık yok; yöneticilere haber ver.".to_owned(),
         Some(Err(reason)) => return format!("❌ {reason}"),
         Some(Ok(())) => {}
     }
-    match ctx.http.add_member_role(guild_id, user, role, Some("Doğrulama")).await {
+    match http.add_member_role(guild_id, user, role, Some("Doğrulama")).await {
         Ok(()) => {
             info!(guild = %guild_id, user = %user, "Üye doğrulandı");
             format!("✅ Doğrulandın! {} rolü verildi, hoş geldin.", role.mention())

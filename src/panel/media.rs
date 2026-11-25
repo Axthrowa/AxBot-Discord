@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::GuildId;
 use tracing::warn;
 
-use super::plugins::{checkbox, field, section, Input, Options};
+use super::plugins::{checkbox, field, section, Input, Options, Tabs};
 use crate::music::MusicSettings;
-use crate::starboard::{self, Board, StarboardSettings};
+use super::schema::{store, Field, Kind, Schema};
+use crate::starboard::{self, StarboardSettings};
 use crate::web::{escape, WebState};
 
 fn failed(guild_id: GuildId, what: &'static str) -> impl Fn(anyhow::Error) -> &'static str {
@@ -17,70 +18,48 @@ fn failed(guild_id: GuildId, what: &'static str) -> impl Fn(anyhow::Error) -> &'
     }
 }
 
-fn channel_name(options: &Options, id: u64) -> String {
-    options.channels.iter().find(|(known, _)| *known == id).map_or_else(|| "(silinmiş kanal)".to_owned(), |(_, name)| format!("# {name}"))
-}
-
 // ---------------------------------------------------------------- Ek starboard'lar
 
-pub async fn starboard_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
-    let settings = state.settings.get::<StarboardSettings>(&state.db, guild_id).await?;
-    let mut list = String::new();
-    if settings.boards.is_empty() {
-        list.push_str("<p class=\"note\">Henüz ek pano yok.</p>");
-    } else {
-        list.push_str("<table><tr><th>Emoji</th><th>Pano kanalı</th><th>Gereken tepki</th><th>Sil</th></tr>");
-        for (i, board) in settings.boards.iter().enumerate() {
-            let _ = write!(
-                list,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"board_del\" value=\"{i}\"></td></tr>",
-                escape(&board.emoji),
-                escape(&channel_name(options, board.channel)),
-                board.threshold
-            );
-        }
-        list.push_str("</table>");
-    }
-    let out = section("Ek panolar", list)
-        + &section(
-            "Yeni pano",
-            field("Emoji", "<input type=\"text\" name=\"board_emoji\" maxlength=\"16\" placeholder=\"😂\">", "Standart bir emoji. Boş bırakırsan yeni pano eklenmez. ⭐ asıl Starboard'a ayrılmıştır.")
-                + &field("Pano kanalı", &options.channel_select("board_channel", None), "")
-                + &field("Gereken tepki sayısı", "<input type=\"number\" name=\"board_threshold\" value=\"3\" min=\"1\" max=\"50\">", "")
-                + "<p class=\"note\">Bir mesaj seçtiğin emojiden yeterince alınca bu kanala kopyalanır; sayı düşerse kopya silinir. Mesaj sahibinin ve botların \
-                   tepkisi sayılmaz. Asıl ⭐ panosu “Starboard” sayfasından ayarlanır; onunla birlikte en fazla 10 pano olabilir.</p>",
-        );
-    Ok((out, !settings.boards.is_empty()))
+fn board_emoji(raw: &str) -> Result<String, &'static str> {
+    if starboard::valid_emoji(raw) { Ok(starboard::normalize_emoji(raw)) } else { Err("emoji") }
 }
 
-pub async fn starboard_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
-    let failed = failed(guild_id, "ek starboard");
-    let removed = input.all("board_del").into_iter().map(|raw| raw.parse::<usize>().map_err(|_| "hata")).collect::<Result<Vec<_>, _>>()?;
-    let addition = if input.raw("board_emoji").is_empty() {
-        None
-    } else {
-        if !starboard::valid_emoji(input.raw("board_emoji")) {
-            return Err("emoji");
-        }
-        let channel = input.channel("board_channel")?.ok_or("kanal")?;
-        Some(Board { channel: channel.get(), emoji: starboard::normalize_emoji(input.raw("board_emoji")), threshold: input.number("board_threshold", 1, 50)? })
-    };
-    let current = state.settings.get::<StarboardSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    if removed.iter().any(|i| *i >= current.boards.len()) {
-        return Err("hata");
-    }
-    let mut boards: Vec<Board> = current.boards.iter().enumerate().filter(|(i, _)| !removed.contains(i)).map(|(_, b)| b.clone()).collect();
-    if let Some(board) = addition {
-        if boards.iter().any(|b| b.emoji == board.emoji && b.channel == board.channel) {
-            return Err("tekrar");
-        }
-        if boards.len() >= starboard::MAX_EXTRA {
-            return Err("limit");
-        }
-        boards.push(board);
-    }
-    state.settings.set(&state.db, guild_id, StarboardSettings { boards }).await.map_err(&failed)
-}
+pub static STARBOARDS: Schema = Schema {
+    title: "Ek panolar",
+    fields: &[Field {
+        key: "boards",
+        label: "Ek panolar",
+        hint: "",
+        kind: Kind::List {
+            item: &[
+                Field {
+                    key: "emoji",
+                    label: "Emoji",
+                    hint: "Standart bir emoji. Boş bırakırsan yeni pano eklenmez. ⭐ asıl Starboard'a ayrılmıştır.",
+                    kind: Kind::Line { max: 16, placeholder: "😂", check: Some(board_emoji) },
+                },
+                Field { key: "channel", label: "Pano kanalı", hint: "", kind: Kind::Channel },
+                Field { key: "threshold", label: "Gereken tepki", hint: "", kind: Kind::Number { min: 1, max: 50 } },
+                Field {
+                    key: "",
+                    label: "Bir mesaj seçtiğin emojiden yeterince alınca bu kanala kopyalanır; sayı düşerse kopya silinir. Mesaj sahibinin ve botların \
+                            tepkisi sayılmaz. Asıl ⭐ panosu “Starboard” sayfasından ayarlanır; onunla birlikte en fazla 10 pano olabilir.",
+                    hint: "",
+                    kind: Kind::Note,
+                },
+            ],
+            max: starboard::MAX_EXTRA,
+            unique: &["emoji", "channel"],
+            replace: false,
+            empty: "Henüz ek pano yok.",
+            add: "Yeni pano",
+        },
+    }],
+    store: store::<StarboardSettings>(),
+    enabled_by: Some("boards"),
+    extra: None,
+    verify: None,
+};
 
 // ---------------------------------------------------------------- Müzik
 
@@ -98,8 +77,10 @@ pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options
         ),
         None => "<p class=\"note\">Şu an müzik çalmıyor. Bir ses kanalına girip Discord'da <code>/çal</code> yaz.</p>".to_owned(),
     };
-    let out = section("Şu an", now)
-        + &section(
+    let mut tabs = Tabs::default();
+    tabs.add(
+        "Ayarlar",
+        &section(
             "Müzik Ayarları",
             checkbox("always_on", settings.always_on, "7/24 modu: kanal boşalsa da sıra bitse de ses kanalından ayrılma")
                 + &checkbox("autoplay", settings.autoplay, "Otomatik çalma: sıra bitince benzer şarkılarla devam et")
@@ -131,8 +112,10 @@ pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options
                 + "<p class=\"note\">Komutlar: <code>/çal · geç · durdur · duraklat · devam · sıra · ses · döngü · karıştır · ayrıl</code> ve \
                    <code>/müzik radyo · sözler · sar · sil · taşı · liste-kaydet · liste-çal · listelerim · liste-sil</code>. Müzik yarışması: <code>/oyun müzik-yarışması</code>. \
                    Şarkı kartındaki butonlarla da yönetilir.</p>",
-        );
-    Ok((out, settings.always_on || settings.autoplay || settings.dj_role.is_some()))
+        ),
+    );
+    tabs.add("Şu an çalan", &section("Şu an", now));
+    Ok((tabs.render(),settings.always_on || settings.autoplay || settings.dj_role.is_some()))
 }
 
 pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {

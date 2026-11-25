@@ -35,6 +35,7 @@ mod feeds;
 mod catalog;
 mod feelm;
 mod games;
+mod gate;
 mod giveaway;
 mod greetings;
 mod guild_config;
@@ -45,6 +46,8 @@ mod lockdown;
 mod integrations;
 mod invites;
 mod leveling;
+mod listens;
+mod proxy;
 mod members;
 mod modals;
 mod moderation;
@@ -65,7 +68,9 @@ mod rand_util;
 mod rankcard;
 mod reaction_roles;
 mod rsvp;
+mod tz;
 mod scheduler;
+mod script;
 mod settings;
 mod setup_report;
 mod supervise;
@@ -80,6 +85,7 @@ mod telemetry;
 mod tickets;
 mod verification;
 mod web;
+mod webverify;
 mod youtube;
 
 use std::process::ExitCode;
@@ -201,6 +207,10 @@ async fn run() -> anyhow::Result<()> {
     // Ses bağlantıları (müzik). Discord istemcisine de kaydedilir.
     let songbird = songbird::Songbird::serenity();
     let music = Music::with_options(Arc::clone(&songbird), client.clone(), Some(redis.clone()));
+    // İkinci bot hesabı (isteğe bağlı): ayrı ses bağlantısı, ayarları ana botla ortak.
+    let helper_token = config.music_helper_token.clone();
+    let helper_songbird = helper_token.as_ref().map(|_| songbird::Songbird::serenity());
+    let music_helper = helper_songbird.as_ref().map(|sb| music.helper(Arc::clone(sb)));
     music.load_settings(&db).await?;
     match music.ytdlp_version().await {
         Some(version) => info!(yt_dlp = %version, "Müzik etkin"),
@@ -419,6 +429,7 @@ async fn run() -> anyhow::Result<()> {
                     let settings = plugin_settings.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(30)).await;
+                        listens::init(ctx.clone(), db.clone());
                         feeds::spawn_poller(ctx, db, settings);
                     }
                 });
@@ -539,6 +550,12 @@ async fn run() -> anyhow::Result<()> {
                 if let Some(metrics) = &web_config.tunnel_metrics {
                     panel::spawn_tunnel_watcher(http_client.clone(), metrics.clone(), public_url.clone());
                 }
+                // Önceki oturumda geri yazılamamış müzik kanalı bit hızları.
+                {
+                    let http = Arc::clone(&ctx.http);
+                    let redis = redis.clone();
+                    tokio::spawn(async move { music::restore_leftovers(&http, &redis).await });
+                }
                 scheduler.spawn(Executor {
                     http: Arc::clone(&ctx.http),
                     modlog: Arc::clone(&modlog),
@@ -555,6 +572,7 @@ async fn run() -> anyhow::Result<()> {
                     ai,
                     streams,
                     music,
+                    music_helper,
                     scheduler,
                     tags,
                     invites: invites::Invites::default(),
@@ -589,6 +607,21 @@ async fn run() -> anyhow::Result<()> {
         info!("Kapatma sinyali alındı, shard'lar kapatılıyor...");
         shard_manager.shutdown_all().await;
     });
+
+    // Yardımcı bot yalnızca ses için bağlanır: komutu, olay işleyicisi yok; komutları ana bot alır.
+    if let (Some(token), Some(songbird)) = (helper_token, helper_songbird) {
+        let helper_intents = serenity::GatewayIntents::GUILDS | serenity::GatewayIntents::GUILD_VOICE_STATES;
+        let mut helper = serenity::ClientBuilder::new(&token, helper_intents)
+            .register_songbird_with(songbird)
+            .await
+            .context("Yardımcı müzik botu oluşturulamadı")?;
+        tokio::spawn(async move {
+            if let Err(e) = helper.start().await {
+                error!(error = %e, "Yardımcı müzik botunun bağlantısı kapandı");
+            }
+        });
+        info!("Yardımcı müzik botu etkin");
+    }
 
     info!("Discord gateway'ine bağlanılıyor...");
     let result = client.start_autosharded().await;

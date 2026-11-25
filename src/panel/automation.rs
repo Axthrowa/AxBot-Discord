@@ -12,7 +12,7 @@ use tracing::warn;
 
 use super::auth;
 use super::can_manage;
-use super::plugins::{checkbox, checklist, field, section, textarea, Input, Options};
+use super::plugins::{checkbox, checklist, field, message_editor, section, textarea, Input, Options, Tabs};
 use crate::achievements::{self, AchievementSettings, Definition, Kind, DEFAULTS};
 use crate::automations::{self, Automation, AutomationSettings, Trigger};
 use crate::reaction_roles::emoji_key;
@@ -119,7 +119,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                        <strong style=\"font-size:1.05em;\">{}</strong>\
                      </div>\
                      <div style=\"display:flex;gap:12px;align-items:center;\">\
-                       <button type=\"button\" onclick=\"toggleDryRun({id})\" style=\"background:color-mix(in srgb, var(--accent) 15%, transparent);border:1px solid color-mix(in srgb, var(--accent) 40%, transparent);color:var(--accent);padding:3px 10px;border-radius:6px;font-size:0.85em;cursor:pointer;font-weight:600;\">🧪 Test Et (Dry-Run)</button>\
+                       <button type=\"button\" data-dryrun-toggle=\"{id}\" aria-expanded=\"false\" aria-controls=\"dryrun-box-{id}\" style=\"background:color-mix(in srgb, var(--accent) 15%, transparent);border:1px solid color-mix(in srgb, var(--accent) 40%, transparent);color:var(--accent);padding:3px 10px;border-radius:6px;font-size:0.85em;cursor:pointer;font-weight:600;\">🧪 Test Et (Dry-Run)</button>\
                        <label style=\"display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.9em;\">\
                          <input type=\"checkbox\" name=\"auto_on\" value=\"{id}\"{}>\
                          <span>Aktif</span>\
@@ -135,22 +135,22 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                      <span>➔</span>\
                      <span>{}</span>\
                    </div>\
-                   <div id=\"dryrun-box-{id}\" style=\"display:none;margin-top:12px;padding:12px;background:var(--sunken);border:1px solid color-mix(in srgb, var(--text) 8%, transparent);border-radius:6px;\">\
+                   <div id=\"dryrun-box-{id}\" hidden style=\"margin-top:12px;padding:12px;background:var(--sunken);border:1px solid color-mix(in srgb, var(--text) 8%, transparent);border-radius:6px;\">\
                      <div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;\">\
                        <strong style=\"font-size:0.95em;\">Simülasyon Girdileri (Canlı Yan Etki Yoktur)</strong>\
-                       <button type=\"button\" onclick=\"execDryRun({id}, '{trigger_code}', '{guild_id}')\" style=\"background:var(--accent);color:var(--on-accent);border:none;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:0.85em;font-weight:600;\">Simülasyonu Çalıştır</button>\
+                       <button type=\"button\" data-dryrun=\"{id}\" data-trigger=\"{trigger_code}\" data-guild=\"{guild_id}\" style=\"background:var(--accent);color:var(--on-accent);border:none;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:0.85em;font-weight:600;\">Simülasyonu Çalıştır</button>\
                      </div>\
                      <div style=\"display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:8px;font-size:0.85em;\">\
                        <div>\
-                         <label style=\"display:block;color:var(--muted);margin-bottom:2px;\">Mesaj / İsim</label>\
+                         <label for=\"dr-content-{id}\" style=\"display:block;color:var(--muted);margin-bottom:2px;\">Mesaj / İsim</label>\
                          <input type=\"text\" id=\"dr-content-{id}\" placeholder=\"Örnek mesaj veya içerik\" style=\"width:100%;box-sizing:border-box;padding:4px 8px;background:color-mix(in srgb, var(--text) 5%, transparent);border:1px solid color-mix(in srgb, var(--text) 10%, transparent);color:var(--text-strong);border-radius:4px;\">\
                        </div>\
                        <div>\
-                         <label style=\"display:block;color:var(--muted);margin-bottom:2px;\">Yayıncı / Platform</label>\
+                         <label for=\"dr-streamer-{id}\" style=\"display:block;color:var(--muted);margin-bottom:2px;\">Yayıncı / Platform</label>\
                          <input type=\"text\" id=\"dr-streamer-{id}\" placeholder=\"elraenn veya twitch\" style=\"width:100%;box-sizing:border-box;padding:4px 8px;background:color-mix(in srgb, var(--text) 5%, transparent);border:1px solid color-mix(in srgb, var(--text) 10%, transparent);color:var(--text-strong);border-radius:4px;\">\
                        </div>\
                        <div>\
-                         <label style=\"display:block;color:var(--muted);margin-bottom:2px;\">Yayın Başlığı</label>\
+                         <label for=\"dr-title-{id}\" style=\"display:block;color:var(--muted);margin-bottom:2px;\">Yayın Başlığı</label>\
                          <input type=\"text\" id=\"dr-title-{id}\" placeholder=\"Canlı Yayın Başlığı\" style=\"width:100%;box-sizing:border-box;padding:4px 8px;background:color-mix(in srgb, var(--text) 5%, transparent);border:1px solid color-mix(in srgb, var(--text) 10%, transparent);color:var(--text-strong);border-radius:4px;\">\
                        </div>\
                      </div>\
@@ -158,7 +158,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                        <input type=\"checkbox\" id=\"dr-probe-{id}\">\
                        <label for=\"dr-probe-{id}\" style=\"cursor:pointer;\">Webhook uç noktasını canlı yokla (Probe POST, 4sn timeout)</label>\
                      </div>\
-                     <div id=\"dr-res-{id}\" style=\"margin-top:10px;display:none;\"></div>\
+                     <div id=\"dr-res-{id}\" role=\"status\" aria-live=\"polite\" hidden style=\"margin-top:10px;\"></div>\
                    </div>\
                  </div>",
                 escape(&a.name),
@@ -170,80 +170,6 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                 guild_id = guild_id.get()
             );
         }
-        list.push_str(
-            "<script>\
-            function toggleDryRun(id) {\
-              var el = document.getElementById('dryrun-box-' + id);\
-              if (el) el.style.display = el.style.display === 'none' ? 'block' : 'none';\
-            }\
-            function execDryRun(id, triggerCode, guildId) {\
-              var content = document.getElementById('dr-content-' + id).value;\
-              var streamer = document.getElementById('dr-streamer-' + id).value;\
-              var title = document.getElementById('dr-title-' + id).value;\
-              var probe = document.getElementById('dr-probe-' + id).checked;\
-              var resBox = document.getElementById('dr-res-' + id);\
-              resBox.style.display = 'block';\
-              resBox.innerHTML = '<span style=\"color:var(--muted);\">Simülasyon çalıştırılıyor...</span>';\
-              var payload = {\
-                automation_id: id,\
-                input: {\
-                  trigger: triggerCode,\
-                  content: content,\
-                  streamer: streamer,\
-                  platform: streamer,\
-                  title: title,\
-                  probe_webhook: probe\
-                }\
-              };\
-              fetch('/panel/sunucu/' + guildId + '/otomasyon/test', {\
-                method: 'POST',\
-                headers: { 'Content-Type': 'application/json' },\
-                body: JSON.stringify(payload)\
-              })\
-              .then(function(r) { return r.json(); })\
-              .then(function(data) {\
-                var html = '<div style=\"background:var(--sunken);border:1px solid color-mix(in srgb, var(--text) 10%, transparent);border-radius:6px;padding:10px;font-size:0.85em;\">';\
-                var badge = data.matched\
-                  ? '<span style=\"color:var(--ok);font-weight:bold;\">● Koşullar Eşleşti (Eylemler Çalıştırılır)</span>'\
-                  : '<span style=\"color:var(--err);font-weight:bold;\">○ Koşullar Eşleşmedi (Eylemler Çalıştırılmaz)</span>';\
-                html += '<div style=\"margin-bottom:8px;\">' + badge + '</div>';\
-                html += '<div style=\"margin-bottom:8px;\"><strong>Koşul Kontrolleri:</strong><ul style=\"margin:4px 0 0 16px;padding:0;\">';\
-                data.condition_results.forEach(function(c) {\
-                  var icon = c.passed ? '<span style=\"color:var(--ok);\">✓</span> ' : '<span style=\"color:var(--err);\">✗</span> ';\
-                  html += '<li style=\"margin-bottom:2px;\">' + icon + '<strong>' + c.name + ':</strong> ' + c.reason + '</li>';\
-                });\
-                html += '</ul></div>';\
-                if (data.rendered_message) {\
-                  html += '<div style=\"margin-bottom:6px;\"><strong>Mesaj Önizleme:</strong> <code style=\"background:color-mix(in srgb, var(--text) 10%, transparent);padding:2px 6px;border-radius:3px;\">' + data.rendered_message + '</code></div>';\
-                }\
-                if (data.planned_actions && data.planned_actions.length > 0) {\
-                  html += '<div style=\"margin-bottom:6px;\"><strong>Planlanan Eylemler:</strong><ul style=\"margin:4px 0 0 16px;padding:0;\">';\
-                  data.planned_actions.forEach(function(pa) {\
-                    html += '<li><strong>' + pa.action_type + '</strong> (' + pa.target + '): ' + pa.preview + '</li>';\
-                  });\
-                  html += '</ul></div>';\
-                }\
-                if (data.webhook_check) {\
-                  var wc = data.webhook_check;\
-                  html += '<div><strong>Webhook Denetimi:</strong> ' + wc.ssrf_status;\
-                  if (wc.probe_attempted) {\
-                    if (wc.probe_status_code) {\
-                      html += ' | <span style=\"color:var(--ok);\">Probe Yanıtı: HTTP ' + wc.probe_status_code + ' (' + wc.probe_latency_ms + 'ms)</span>';\
-                    } else if (wc.probe_error) {\
-                      html += ' | <span style=\"color:var(--err);\">Probe Hatası: ' + wc.probe_error + '</span>';\
-                    }\
-                  }\
-                  html += '</div>';\
-                }\
-                html += '</div>';\
-                resBox.innerHTML = html;\
-              })\
-              .catch(function(err) {\
-                resBox.innerHTML = '<span style=\"color:var(--err);\">Simülasyon isteği başarısız: ' + err + '</span>';\
-              });\
-            }\
-            </script>"
-        );
         list.push_str("</div>");
     }
     let mut out = section("Otomasyonlar", list);
@@ -270,8 +196,8 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + "<h4>Eylemler (en az biri)</h4>"
             + &field(
                 "Mesaj gönder",
-                &textarea("a_message", None, "Hoş geldin {kullanıcı}!"),
-                "Değişkenler: <code>{kullanıcı}</code>, <code>{isim}</code>, <code>{sunucu}</code>, <code>{kanal}</code>, <code>{rol}</code>, <code>{mesaj}</code>, <code>{yayinci}</code>, <code>{baslik}</code>.",
+                &message_editor("a_message", None, "Hoş geldin {kullanıcı}!", super::plugins::MESSAGE_MAX, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{rol}", "{mesaj}"]),
+                &format!("Değişkenler: <code>{{kullanıcı}}</code>, <code>{{isim}}</code>, <code>{{sunucu}}</code>, <code>{{kanal}}</code>, <code>{{rol}}</code>, <code>{{mesaj}}</code>, <code>{{yayinci}}</code>, <code>{{baslik}}</code>.<br>{}", super::plugins::SCRIPT_HINT),
             )
             + &field(
                 "Mesajın gideceği kanal",
@@ -279,7 +205,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                 "Üye girişi/çıkışı, rol ve yayın olaylarında bir kanal seçmelisin.",
             )
             + &checkbox("a_ping", false, "Mesajdaki rol etiketleri bildirim göndersin")
-            + &field("Üyeye özelden yaz", &textarea("a_dm", None, ""), "")
+            + &field("Üyeye özelden yaz", &message_editor("a_dm", None, "", super::plugins::MESSAGE_MAX, &["{kullanıcı}", "{isim}", "{sunucu}"]), "")
             + "<h4>Verilecek roller</h4>"
             + &checklist("a_add_role", &options.roles, "@ ", &[])
             + "<h4>Alınacak roller</h4>"
@@ -408,7 +334,8 @@ pub async fn dry_run_handler(
     let Some(guild_id) = guild_str.parse::<u64>().ok().filter(|g| *g != 0).map(GuildId::new) else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    if !can_manage(&state, session.user, guild_id).await {
+    // Webhook yoklaması dışarıya istek atar: oturumun CSRF anahtarı başlıkta olmalı.
+    if headers.get("x-csrf").and_then(|v| v.to_str().ok()) != Some(session.csrf.as_str()) || !can_manage(&state, session.user, guild_id).await {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -443,7 +370,8 @@ fn describe(definition_kind: Kind, threshold: u64) -> String {
 
 pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<AchievementSettings>(&state.db, guild_id).await?;
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", settings.enabled, "Başarımlar açık")
             + &checkbox("announce", settings.announce, "Kazanılan başarımı kanalda duyur")
@@ -453,7 +381,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
                 "Kanal seçilmezse seste kazanılan başarımlar duyurulmaz (bir kanalda kazanılmadıkları için).",
             )
             + "<p class=\"note\">Üyeler ilerlemelerini Discord'da <code>/seviye başarımlar</code> ile görür. Sayaçlar başarımlar açıkken işler.</p>",
-    );
+    ));
 
     let mut defaults = String::from("<div class=\"checks\" style=\"max-height:none\">");
     for (key, name, kind, threshold) in DEFAULTS {
@@ -466,7 +394,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
         );
     }
     defaults.push_str("</div>");
-    out.push_str(&section("Hazır başarımlar", defaults));
+    tabs.add("Hazır başarımlar", &section("Hazır başarımlar", defaults));
 
     let mut custom = String::new();
     if settings.custom.is_empty() {
@@ -498,7 +426,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
         let _ = write!(kinds, "<option value=\"{code}\">{label}</option>");
     }
     kinds.push_str("</select>");
-    out.push_str(&section(
+    tabs.add("Özel başarımlar", &section(
         "Özel başarımlar",
         custom
             + "<div style=\"height:14px\"></div>"
@@ -512,7 +440,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
                 "",
             ),
     ));
-    Ok((out, settings.enabled))
+    Ok((tabs.render(), settings.enabled))
 }
 
 /// Formdaki yeni özel başarım (ad boşsa `None`).

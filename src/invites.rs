@@ -25,14 +25,37 @@ pub struct InviteSettings {
     pub fake_account_days: u32,
     /// Katıldıktan sonra bu dakika içinde ayrılanlar sahte işaretlenir.
     pub quick_leave_mins: u32,
+    /// Belirli davetle girene verilen roller (aynı koda birden çok satır olabilir).
+    pub invite_roles: Vec<InviteRole>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRole {
+    /// Davet kodu (discord.gg/ sonrası).
+    pub code: String,
+    pub role: u64,
+}
+
+pub const MAX_INVITE_ROLES: usize = 25;
 
 impl Default for InviteSettings {
     fn default() -> Self {
         Self {
             fake_account_days: 7,
             quick_leave_mins: 10,
+            invite_roles: Vec::new(),
         }
+    }
+}
+
+/// Panelden girilen davet bağlantısını ya da kodunu koda çevirir.
+pub fn invite_code(raw: &str) -> Result<String, &'static str> {
+    let raw = raw.trim().trim_end_matches('/');
+    let code = raw.rsplit('/').next().unwrap_or(raw);
+    if (2..=32).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Ok(code.to_owned())
+    } else {
+        Err("davet")
     }
 }
 
@@ -41,6 +64,11 @@ impl PluginConfig for InviteSettings {
 }
 
 impl InviteSettings {
+    /// Bu davetle girene verilecek roller.
+    pub fn roles_for(&self, code: &str) -> Vec<u64> {
+        self.invite_roles.iter().filter(|r| r.code == code && r.role != 0).map(|r| r.role).collect()
+    }
+
     #[must_use]
     pub fn is_fake_age(&self, account_age_days: i64) -> bool {
         account_age_days < i64::from(self.fake_account_days)
@@ -258,6 +286,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invite_codes_and_roles() {
+        assert_eq!(invite_code(" https://discord.gg/AbC-12/ "), Ok("AbC-12".to_owned()));
+        assert_eq!(invite_code("discord.com/invite/xyz9"), Ok("xyz9".to_owned()));
+        assert_eq!(invite_code("kod"), Ok("kod".to_owned()));
+        for bad in ["", "a", "kötü kod", "discord.gg/"] {
+            assert_eq!(invite_code(bad), Err("davet"), "{bad}");
+        }
+        let settings = InviteSettings {
+            invite_roles: vec![
+                InviteRole { code: "a".to_owned(), role: 1 },
+                InviteRole { code: "b".to_owned(), role: 2 },
+                InviteRole { code: "a".to_owned(), role: 3 },
+            ],
+            ..InviteSettings::default()
+        };
+        assert_eq!(settings.roles_for("a"), vec![1, 3]);
+        assert!(settings.roles_for("c").is_empty());
+    }
+
+    #[test]
     fn invite_settings_default_and_json_compatibility() {
         let def = InviteSettings::default();
         assert_eq!(def.fake_account_days, 7);
@@ -274,6 +322,7 @@ mod tests {
             Some(InviteSettings {
                 fake_account_days: 3,
                 quick_leave_mins: 10,
+                invite_roles: Vec::new(),
             })
         );
     }
@@ -283,6 +332,7 @@ mod tests {
         let settings = InviteSettings {
             fake_account_days: 7,
             quick_leave_mins: 10,
+            invite_roles: Vec::new(),
         };
 
         // Hesap yaşı kontrolü

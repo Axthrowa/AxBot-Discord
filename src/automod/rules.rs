@@ -147,14 +147,6 @@ impl RestrictKind {
     pub fn code(self) -> &'static str {
         Self::ALL.iter().find(|(k, _, _)| *k == self).map_or("commands", |(_, code, _)| code)
     }
-
-    pub fn from_code(code: &str) -> Option<Self> {
-        Self::ALL.iter().find(|(_, c, _)| *c == code).map(|(k, _, _)| *k)
-    }
-
-    pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|(k, _, _)| *k == self).map_or("", |(_, _, label)| label)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,15 +197,35 @@ pub struct LogSettings {
     pub skip_bots: bool,
     /// Kayıtlarda profil resmi gösterilmez.
     pub hide_avatars: bool,
+    /// Olay grubu anahtarı (`LOG_GROUPS`) → ayrı kayıt kanalı; olmayan grup genel olay kanalına gider.
+    pub group_channels: std::collections::BTreeMap<String, u64>,
 }
+
+/// Ayrı kanala yönlendirilebilen olay grupları: (anahtar, `LOG_EVENTS`'teki grup adı).
+/// Moderatör olayları burada yok: onlar moderasyon kayıt kanalına gider.
+pub const LOG_GROUPS: [(&str, &str); 6] = [
+    ("message", "Mesaj olayları"),
+    ("member", "Üye olayları"),
+    ("role", "Rol olayları"),
+    ("voice", "Ses olayları"),
+    ("server", "Sunucu olayları"),
+    ("channel", "Kanal olayları"),
+];
 
 impl Default for LogSettings {
     fn default() -> Self {
-        Self { disabled: Vec::new(), ignored_channels: Vec::new(), skip_bots: true, hide_avatars: false }
+        Self { disabled: Vec::new(), ignored_channels: Vec::new(), skip_bots: true, hide_avatars: false, group_channels: Default::default() }
     }
 }
 
 impl LogSettings {
+    /// Olayın grubuna ayrı kanal seçildiyse o kanal.
+    pub fn channel_for(&self, event: &str) -> Option<u64> {
+        let group_name = LOG_EVENTS.iter().find(|(key, _, _)| *key == event).map(|(_, group, _)| *group)?;
+        let group = LOG_GROUPS.iter().find(|(_, name)| *name == group_name).map(|(key, _)| *key)?;
+        self.group_channels.get(group).copied().filter(|id| *id != 0)
+    }
+
     pub fn logs(&self, event: &str) -> bool {
         !self.disabled.iter().any(|d| d == event)
     }
@@ -541,7 +553,18 @@ mod tests {
         assert_eq!(settings.caps_percent, 70);
         assert!(settings.log.logs("message_delete") && settings.restricted_reply);
         assert_eq!(RuleAction::from_code(RuleAction::Warn.code()), Some(RuleAction::Warn));
-        assert_eq!(RestrictKind::from_code(RestrictKind::Videos.code()), Some(RestrictKind::Videos));
+        // Olay grubu kanalı: grubu seçilmiş olay oraya, diğerleri genel kanala (None).
+        let mut log = LogSettings::default();
+        log.group_channels.insert("voice".to_owned(), 5);
+        assert_eq!((log.channel_for("voice_mod"), log.channel_for("message_edit"), log.channel_for("mod_ban")), (Some(5), None, None));
+        for (_, name) in LOG_GROUPS {
+            assert!(LOG_EVENTS.iter().any(|(_, group, _)| *group == name), "{name}");
+        }
+        // Panel seçimi kodu yazar; serde aynı kodu okumalı.
+        for (kind, code, _) in RestrictKind::ALL {
+            assert_eq!(serde_json::from_value::<RestrictKind>(serde_json::json!(code))?, kind);
+            assert_eq!(kind.code(), code);
+        }
         Ok(())
     }
 }

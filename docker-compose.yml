@@ -160,6 +160,29 @@ services:
       timeout: 5s
       retries: 12
 
+  # İsteğe bağlı RSS köprüsü (RSSHub): /akış ekle X / Instagram / TikTok bunun üzerinden okunur.
+  # Yalnızca .env'de COMPOSE_PROFILES=rsshub yazılıysa başlar. Bot exe olarak çalışıyorsa
+  # RSS_BRIDGE_URL=http://127.0.0.1:1200, bot da Docker'daysa RSS_BRIDGE_URL=http://rsshub:1200.
+  rsshub:
+    <<: *defaults
+    profiles: ["rsshub"]
+    # TikTok yolu tarayıcı ister: Chromium'lu sürüm.
+    image: diygod/rsshub:chromium-bundled
+    environment:
+      NODE_ENV: production
+      CACHE_TYPE: memory
+      # İsteğe bağlı (site köprüyü engellerse): X için x.com oturumundaki `auth_token` çerezi, Instagram için sessionid=… çerezi.
+      TWITTER_AUTH_TOKEN: ${TWITTER_AUTH_TOKEN:-}
+      IG_COOKIE: ${IG_COOKIE:-}
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    ports:
+      - "127.0.0.1:1200:1200"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+
 volumes:
   pg_data:
   redis_data:

@@ -373,6 +373,8 @@ pub enum Rarity {
     Rare,
     Epic,
     Legendary,
+    /// Yalnızca kendi mevsiminde (`Animal::season`) çıkar.
+    Seasonal,
 }
 
 impl Rarity {
@@ -382,6 +384,7 @@ impl Rarity {
             Self::Rare => "Nadir",
             Self::Epic => "Epik",
             Self::Legendary => "Efsanevi",
+            Self::Seasonal => "Sezonluk",
         }
     }
     pub fn colour(self) -> (u8, u8, u8) {
@@ -390,6 +393,7 @@ impl Rarity {
             Self::Rare => (52, 152, 219),
             Self::Epic => (155, 89, 182),
             Self::Legendary => (241, 196, 15),
+            Self::Seasonal => (230, 126, 34),
         }
     }
     /// Çıkma ağırlığı (toplam 100).
@@ -399,6 +403,7 @@ impl Rarity {
             Self::Rare => 25,
             Self::Epic => 11,
             Self::Legendary => 4,
+            Self::Seasonal => 0,
         }
     }
     pub fn reward(self) -> i64 {
@@ -407,20 +412,55 @@ impl Rarity {
             Self::Rare => 50,
             Self::Epic => 120,
             Self::Legendary => 400,
+            Self::Seasonal => 300,
+        }
+    }
+    /// Düello gücünün taban değeri.
+    pub fn power(self) -> u64 {
+        match self {
+            Self::Common => 10,
+            Self::Rare => 20,
+            Self::Epic => 30,
+            Self::Seasonal => 40,
+            Self::Legendary => 50,
         }
     }
 }
+
+/// Mevsimde olan sezonluk tür her belirişte bu yüzde ihtimalle çıkar.
+pub const SEASONAL_CHANCE: u64 = 3;
 
 pub struct Animal {
     pub id: &'static str,
     pub name: &'static str,
     pub emoji: &'static str,
     pub rarity: Rarity,
+    /// Sezonluk türün çıktığı aylar (başlangıç, bitiş; ikisi dahil, yıl sonunu aşabilir).
+    pub season: Option<(u32, u32)>,
+}
+
+impl Animal {
+    pub fn in_season(&self, month: u32) -> bool {
+        match self.season {
+            Some((from, to)) if from <= to => (from..=to).contains(&month),
+            Some((from, to)) => month >= from || month <= to,
+            None => true,
+        }
+    }
+
+    /// "Aralık–Şubat" gibi; sezonluk değilse boş.
+    pub fn season_label(&self) -> String {
+        const MONTHS: [&str; 12] = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
+        self.season.map(|(a, b)| format!("{}–{}", MONTHS[(a - 1) as usize % 12], MONTHS[(b - 1) as usize % 12])).unwrap_or_default()
+    }
 }
 
 macro_rules! animal {
     ($id:literal, $name:literal, $emoji:literal, $r:ident) => {
-        Animal { id: $id, name: $name, emoji: $emoji, rarity: Rarity::$r }
+        Animal { id: $id, name: $name, emoji: $emoji, rarity: Rarity::$r, season: None }
+    };
+    ($id:literal, $name:literal, $emoji:literal, $from:literal - $to:literal) => {
+        Animal { id: $id, name: $name, emoji: $emoji, rarity: Rarity::Seasonal, season: Some(($from, $to)) }
     };
 }
 
@@ -443,10 +483,27 @@ pub const ANIMALS: &[Animal] = &[
     animal!("ejderha", "Ejderha", "🐉", Legendary),
     animal!("unicorn", "Tek Boynuzlu At", "🦄", Legendary),
     animal!("anka", "Anka Kuşu", "🐦‍🔥", Legendary),
+    animal!("kutup_ayisi", "Kutup Ayısı", "🐻‍❄️", 12 - 2),
+    animal!("kelebek", "Kelebek", "🦋", 3 - 5),
+    animal!("kaplumbaga", "Deniz Kaplumbağası", "🐢", 6 - 8),
+    animal!("yarasa", "Yarasa", "🦇", 9 - 11),
 ];
 
-/// Önce nadirlik (ağırlıklı), sonra o nadirlikteki bir hayvan seçilir.
-pub fn random_animal() -> &'static Animal {
+/// Adına ya da kimliğine göre (büyük/küçük harf ve Türkçe harf farkı gözetmeden).
+pub fn find_animal(input: &str) -> Option<&'static Animal> {
+    let key = crate::games::hangman::tr_lower(input.trim());
+    ANIMALS.iter().find(|a| a.id == key || crate::games::hangman::tr_lower(a.name) == key)
+}
+
+/// Önce nadirlik (ağırlıklı), sonra o nadirlikteki bir hayvan seçilir. Mevsimi olan sezonluk tür
+/// `SEASONAL_CHANCE` yüzde ihtimalle araya girer.
+pub fn random_animal(month: u32) -> &'static Animal {
+    let seasonal: Vec<&'static Animal> = ANIMALS.iter().filter(|a| a.rarity == Rarity::Seasonal && a.in_season(month)).collect();
+    if !seasonal.is_empty() && rand_util::below(100) < SEASONAL_CHANCE {
+        if let Some(a) = pick(&seasonal) {
+            return a;
+        }
+    }
     let tiers = [Rarity::Common, Rarity::Rare, Rarity::Epic, Rarity::Legendary];
     let mut roll = rand_util::below(100);
     let mut rarity = Rarity::Common;
@@ -491,6 +548,23 @@ mod tests {
         assert_eq!(total, 100);
         for r in [Rarity::Common, Rarity::Rare, Rarity::Epic, Rarity::Legendary] {
             assert!(ANIMALS.iter().any(|a| a.rarity == r));
+        }
+    }
+
+    #[test]
+    fn seasons_wrap_the_year_end() {
+        let bear = find_animal("Kutup ayısı").expect("var");
+        assert!(bear.in_season(12) && bear.in_season(1) && bear.in_season(2) && !bear.in_season(3));
+        let fly = find_animal("KELEBEK").expect("var");
+        assert!(fly.in_season(4) && !fly.in_season(6));
+        assert_eq!(bear.season_label(), "Aralık–Şubat");
+        assert!(find_animal("kedi").is_some_and(|a| a.in_season(7) && a.season_label().is_empty()));
+        // Her ayın bir sezonluk türü var; mevsim dışı tür hiç çıkmaz.
+        for month in 1..=12 {
+            assert!(ANIMALS.iter().any(|a| a.rarity == Rarity::Seasonal && a.in_season(month)), "{month}");
+            for _ in 0..300 {
+                assert!(random_animal(month).in_season(month));
+            }
         }
     }
 

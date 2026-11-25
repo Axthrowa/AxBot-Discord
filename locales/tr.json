@@ -49,7 +49,19 @@
     "live": "Canlı",
     "connecting": "Bağlanıyor",
     "save": "Kaydet",
-    "saved": "Değişiklikler kaydedildi."
+    "saved": "Değişiklikler kaydedildi.",
+    "leaderboard": "Sıralama",
+    "appearance": "Görünüm",
+    "general": "Genel bakış",
+    "switch_server": "Sunucu değiştir",
+    "search": "Ara…",
+    "settings": "Ayarlar",
+    "bot_profile": "Bot profili",
+    "panel_roles": "Panel yetkileri",
+    "ai": "Yapay zekâ",
+    "owner": "Bot sahibi",
+    "manager": "Sunucu yöneticisi",
+    "commands_off": "Komutları kapalı"
   },
   "automations": {
     "stream_live": "{yayinci} {platform}'da yayında: {baslik}",

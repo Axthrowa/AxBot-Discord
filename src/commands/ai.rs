@@ -13,7 +13,7 @@ use crate::error::Error;
     slash_command,
     guild_only,
     default_member_permissions = "MANAGE_GUILD",
-    subcommands("kanal_ekle", "kanal_sil", "karakter", "durum", "sifirla"),
+    subcommands("kanal_ekle", "kanal_sil", "karakter", "durum", "sifirla", "otomasyon", "sunucu_kur"),
     subcommand_required,
     category = "Yapay Zekâ"
 )]
@@ -170,6 +170,238 @@ async fn durum(ctx: Context<'_>) -> Result<(), Error> {
 async fn sifirla(ctx: Context<'_>) -> Result<(), Error> {
     ai::clear_history(&ctx.data().redis, ctx.channel_id()).await?;
     reply(ctx, "🧹 Bu kanalın sohbet geçmişi silindi.".to_owned()).await
+}
+
+/// Sunucunun rolleri (dağıtılabilenler) ve metin kanalları: (kimlik, ad).
+/// (kimlik, ad) listesi.
+type Named = Vec<(u64, String)>;
+
+fn roles_and_channels(ctx: Context<'_>) -> (Named, Named) {
+    let Some(guild) = ctx.guild() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut roles: Vec<(u64, String)> = guild
+        .roles
+        .values()
+        .filter(|r| r.id.get() != guild.id.get() && !r.managed)
+        .map(|r| (r.id.get(), r.name.clone()))
+        .collect();
+    roles.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut channels: Vec<(u64, String)> = guild
+        .channels
+        .values()
+        .filter(|c| matches!(c.kind, serenity::ChannelType::Text | serenity::ChannelType::News | serenity::ChannelType::Forum))
+        .map(|c| (c.id.get(), c.name.clone()))
+        .collect();
+    channels.sort_by(|a, b| a.1.cmp(&b.1));
+    // Model bağlamı şişmesin.
+    roles.truncate(150);
+    channels.truncate(150);
+    (roles, channels)
+}
+
+/// Modele sorar ve cevaptaki JSON'u okur; hata metni kullanıcıya gösterilir.
+async fn ask_json<T: serde::de::DeserializeOwned>(ctx: Context<'_>, system: &str, request: &str) -> Result<T, String> {
+    const UNCLEAR: &str = "Yapay zekâ anlaşılır bir taslak yazmadı; isteği biraz daha açık yaz.";
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(60), ai::complete_once(&ctx.data().ai, system, request))
+        .await
+        .map_err(|_| "Yapay zekâ zamanında cevap vermedi, tekrar dene.".to_owned())?;
+    let text = match answer {
+        None => return Err("Yapay zekâ bu botta açık değil.".to_owned()),
+        Some(Err(e)) => {
+            tracing::warn!(error = ?e, "YZ kurulum isteği başarısız");
+            return Err("Yapay zekâ şu an cevap veremiyor, biraz sonra tekrar dene.".to_owned());
+        }
+        Some(Ok(text)) => text,
+    };
+    let json = ai::build::extract_json(&text).ok_or(UNCLEAR)?;
+    serde_json::from_str(json).map_err(|e| {
+        tracing::debug!(error = %e, text, "YZ taslağı okunamadı");
+        UNCLEAR.to_owned()
+    })
+}
+
+/// Önizlemeyi onay / iptal düğmeleriyle gösterir; onaylanırsa `true`.
+async fn confirm(ctx: Context<'_>, embed: serenity::CreateEmbed, ok_label: &str) -> Result<bool, Error> {
+    let prefix = format!("aibuild:{}:", ctx.id());
+    let row = serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("{prefix}ok")).label(ok_label).style(serenity::ButtonStyle::Success),
+        serenity::CreateButton::new(format!("{prefix}no")).label("İptal").style(serenity::ButtonStyle::Secondary),
+    ]);
+    let reply = ctx.send(CreateReply::default().embed(embed.clone()).components(vec![row]).ephemeral(true)).await?;
+    let filter_prefix = prefix.clone();
+    let press = serenity::ComponentInteractionCollector::new(ctx.serenity_context())
+        .author_id(ctx.author().id)
+        .filter(move |i| i.data.custom_id.starts_with(&filter_prefix))
+        .timeout(std::time::Duration::from_secs(120))
+        .await;
+    let Some(press) = press else {
+        reply.edit(ctx, CreateReply::default().embed(embed).content("⌛ Süre doldu, hiçbir şey yapılmadı.").components(Vec::new())).await?;
+        return Ok(false);
+    };
+    let ok = press.data.custom_id.ends_with(":ok");
+    let text = if ok { "⏳ Uygulanıyor…" } else { "İptal edildi, hiçbir şey yapılmadı." };
+    let update = serenity::CreateInteractionResponseMessage::new().embed(embed).content(text).components(Vec::new());
+    press.create_response(ctx.http(), serenity::CreateInteractionResponse::UpdateMessage(update)).await?;
+    Ok(ok)
+}
+
+/// Anlattığın kuralı yapay zekâ otomasyona çevirir; önizlemeyi onaylarsan kaydedilir.
+#[poise::command(slash_command, guild_only, user_cooldown = 10)]
+async fn otomasyon(
+    ctx: Context<'_>,
+    #[description = "Ne olsun? (ör. biri katılınca Üye rolünü ver ve #hoş-geldin'e selam yaz)"]
+    #[max_length = 500]
+    istek: String,
+) -> Result<(), Error> {
+    use crate::automations::{AutomationSettings, MAX_AUTOMATIONS};
+    let guild_id = guild_id(ctx)?;
+    ctx.defer_ephemeral().await?;
+    let (roles, channels) = roles_and_channels(ctx);
+    let draft = match ask_json::<ai::build::AutomationDraft>(ctx, &ai::build::automation_system(&roles, &channels), &istek).await {
+        Ok(draft) => draft,
+        Err(e) => return reply(ctx, format!("❌ {e}")).await,
+    };
+    let mut automation = match ai::build::to_automation(draft, &roles, &channels) {
+        Ok(a) => a,
+        Err(e) => return reply(ctx, format!("❌ {e}")).await,
+    };
+    let data = ctx.data();
+    if data.settings.get::<AutomationSettings>(&data.db, guild_id).await?.automations.len() >= MAX_AUTOMATIONS {
+        return reply(ctx, format!("❌ En fazla {MAX_AUTOMATIONS} otomasyon olabilir; panelden birini sil.")).await;
+    }
+    let embed = serenity::CreateEmbed::new()
+        .title(format!("🤖 {}", automation.name))
+        .description(ai::build::describe(&automation, &roles, &channels))
+        .colour(serenity::Colour::BLURPLE)
+        .footer(serenity::CreateEmbedFooter::new("Yapay zekâ taslağı · sonra panelden düzenleyebilirsin"));
+    if !confirm(ctx, embed, "Kaydet").await? {
+        return Ok(());
+    }
+    let mut settings = (*data.settings.get::<AutomationSettings>(&data.db, guild_id).await?).clone();
+    if settings.automations.len() >= MAX_AUTOMATIONS {
+        return reply(ctx, format!("❌ En fazla {MAX_AUTOMATIONS} otomasyon olabilir.")).await;
+    }
+    automation.id = settings.next_id();
+    let name = automation.name.clone();
+    settings.automations.push(automation);
+    data.settings.set(&data.db, guild_id, settings).await?;
+    tracing::info!(guild = %guild_id, user = %ctx.author().id, name, "YZ otomasyonu kaydedildi");
+    reply(ctx, format!("✅ **{name}** otomasyonu kaydedildi ve açık. Panel → Otomasyonlar'dan düzenleyebilir ya da kapatabilirsin.")).await
+}
+
+/// Anlattığın sunucu için yapay zekâ rol ve kanal önerir; onaylarsan eksikler oluşturulur.
+#[poise::command(slash_command, guild_only, rename = "sunucu-kur", required_permissions = "MANAGE_CHANNELS | MANAGE_ROLES", user_cooldown = 30)]
+async fn sunucu_kur(
+    ctx: Context<'_>,
+    #[rename = "açıklama"]
+    #[description = "Nasıl bir sunucu? (ör. Valorant takımı için turnuva ve sohbet sunucusu)"]
+    #[max_length = 500]
+    aciklama: String,
+) -> Result<(), Error> {
+    use ai::build::{exists, tidy_plan, ServerPlan};
+    let guild_id = guild_id(ctx)?;
+    ctx.defer_ephemeral().await?;
+    let plan = match ask_json::<ServerPlan>(ctx, ai::build::SERVER_SYSTEM, &aciklama).await {
+        Ok(plan) => tidy_plan(plan),
+        Err(e) => return reply(ctx, format!("❌ {e}")).await,
+    };
+    if plan.roles.is_empty() && plan.categories.is_empty() {
+        return reply(ctx, "❌ Yapay zekâ bir öneri çıkaramadı; sunucuyu biraz daha anlat.".to_owned()).await;
+    }
+    let Some((existing_roles, existing_channels)) =
+        ctx.guild().map(|g| (g.roles.values().map(|r| r.name.clone()).collect::<Vec<_>>(), g.channels.values().map(|c| c.name.clone()).collect::<Vec<_>>()))
+    else {
+        return Ok(());
+    };
+    let mark = |there: bool| if there { " _(var, atlanır)_" } else { "" };
+    let mut text = String::new();
+    if !plan.roles.is_empty() {
+        text.push_str("**Roller**\n");
+        for r in &plan.roles {
+            text.push_str(&format!("• {}{}\n", r.name, mark(exists(&existing_roles, &r.name))));
+        }
+    }
+    for c in &plan.categories {
+        text.push_str(&format!("\n**📁 {}**{}\n", c.name, mark(exists(&existing_channels, &c.name))));
+        for ch in &c.channels {
+            // Satır başındaki "#" Discord'da başlık olur.
+            let icon = if ch.voice() { "🔊" } else { "💬" };
+            text.push_str(&format!("{icon} {}{}\n", ch.name, mark(exists(&existing_channels, &ch.name))));
+        }
+    }
+    let embed = serenity::CreateEmbed::new()
+        .title("🏗️ Sunucu iskeleti önerisi")
+        .description(text.chars().take(4000).collect::<String>())
+        .colour(serenity::Colour::BLURPLE)
+        .footer(serenity::CreateEmbedFooter::new("Yalnızca eksikler oluşturulur; hiçbir şey silinmez. Roller izinsiz açılır."));
+    if !confirm(ctx, embed, "Kur").await? {
+        return Ok(());
+    }
+
+    let http = ctx.http();
+    let reason = format!("/ai sunucu-kur ({})", ctx.author().name);
+    let (mut made, mut failed) = (0u32, 0u32);
+    for r in plan.roles.iter().filter(|r| !exists(&existing_roles, &r.name)) {
+        let mut role = serenity::EditRole::new().name(&r.name).audit_log_reason(&reason);
+        if let Some([red, green, blue]) = r.color.as_deref().and_then(crate::cards::parse_hex) {
+            role = role.colour(serenity::Colour::from_rgb(red, green, blue));
+        }
+        match guild_id.create_role(http, role).await {
+            Ok(_) => made += 1,
+            Err(e) => {
+                failed += 1;
+                tracing::debug!(error = %e, "YZ kurulum: rol açılamadı");
+            }
+        }
+    }
+    for c in &plan.categories {
+        let category = match existing_category(ctx, &c.name) {
+            Some(id) => Some(id),
+            None => match guild_id
+                .create_channel(http, serenity::CreateChannel::new(&c.name).kind(serenity::ChannelType::Category).audit_log_reason(&reason))
+                .await
+            {
+                Ok(channel) => {
+                    made += 1;
+                    Some(channel.id)
+                }
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!(error = %e, "YZ kurulum: kategori açılamadı");
+                    None
+                }
+            },
+        };
+        for ch in c.channels.iter().filter(|ch| !exists(&existing_channels, &ch.name)) {
+            let kind = if ch.voice() { serenity::ChannelType::Voice } else { serenity::ChannelType::Text };
+            let mut builder = serenity::CreateChannel::new(&ch.name).kind(kind).audit_log_reason(&reason);
+            if let Some(category) = category {
+                builder = builder.category(category);
+            }
+            match guild_id.create_channel(http, builder).await {
+                Ok(_) => made += 1,
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!(error = %e, "YZ kurulum: kanal açılamadı");
+                }
+            }
+        }
+    }
+    tracing::info!(guild = %guild_id, user = %ctx.author().id, made, failed, "YZ sunucu kurulumu");
+    let tail = if failed > 0 { format!(" {failed} tanesi açılamadı (botun Kanalları / Rolleri Yönet izni ve rol sırası?).") } else { String::new() };
+    reply(ctx, format!("✅ {made} rol / kanal oluşturuldu.{tail} Kanal izinlerini ve rollerin yetkilerini kendin ayarla.")).await
+}
+
+/// Aynı adlı mevcut kategori (yeni kanallar onun altına açılır).
+fn existing_category(ctx: Context<'_>, name: &str) -> Option<serenity::ChannelId> {
+    let guild = ctx.guild()?;
+    let names = [name.to_owned()];
+    guild
+        .channels
+        .values()
+        .find(|c| c.kind == serenity::ChannelType::Category && ai::build::exists(&names, &c.name))
+        .map(|c| c.id)
 }
 
 fn guild_id(ctx: Context<'_>) -> Result<GuildId, Error> {

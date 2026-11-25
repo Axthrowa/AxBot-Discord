@@ -20,6 +20,8 @@ const DEFAULT_GEMINI_MODEL: &str = "gemini-flash-lite-latest";
 
 pub struct Config {
     pub discord_token: String,
+    /// Doluysa ikinci (yardımcı) bot hesabı: ana bot başka ses kanalında çalarken müziği o çalar.
+    pub music_helper_token: Option<String>,
     /// Doluysa slash komutlar sadece bu sunucuya (anında) kaydedilir.
     pub dev_guild_id: Option<GuildId>,
     pub database: DatabaseConfig,
@@ -136,6 +138,7 @@ impl Config {
 
         Ok(Self {
             discord_token,
+            music_helper_token: optional("MUSIC_HELPER_TOKEN"),
             dev_guild_id,
             database: DatabaseConfig {
                 url: required("DATABASE_URL")?,
@@ -238,6 +241,7 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("discord_token", &"<gizli>")
+            .field("music_helper", &self.music_helper_token.is_some())
             .field("dev_guild_id", &self.dev_guild_id)
             .field("database", &self.database)
             .field("redis_url", &"<gizli>")

@@ -52,7 +52,11 @@ pub const PAGES: &[Page] = &[
 **`/müzik` alt komutları**\n\
 • `radyo` canlı radyo · `sözler` şarkı sözleri · `sar konum:1:30` · `otomatik` (sıra bitince benzer şarkılar)\n\
 • `sil` / `taşı` kuyruk düzeni · `söyle metin:…` yazdığını seste okur\n\
-• `liste-kaydet` / `liste-çal` / `listelerim` / `liste-sil` — kendi çalma listelerin (her sunucuda geçerli)",
+• `liste-kaydet` / `liste-çal` / `listelerim` / `liste-sil` — kendi çalma listelerin (her sunucuda geçerli)
+
+**`/fm` dinleme istatistiği** (AxBot'la sonuna kadar dinlenen şarkılar sayılır)
+• `kim-dinliyor sanatçı:…` sunucuda en çok kim dinliyor · `taçlar` en çok senin dinlediğin sanatçılar · `haftalık` son 7 günün resimli grafiği
+• `bağla token:…` / `kopar` — ListenBrainz hesabın (ücretsiz, listenbrainz.org/settings'teki token): dinlediklerin oraya da yazılır",
     },
     Page {
         key: "u_level",
@@ -86,9 +90,10 @@ pub const PAGES: &[Page] = &[
         admin: false,
         body: "**`/oyun`**: `xox` · `dört-bağla` (rakip seçmezsen botla) · `adam-asmaca` (kanala harf yaz) · `bilgi-yarışması` · \
 `müzik-yarışması` (ses kanalında şarkıyı ilk bilen kazanır)\n\
-**`/eğlence`**: `8top soru:…` · `zar` · `seç seçenekler:pizza, döner` · `doğruluk-cesaret` · `anket` · `klipler`\n\
+**`/eğlence`**: `8top soru:…` · `zar` (`ifade:2d6+3`) · `seç seçenekler:pizza, döner` · `doğruluk-cesaret` · `anket` · `klipler`\n\
 **`/tavsiye`** (feelm.org; ulaşılamazsa TMDB · RAWG): `film` · `dizi` · `oyun` — tür, yıl ve puana göre rastgele öneri, **🎲 Başka öner** butonu · `ara sorgu:…`\n\
-**`/hayvan`**: ayarlı kanalda arada bir hayvan belirir, **Yakala!** butonuna ilk basan alır → `koleksiyon` · `sıralama` · `liste`\n\
+**`/rp`**: `oluştur ad:… önek:… avatar:…` · `sil` · `liste` → mesajın başına `önek:` yazınca karakterin adı ve avatarıyla gönderilir; içindeki `[[2d6+3]]` zar atar
+\n**`/hayvan`**: ayarlı kanalda arada bir hayvan belirir, **Yakala!** butonuna ilk basan alır → `koleksiyon` · `sıralama` · `liste` · `takas` · `düello` · `sat` / `pazar` / `al` · sezonluk türler yalnızca kendi aylarında çıkar\n\
 **Kanal oyunları** (sunucu açtıysa): sayma oyunu (sırayla 1, 2, 3…), kelime zinciri (kelime öncekinin son harfiyle başlar)\n\
 **Diğer:** `/itiraf metin:…` adın görünmeden itiraf · `/öneri gönder` sunucuya öneri gönder, diğerleri oylar",
     },
@@ -117,7 +122,7 @@ pub const PAGES: &[Page] = &[
 **Doğum günü:** `/doğum-günü ayarla gün:8 ay:10` — o gün kutlanırsın · `liste` yaklaşanlar · `sil`\n\
 **Geçici ses odası:** \"➕ Oda Oluştur\" kanalına gir, sana özel oda açılır. Yönet: `/oda isim` · `limit` · `kilitle` / `aç` · \
 `gizle` / `göster` · `at` · `yasakla` · `devret` · `sahiplen`\n\
-**Etkinlikler:** duyurudaki **Katılıyorum / Belki** butonları; başlamadan 15 dk önce hatırlatılırsın · `/etkinlik liste`\n\
+**Etkinlikler:** duyurudaki **Katılıyorum / Belki** butonları; başlamadan 15 dk önce hatırlatılırsın · `/etkinlik liste` · saatleri kendi saatinle yazmak için `/saat-dilimi`\n\
 **Etiketler:** `/etiket göster ad:…` ya da sohbete `!ad` yaz\n\
 **Başvurular:** başvuru panelindeki butonla form doldurulur; sonuç sana DM ile gelir",
     },
@@ -157,13 +162,14 @@ Super Mario ya da hepsi karışık (panelde birden fazlası seçilebilir)\n\
         admin: true,
         body: "**Cezalar:** `/mod uyar` · `/mod sustur süre:10dk` · `/mod susturmayı-kaldır` · `/mod at` · `/mod yasakla süre:1g` (süresiz de olur) · `/mod yasağı-kaldır`\n\
 **Kayıtlar:** `/mod uyarılar` · `/mod uyarı-sil vaka:…` · `/mod uyarıları-sıfırla` · `/sicil` (tüm geçmiş) · `/üye-notu ekle/liste/sil`\n\
+**Mesaj arama:** `/mod ara kelime:… üye:… kanal:… içerik:Bağlantı` — sunucu mesajlarında arar (yalnızca sana görünür)\n\
 **Otomatik ceza:** `/mod uyarı-cezası ekle uyarı_sayısı:3 ceza:Sustur pencere:1sa` — eşiğe ulaşan otomatik cezalandırılır\n\
 **Kanal:** `/kanal temizle miktar:50` (üye/bot/bağlantı filtresi) · `/kanal yavaşmod` · `/kanal kilitle` · `/kanal kilidi-aç`\n\n\
 **Otomatik moderasyon — `/automod`:** `durum` · `ayarla` (küfür, davet, bağlantı, spam) · `kelime-ekle/sil` · `istisna-ekle/sil` · \
 `spam-limiti`. Panelde 10 kural (büyük harf, emoji, bahsetme, zalgo…), her biri için sil / uyar, muaf roller, kısıtlı kanallar, YZ moderasyonu.\n\
 **Ban itirazı:** `/başvuru itiraz-kanalı kanal:#…` — yasaklananın DM'ine itiraz butonu gider\n\
 **Yıkım koruması** (panel): toplu kanal/rol silme, açma ve yasaklamaya karşı; izinsiz webhook silinir, izinsiz eklenen bot atılır, \
-izinsiz verilen yönetici yetkisi geri alınır · **Yedek — `/yedek al/liste/yükle/sil`**\n\
+izinsiz verilen yönetici yetkisi geri alınır · **Yedek — `/yedek al/liste/yükle/sil`** (ban listesi ve son mesajlar dahil; numarayla başka sunucuya da yüklenir)\n\
 **Discord AutoMod** (panel): Discord'un kendi filtreleri (küfür, cinsel içerik, hakaret, kelime listesi, toplu etiket, spam) — bot kapalıyken de korur\n\
 **Takma ad denetimi** (panel → Moderasyon): küfürlü adları ve başa konan \"!\" gibi işaretleri düzeltir",
     },
@@ -178,7 +184,7 @@ Panelde konular, SSS (YZ ilk cevabı dener), üye başına sınır, hareketsiz b
 **Starboard:** `/starboard kanal:#… eşik:3` (panelde ek panolar) · **Çekiliş:** `/çekiliş başlat/bitir/yeniden-çek` \
 (şartlar: `gereken_rol` · `en_az_seviye` · `hesap_yaşı` · `ek_şans_rolü` 2 kat şans)\n\
 **Başvuru formları:** `/başvuru form-ekle` (5 soruya kadar) · `panel` · `form-liste` · `form-sil`\n\
-**Etkinlik:** `/etkinlik oluştur başlık:… zaman:GG.AA.YYYY SS:DD` (Discord'un Etkinlikler listesine de eklenir) · `iptal`\n\
+**Etkinlik:** `/etkinlik oluştur başlık:… zaman:GG.AA.YYYY SS:DD` (Discord'un Etkinlikler listesine de eklenir; `tekrar`, `kontenjan`, `slotlar:Tank:2, DPS:6` isteğe bağlı) · `zaman-bul` (oylamayla tarih seç) · `takvim` (Google Takvim bağlantısı) · `iptal`\n\
 **Sayaç kanalları:** `/sayaç ekle tür:Tüm üyeler` · `sil` · `liste` · **Geçici odalar:** `/geçici-oda` · `/oda temizle`\n\
 **Doğum günü:** `/doğum-günü kanal kanal:#… rol:@…` · **Hayvan oyunu:** `/hayvan kanal kanal:#…`\n\
 **Müzik:** `/müzik 7-24` (bot kanaldan ayrılmaz) · `/müzik dj-rol rol:@…`",
@@ -202,11 +208,12 @@ Panelde konular, SSS (YZ ilk cevabı dener), üye başına sınır, hareketsiz b
         label: "YZ, otomasyon ve duyurular",
         emoji: "⚙️",
         admin: true,
-        body: "**Yapay zekâ — `/ai`:** `kanal-ekle` (o kanalda her mesaja cevap) · `kanal-sil` · `karakter` (kanala kişilik) · `durum` · `sıfırla`\n\
+        body: "**Yapay zekâ — `/ai`:** `kanal-ekle` (o kanalda her mesaja cevap) · `kanal-sil` · `karakter` (kanala kişilik) · `durum` · `sıfırla` · `otomasyon istek:…` (anlattığın kuralı otomasyona çevirir) · `sunucu-kur açıklama:…` (rol ve kanal önerir, onaylarsan eksikleri açar)\n\
 **Otomatik cevap — `/otocevap ekle tetikleyici:sa cevap:Aleyküm selam {kullanıcı}!`** · `sil` · `liste`\n\
 **Etiketler:** `/etiket ekle ad:kurallar içerik:…` → üyeler `!kurallar` yazar\n\
+**Script (otomatik cevap, özel komut, otomasyon metinleri):** `{eğer:{1}==evet|tamam|olmaz}` · `{sayı:1-100}` · `{sayaç:ad}` (kalıcı sayaç) · `{ata:ad=değer}` + `{$ad}` · `{rastgele:a|b}`\n\
 **Duyuru:** `/duyuru gönder kanal:#… renk:mavi` (pencereye metni yaz) · `/duyuru düzenle`\n\
-**Bildirimler:** `/youtube ekle` · `/yayın ekle` (Twitch/Kick) · `/akış ekle` (Reddit, Bluesky, RSS, podcast…)\n\
+**Bildirimler:** `/youtube ekle` · `/yayın ekle` (Twitch/Kick) · `/akış ekle` (Reddit, Bluesky, Rumble, RSS, podcast…)\n\
 **Haberler:** `/akış haberler kanal:#haberler kategori:Hepsi dil:Türkçe` — teknoloji, oyun, sinema, dizi haberleri ve ücretsiz oyunlar; 5 dilde kaynak, istenen dile çeviri, anahtar kelime süzgeci, anlık ya da günlük, haftalık özet (ayarlar panelde) · `/akış haber-özeti` · panelden **kişisel haber paneli** (herkes kendi kategorisini seçer)\n\
 **Emoji:** `/emoji ekle` · `/emoji sil`\n\n\
 **Yalnızca panelden:** özel komutlar (`!ad`), otomasyonlar (\"şu olunca şunu yap\"), tekrarlı mesajlar, gömülü mesajlar, \

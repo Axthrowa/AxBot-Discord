@@ -11,10 +11,40 @@ use tracing::warn;
 use super::auth;
 use super::can_manage;
 use super::pages::{forbidden, layout, layout_public, GuildNav, Nav, Page};
-use super::plugins::{checkbox, checklist, field, radios, section, textarea, Input, Options};
-use crate::leveling::settings::{Announce, LevelSettings, RoleBoost, BOOSTS, DEFAULT_MESSAGE, MAX_ROLE_BOOSTS, RATES};
+use super::plugins::{checkbox, checklist, field, message_editor, radios, section, Input, Options, Tabs, MESSAGE_MAX};
+use super::schema::{self, Field, Kind};
+use crate::leveling::settings::{Announce, LevelSettings, RoleBoost, DEFAULT_MESSAGE, MAX_ROLE_BOOSTS, RATES};
+#[cfg(test)]
+use crate::leveling::settings::BOOSTS;
 use crate::leveling::{formula, ExclusionKind};
 use crate::web::{escape, WebState};
+
+/// `BOOSTS` ile aynı sırada; test eşleştiğini denetler.
+fn boost_choices() -> Vec<(&'static str, &'static str)> {
+    vec![("125", "x1.25"), ("150", "x1.5"), ("200", "x2"), ("250", "x2.5"), ("300", "x3"), ("400", "x4")]
+}
+
+static ROLE_BOOSTS: Field = Field {
+    key: "role_boosts",
+    label: "Role göre XP çarpanı",
+    hint: "",
+    kind: Kind::List {
+        item: &[
+            Field { key: "role", label: "Rol", hint: "Boş bırakırsan yeni çarpan eklenmez. Rol zaten listedeyse çarpanı değişir.", kind: Kind::Role { give: false } },
+            Field {
+                key: "percent",
+                label: "Çarpan",
+                hint: "Ör. takviyecilere 2 kat. Üye birden çok roldeyse en yüksek çarpan geçerlidir; genel TP oranıyla çarpılır.",
+                kind: Kind::Choice(boost_choices),
+            },
+        ],
+        max: MAX_ROLE_BOOSTS,
+        unique: &["role"],
+        replace: true,
+        empty: "Henüz rol çarpanı yok.",
+        add: "Yeni çarpan",
+    },
+};
 
 /// Sıralama sayfasında gösterilen üye sayısı.
 const BOARD_SIZE: usize = 100;
@@ -32,14 +62,15 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     let exclusions = state.leveling.exclusions(&state.db, guild_id).await?;
     let listed = |kind: ExclusionKind| -> Vec<u64> { exclusions.iter().filter(|(_, k)| **k == kind).map(|(id, _)| *id).collect() };
 
-    let mut out = section(
+    let mut tabs = Tabs::default();
+    tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", settings.enabled, "Seviye sistemi açık (kapalıyken kimse XP kazanmaz)")
             + &format!(
                 "<p class=\"note\">Her üye dakikada en fazla bir kez, yazdığı ilk mesajla 15-25 XP kazanır. \
                  <a href=\"/panel/sunucu/{guild_id}/siralama\">Sıralamayı gör →</a></p>"
             ),
-    );
+    ));
 
     // Seviye atlama duyurusu.
     let mut announce = String::from("<select name=\"announce\">");
@@ -47,7 +78,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         let _ = write!(announce, "<option value=\"{code}\"{}>{label}</option>", if settings.announce == kind { " selected" } else { "" });
     }
     announce.push_str("</select>");
-    out.push_str(&section(
+    tabs.add("Mesajlar", &section(
         "Seviye atlama duyurusu",
         field("Duyurunun gideceği yer", &announce, "")
             + &field(
@@ -57,7 +88,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             )
             + &field(
                 "Duyuru mesajı",
-                &textarea("message", settings.message.as_deref(), DEFAULT_MESSAGE),
+                &message_editor("message", settings.message.as_deref(), DEFAULT_MESSAGE, MESSAGE_MAX, &["{kullanıcı}", "{isim}", "{seviye}", "{sunucu}"]),
                 "Değişkenler: <code>{kullanıcı}</code> (etiket), <code>{isim}</code>, <code>{seviye}</code>, <code>{sunucu}</code>. \
                  Boş bırakırsan varsayılan mesaj kullanılır.",
             ),
@@ -85,7 +116,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         }
         table.push_str("</table>");
     }
-    out.push_str(&section(
+    tabs.add("Ödüller", &section(
         "Ödül rolleri",
         table
             + "<div style=\"height:14px\"></div>"
@@ -120,8 +151,8 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         let _ = write!(rates, "<option value=\"{rate}\"{}>{}</option>", if settings.xp_rate == rate { " selected" } else { "" }, rate_label(rate));
     }
     rates.push_str("</select>");
-    out.push_str(&section("TP oranı", field("Kazanılan XP çarpanı", &rates, "Seviye atlamayı zorlaştırmak ya da kolaylaştırmak için.")));
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section("TP oranı", field("Kazanılan XP çarpanı", &rates, "Seviye atlamayı zorlaştırmak ya da kolaylaştırmak için.")));
+    tabs.add("Ayarlar", &section(
         "Ses XP Sistemi",
         checkbox("voice_xp_enabled", settings.voice_xp_enabled, "Ses kanallarında bulunarak XP kazanımı açık")
             + &field(
@@ -138,7 +169,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &checkbox("voice_ignore_deafened", settings.voice_ignore_deafened, "Sağırlaştırılmış (deaf) üyeler XP kazanmasın")
             + &checkbox("voice_ignore_afk", settings.voice_ignore_afk, "AFK kanalındaki üyeler XP kazanmasın"),
     ));
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section(
         "Prestij",
         field(
             "Prestij seviyesi",
@@ -148,41 +179,12 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     ));
 
     // Role göre ek XP.
-    let mut boosts = String::new();
-    if settings.role_boosts.is_empty() {
-        boosts.push_str("<p class=\"note\">Henüz rol çarpanı yok.</p>");
-    } else {
-        boosts.push_str("<table><tr><th>Rol</th><th>Çarpan</th><th>Kaldır</th></tr>");
-        for boost in &settings.role_boosts {
-            let name = options.all_roles.iter().find(|(id, _)| *id == boost.role).map_or("(silinmiş rol)", |(_, n)| n.as_str());
-            let _ = write!(
-                boosts,
-                "<tr><td>@ {}</td><td>{}</td><td><input type=\"checkbox\" name=\"boost_del\" value=\"{}\"></td></tr>",
-                escape(name),
-                rate_label(boost.percent),
-                boost.role
-            );
-        }
-        boosts.push_str("</table>");
-    }
-    let mut percents = String::from("<select name=\"boost_percent\">");
-    for percent in BOOSTS {
-        let _ = write!(percents, "<option value=\"{percent}\"{}>{}</option>", if percent == 200 { " selected" } else { "" }, rate_label(percent));
-    }
-    percents.push_str("</select>");
-    out.push_str(&section(
-        "Role göre XP çarpanı",
-        boosts
-            + "<div style=\"height:14px\"></div>"
-            + &field("Yeni çarpan: rol", &Options::select("boost_role", &options.all_roles, "@ ", None, "— Seç —"), "")
-            + &field("Çarpan", &percents, "Ör. takviyecilere 2 kat. Üye birden çok roldeyse en yüksek çarpan geçerlidir; genel TP oranıyla çarpılır.")
-            + &format!("<p class=\"note\">En fazla {MAX_ROLE_BOOSTS} rol.</p>"),
-    ));
+    tabs.add("Ödüller", &schema::list_section(&ROLE_BOOSTS, &serde_json::to_value(&settings.role_boosts)?, options));
 
     // XP listeleri.
     let mut channel_items = options.channels.clone();
     channel_items.extend(options.categories.iter().map(|(id, name)| (*id, format!("{name} (kategori)"))));
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "XP kazanamayan roller",
         radios(
             "roles_mode",
@@ -190,7 +192,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             if settings.roles_allow_only { "allow" } else { "deny" },
         ) + &checklist("xp_role", &options.all_roles, "@ ", &listed(ExclusionKind::Role)),
     ));
-    out.push_str(&section(
+    tabs.add("Gelişmiş", &section(
         "XP kazanılmayan kanallar",
         radios(
             "channels_mode",
@@ -207,12 +209,12 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         .get()
         .map(|base| format!("{base}/siralama/{guild_id}"))
         .map_or_else(String::new, |url| format!("<p class=\"note\">Adres: <a href=\"{0}\" target=\"_blank\" rel=\"noopener\">{0}</a></p>", escape(&url)));
-    out.push_str(&section(
+    tabs.add("Ayarlar", &section(
         "Sıralama sayfası",
         checkbox("public_leaderboard", settings.public_leaderboard, "Sıralama sayfası herkese açık olsun (bağlantıyı bilen giriş yapmadan görür)")
             + &public_link,
     ));
-    Ok((out, settings.enabled))
+    Ok((tabs.render(), settings.enabled))
 }
 
 /// Formu doğrular ve kaydeder; hata kodu `plugins::flash` anahtarlarından biridir.
@@ -233,16 +235,8 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         warn!(guild = %guild_id, error = ?e, "Panel: seviye ayarı okunamadı");
         "hata"
     })?;
-    let removed: Vec<u64> = input.all("boost_del").into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect::<Result<_, _>>()?;
-    let mut role_boosts: Vec<RoleBoost> = current.role_boosts.iter().copied().filter(|b| !removed.contains(&b.role)).collect();
-    if let Some(role) = input.id("boost_role", &input.options.all_roles, "rol")? {
-        let percent: u16 = input.raw("boost_percent").parse().ok().filter(|p| BOOSTS.contains(p)).ok_or("sayi")?;
-        role_boosts.retain(|b| b.role != role);
-        if role_boosts.len() >= MAX_ROLE_BOOSTS {
-            return Err("limit");
-        }
-        role_boosts.push(RoleBoost { role, percent });
-    }
+    let role_boosts = schema::list_apply(&ROLE_BOOSTS, input, &serde_json::to_value(&current.role_boosts).map_err(|_| "hata")?)?;
+    let role_boosts: Vec<RoleBoost> = serde_json::from_value(role_boosts).map_err(|_| "hata")?;
     let settings = LevelSettings {
         role_boosts,
         enabled: input.checked("enabled"),
@@ -442,5 +436,14 @@ mod tests {
         assert_eq!(rate_label(25), "x0.25");
         assert_eq!(rate_label(100), "x1");
         assert_eq!(rate_label(250), "x2.5");
+    }
+
+    #[test]
+    fn boost_choices_match_boosts() {
+        let choices = boost_choices();
+        assert_eq!(choices.len(), BOOSTS.len());
+        for ((key, label), percent) in choices.into_iter().zip(BOOSTS) {
+            assert_eq!((key, label.to_owned()), (percent.to_string().as_str(), rate_label(percent)));
+        }
     }
 }

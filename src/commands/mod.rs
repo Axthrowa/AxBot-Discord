@@ -9,6 +9,7 @@ mod context;
 mod economy;
 mod en;
 mod feeds;
+mod fm;
 mod engagement;
 mod extra;
 mod forms;
@@ -26,6 +27,7 @@ mod panel;
 mod ping;
 mod planning;
 mod profile;
+mod rp;
 mod recommend;
 mod roles;
 mod search;
@@ -95,11 +97,13 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         streams::yayin(),
         music::cal(),
         music::muzik(),
+        fm::fm(),
         forms::dogrulama(),
         forms::basvuru(),
         fun::oyun(),
         fun::eglence(),
         fun::hayvan(),
+        rp::rp(),
         tools::duyuru(),
         tools::otocevap(),
         search::ara(),
@@ -112,6 +116,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         community::koruma(),
         giveaway::cekilis(),
         utility::hatirlat(),
+        utility::saat_dilimi(),
         engagement::starboard(),
         engagement::etiket(),
         server::davetler(),
@@ -172,7 +177,7 @@ pub fn invite_url(application_id: serenity::UserId) -> String {
 
 /// Hesaba kurulabilen (sunucu dışında da çalışan) komutlar. `USER_INSTALL=1` ise bunlar GENEL komut olarak
 /// kaydedilir ve sunucu listelerinden çıkarılır (yoksa sunucularda iki kez görünürlerdi).
-const USER_COMMANDS: [&str; 2] = ["çevir", "hayal-et"];
+const USER_COMMANDS: [&str; 6] = ["çevir", "hayal-et", "Çevir (Türkçe)", "avatar", "ara", "saat-dilimi"];
 
 fn user_install() -> bool {
     crate::integrations::get().user_install

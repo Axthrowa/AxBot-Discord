@@ -1,7 +1,8 @@
 //! Yıkım koruması (anti-nuke): bir yetkili kısa sürede çok sayıda kanal / rol siler ya da açar, üye
 //! yasaklar / atarsa durdurulur. Ek kalkanlar (Wick benzeri, ayrı ayrı açılır): güvenilmeyen birinin açtığı
 //! webhook silinir, eklediği bot atılır, bir role verdiği yönetici/moderasyon yetkisi ya da bir üyeye verdiği
-//! yetkili rol geri alınır. Bu işlemler de sınıra sayılır.
+//! yetkili rol geri alınır, sunucunun özel URL'sini (vanity) değiştiren cezalandırılır. Bu işlemler de sınıra sayılır.
+//! Tetiklenince silinen kanal ve roller son yedekten geri kurulabilir.
 //!
 //! Kimin yaptığı denetim kaydından (audit log) okunur; bu yüzden botun 'Denetim Kaydını Görüntüle'
 //! izni olmalı. Sayaçlar bellektedir. Sunucu sahibi, botun kendisi ve güvenilen roller sayılmaz.
@@ -58,6 +59,10 @@ pub struct AntiNukeSettings {
     pub guard_bots: bool,
     /// Güvenilmeyen birinin bir role verdiği yönetici/moderasyon yetkisi ya da üyeye verdiği yetkili rol geri alınır.
     pub guard_permissions: bool,
+    /// Güvenilmeyen biri sunucunun özel URL'sini (vanity) değiştirirse hemen cezalandırılır.
+    pub guard_vanity: bool,
+    /// Kanal / rol silme sınırı aşılınca silinenler son yedekten geri kurulur.
+    pub restore_backup: bool,
 }
 
 impl Default for AntiNukeSettings {
@@ -71,6 +76,8 @@ impl Default for AntiNukeSettings {
             guard_webhooks: true,
             guard_bots: true,
             guard_permissions: true,
+            guard_vanity: true,
+            restore_backup: false,
         }
     }
 }
@@ -91,6 +98,7 @@ pub enum Kind {
     RoleCreate,
     RoleUpdate,
     MemberRoles,
+    Vanity,
 }
 
 impl Kind {
@@ -106,6 +114,7 @@ impl Kind {
             Self::RoleCreate => Action::Role(RoleAction::Create),
             Self::RoleUpdate => Action::Role(RoleAction::Update),
             Self::MemberRoles => Action::Member(MemberAction::RoleUpdate),
+            Self::Vanity => Action::GuildUpdate,
         }
     }
 
@@ -120,6 +129,7 @@ impl Kind {
             Self::BotAdd => "bot ekleme",
             Self::RoleCreate | Self::RoleUpdate => "role yönetici yetkisi verme",
             Self::MemberRoles => "üyeye yetkili rol verme",
+            Self::Vanity => "özel URL (vanity) değiştirme",
         }
     }
 }
@@ -220,12 +230,65 @@ async fn count_and_punish(
             kind.label()
         ));
     }
+    if tripped && settings.restore_backup && matches!(kind, Kind::ChannelDelete | Kind::RoleDelete) {
+        lines.push(restore_latest(ctx, data, guild_id).await);
+    }
+    send_lines(ctx, data, guild_id, &lines).await;
+    if tripped {
+        crate::gate::panic(ctx, data, guild_id, "yıkım koruması tetiklendi").await;
+    }
+}
+
+async fn send_lines(ctx: &serenity::Context, data: &Data, guild_id: GuildId, lines: &[String]) {
     if let Ok(cfg) = data.guild_configs.get(&data.db, guild_id).await {
         if let Some(channel) = cfg.event_log_channel {
             let message = CreateMessage::new().content(lines.join("\n")).allowed_mentions(CreateAllowedMentions::new());
             let _ = channel.send_message(&ctx.http, message).await;
         }
     }
+}
+
+/// Silinen kanal ve rolleri en son yedekten geri kurar; sonucu bir satırla döner.
+async fn restore_latest(ctx: &serenity::Context, data: &Data, guild_id: GuildId) -> String {
+    // Silme dalgası bitsin, önbellek güncellensin.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let latest = match crate::backup::list(&data.db, guild_id).await {
+        Ok(list) => list.first().map(|b| b.id),
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Yıkım koruması: yedekler okunamadı");
+            None
+        }
+    };
+    let Some(id) = latest else { return "♻️ Geri kurulamadı: bu sunucunun yedeği yok (`/yedek al`).".to_owned() };
+    let Ok(Some(snapshot)) = crate::backup::load(&data.db, guild_id, id).await else { return "♻️ Geri kurulamadı: yedek okunamadı.".to_owned() };
+    let bot_permissions = {
+        let bot = ctx.cache.current_user().id;
+        ctx.cache.guild(guild_id).and_then(|g| g.members.get(&bot).map(|me| g.member_permissions(me))).unwrap_or_else(Permissions::empty)
+    };
+    match crate::backup::restore(&ctx.http, &ctx.cache, guild_id, &snapshot, bot_permissions).await {
+        Some(done) => format!(
+            "♻️ #{id} numaralı yedekten **{}** rol ve **{}** kanal geri kuruldu{}.",
+            done.roles,
+            done.channels,
+            if done.failed > 0 { format!(", {} öğe kurulamadı", done.failed) } else { String::new() }
+        ),
+        None => "♻️ Geri kurulamadı: sunucu bilgisi okunamadı.".to_owned(),
+    }
+}
+
+/// Sunucunun özel URL'si (vanity) değişti. Bot URL'yi geri alamaz (Discord buna izin vermiyor); değiştiren cezalandırılır.
+pub async fn on_vanity(ctx: &serenity::Context, data: &Data, guild_id: GuildId, old: Option<&str>, new: Option<&str>) {
+    let Some(settings) = enabled_settings(data, guild_id).await.filter(|s| s.guard_vanity) else { return };
+    let Some((executor, roles, _)) = untrusted_executor(ctx, guild_id, &settings, Kind::Vanity, None).await else { return };
+    let reason = "Yıkım koruması: izinsiz özel URL (vanity) değişikliği";
+    let outcome = punish(ctx, guild_id, executor, &roles, settings.punishment, reason).await;
+    info!(guild = %guild_id, user = %executor, outcome, "Vanity koruması tetiklendi");
+    let line = format!(
+        "🚨 **Vanity koruması** — <@{executor}> sunucunun özel URL'sini `{}` → `{}` yaptı.\n{outcome}\nEski URL'yi Sunucu Ayarları → Özel Davet Bağlantısı'ndan hemen geri al.",
+        old.unwrap_or("—"),
+        new.unwrap_or("—")
+    );
+    send_lines(ctx, data, guild_id, &[line]).await;
 }
 
 /// Bir kanalın webhook'ları değişti (açıldı / düzenlendi / silindi; hangisi olduğu denetim kaydından anlaşılır).

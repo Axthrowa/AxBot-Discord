@@ -1,15 +1,21 @@
 //! Başvuru formları (yetkili alımı vb.): panel butonu → soru formu → yetkili kanalına
 //! Kabul/Ret butonlu başvuru. Kabul edilene rol verilir; sonuç başvurana DM ile bildirilir.
 //!
-//! Buton/form kimlikleri: `app:open:<form>`, `app:submit:<form>`, `app:accept:<başvuru>`,
-//! `app:deny:<başvuru>`, `app:reason:<başvuru>`. Bot yeniden başlasa da çalışır.
+//! Buton/form kimlikleri: `app:open:<form>`, `app:submit:<form>`, `app:pick<soru>:<form>`, `app:send:<form>`,
+//! `app:accept:<başvuru>`, `app:deny:<başvuru>`, `app:reason:<başvuru>`. Bot yeniden başlasa da çalışır.
+//!
+//! Form 2.0: metin soruları modalda; seçim / çoklu seçim / onay soruları ardından gelen geçici mesajdaki
+//! menülerde (taslak Redis'te 15 dk); dosya soruları başvurudan sonra DM'den alınıp yetkili kanalına aktarılır.
+//! (serenity 0.12 Discord'un yeni modal bileşenlerini — dosya, onay kutusu — okuyamıyor.)
 
 use poise::serenity_prelude::{
-    self as serenity, ButtonStyle, ChannelId, ComponentInteraction, CreateActionRow, CreateButton,
-    CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditMessage, GuildId,
-    Mentionable, MessageId, ModalInteraction, Permissions, RoleId, UserId,
+    self as serenity, ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
+    CreateAllowedMentions, CreateAttachment, CreateButton, CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateModal, CreateSelectMenu,
+    CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GuildId, Mentionable, MessageId, ModalInteraction,
+    Permissions, RoleId, UserId,
 };
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
@@ -127,12 +133,175 @@ fn parse(custom_id: &str) -> Option<(&str, i64)> {
     Some((kind, id.parse().ok()?))
 }
 
+// ---------------------------------------------------------------- Soru türleri
+
+/// Modal dışı en fazla seçim sorusu (her biri bir satır; beşinci satır Gönder butonu).
+pub const MAX_CHOICES: usize = 4;
+pub const MAX_FILES: usize = 3;
+pub const MAX_QUESTIONS: usize = 10;
+const MAX_OPTIONS: usize = 25;
+const OPTION_MAX: usize = 100;
+const PLACEHOLDER_MAX: usize = 150;
+/// Taslak (modal → menüler) ve dosya bekleme süresi.
+const DRAFT_SECS: u64 = 15 * 60;
+const FILE_SECS: u64 = 30 * 60;
+/// Botun yükleyebileceği güvenli dosya boyutu.
+const FILE_MAX_BYTES: u32 = 8 * 1024 * 1024;
+
+/// Soru metninin başındaki önek türü belirler: `[seç] Soru | A | B`, `[çoklu] Soru | A | B`, `[onay] Metin`,
+/// `[dosya] Soru`; öneksiz satır metin sorusudur. İngilizce önekler de geçer: choice, multi, check, file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    Text(String),
+    Choice { title: String, options: Vec<String>, multi: bool },
+    Confirm(String),
+    File(String),
+}
+
+impl Question {
+    pub fn parse(raw: &str) -> Self {
+        let raw = raw.trim();
+        let Some((tag, rest)) = raw.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+            return Self::Text(raw.to_owned());
+        };
+        let rest = rest.trim().to_owned();
+        match tag.trim().to_lowercase().as_str() {
+            "seç" | "sec" | "choice" | "çoklu" | "coklu" | "multi" => {
+                let mut parts = rest.split('|').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
+                let title = parts.next().unwrap_or_default();
+                let multi = matches!(tag.trim().to_lowercase().as_str(), "çoklu" | "coklu" | "multi");
+                Self::Choice { title, options: parts.collect(), multi }
+            }
+            "onay" | "check" => Self::Confirm(rest),
+            "dosya" | "file" => Self::File(rest),
+            _ => Self::Text(raw.to_owned()),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Text(t) | Self::Confirm(t) | Self::File(t) | Self::Choice { title: t, .. } => t,
+        }
+    }
+
+    fn is_menu(&self) -> bool {
+        matches!(self, Self::Choice { .. } | Self::Confirm(_))
+    }
+}
+
+/// Formun soruları Discord sınırlarına sığıyor mu? Hata kodu panel uyarısıdır.
+pub fn validate_questions(questions: &[String]) -> Result<(), &'static str> {
+    let parsed: Vec<Question> = questions.iter().map(|q| Question::parse(q)).collect();
+    if parsed.is_empty() || parsed.len() > MAX_QUESTIONS {
+        return Err(if parsed.is_empty() { "bos" } else { "limit" });
+    }
+    let count = |f: fn(&Question) -> bool| parsed.iter().filter(|q| f(q)).count();
+    if count(|q| matches!(q, Question::Text(_))) > modals::MAX_FIELDS
+        || count(Question::is_menu) > MAX_CHOICES
+        || count(|q| matches!(q, Question::File(_))) > MAX_FILES
+    {
+        return Err("limit");
+    }
+    for question in &parsed {
+        if question.title().is_empty() {
+            return Err("bos");
+        }
+        let too_long = match question {
+            Question::Text(t) => t.chars().count() > modals::MAX_LABEL,
+            Question::Choice { title, options, .. } => {
+                if options.len() < 2 || options.len() > MAX_OPTIONS {
+                    return Err("secenek");
+                }
+                title.chars().count() > PLACEHOLDER_MAX || options.iter().any(|o| o.chars().count() > OPTION_MAX)
+            }
+            Question::Confirm(t) | Question::File(t) => t.chars().count() > OPTION_MAX,
+        };
+        if too_long {
+            return Err("soru_metin");
+        }
+    }
+    Ok(())
+}
+
+fn questions_of(form: &Form) -> Vec<Question> {
+    form.questions.iter().map(|q| Question::parse(q)).collect()
+}
+
+fn draft_key(form_id: i64, user: UserId) -> String {
+    format!("app:draft:{form_id}:{user}")
+}
+
+async fn load_draft(data: &Data, form_id: i64, user: UserId) -> Option<Vec<Option<String>>> {
+    let mut conn = data.redis.clone();
+    let raw: Option<String> = redis::cmd("GET").arg(draft_key(form_id, user)).query_async(&mut conn).await.ok()?;
+    serde_json::from_str(&raw?).ok()
+}
+
+async fn save_draft(data: &Data, form_id: i64, user: UserId, answers: &[Option<String>]) -> anyhow::Result<()> {
+    let mut conn = data.redis.clone();
+    let _: () = redis::cmd("SET")
+        .arg(draft_key(form_id, user))
+        .arg(serde_json::to_string(answers)?)
+        .arg("EX")
+        .arg(DRAFT_SECS)
+        .query_async(&mut conn)
+        .await?;
+    Ok(())
+}
+
+/// Seçim soruları için menüler ve Gönder butonu.
+fn menu_rows(form: &Form) -> Vec<CreateActionRow> {
+    let mut rows: Vec<CreateActionRow> = questions_of(form)
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| q.is_menu())
+        .take(MAX_CHOICES)
+        .map(|(i, question)| {
+            let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+            let (options, max) = match question {
+                Question::Choice { options, multi, .. } => (
+                    options.iter().take(MAX_OPTIONS).map(|o| CreateSelectMenuOption::new(cut(o, OPTION_MAX), cut(o, OPTION_MAX))).collect::<Vec<_>>(),
+                    if *multi { options.len().min(MAX_OPTIONS) } else { 1 },
+                ),
+                _ => (vec![CreateSelectMenuOption::new("✅ Onaylıyorum", "✅")], 1),
+            };
+            let menu = CreateSelectMenu::new(format!("{PREFIX}pick{i}:{}", form.id), CreateSelectMenuKind::String { options })
+                .placeholder(cut(question.title(), PLACEHOLDER_MAX))
+                .min_values(1)
+                .max_values(u8::try_from(max).unwrap_or(1));
+            CreateActionRow::SelectMenu(menu)
+        })
+        .collect();
+    rows.push(CreateActionRow::Buttons(vec![CreateButton::new(format!("{PREFIX}send:{}", form.id))
+        .label("Gönder")
+        .emoji('📨')
+        .style(ButtonStyle::Success)]));
+    rows
+}
+
+fn menu_message(form: &Form) -> CreateInteractionResponseMessage {
+    let lines: Vec<String> = questions_of(form)
+        .iter()
+        .filter(|q| q.is_menu())
+        .map(|q| match q {
+            Question::Confirm(t) => format!("• {t} — onaylaman gerekiyor"),
+            other => format!("• {}", other.title()),
+        })
+        .collect();
+    CreateInteractionResponseMessage::new()
+        .content(format!("📝 **{}** — son adım: seçimlerini yap, sonra **Gönder**'e bas (15 dakika).\n{}", form.name, lines.join("\n")))
+        .components(menu_rows(form))
+        .ephemeral(true)
+}
+
 pub async fn handle_button(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction) -> anyhow::Result<()> {
     let Some((kind, id)) = parse(&interaction.data.custom_id) else {
         return Ok(());
     };
     match kind {
-        "open" => open_form(ctx, &data.db, interaction, id).await,
+        "open" => open_form(ctx, data, interaction, id).await,
+        "send" => send_draft(ctx, data, interaction, id).await,
+        pick if pick.starts_with("pick") => pick_choice(ctx, data, interaction, id, &pick[4..]).await,
         "accept" => review(ctx, &data.db, interaction, id, true, None).await,
         "deny" => {
             if !is_reviewer(interaction) {
@@ -147,7 +316,8 @@ pub async fn handle_button(ctx: &serenity::Context, data: &Data, interaction: &C
     }
 }
 
-async fn open_form(ctx: &serenity::Context, db: &PgPool, interaction: &ComponentInteraction, form_id: i64) -> anyhow::Result<()> {
+async fn open_form(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction, form_id: i64) -> anyhow::Result<()> {
+    let db = &data.db;
     let Some(form) = form_by_id(db, form_id).await? else {
         return ephemeral(ctx, interaction, "Bu başvuru formu artık yok.").await;
     };
@@ -166,16 +336,65 @@ async fn open_form(ctx: &serenity::Context, db: &PgPool, interaction: &Component
             return ephemeral(ctx, interaction, &format!("Zaten {} rolün var.", role.mention())).await;
         }
     }
-    let fields = form
-        .questions
+    let questions = questions_of(&form);
+    let fields: Vec<CreateActionRow> = questions
         .iter()
-        .take(modals::MAX_FIELDS)
         .enumerate()
-        .map(|(i, q)| modals::text_field(&format!("q{i}"), q, true, true, ANSWER_MAX))
+        .filter_map(|(i, q)| match q {
+            Question::Text(t) => Some(modals::text_field(&format!("q{i}"), t, true, true, ANSWER_MAX)),
+            _ => None,
+        })
+        .take(modals::MAX_FIELDS)
         .collect();
+    if fields.is_empty() {
+        // Metin sorusu yok: doğrudan seçim adımı (ya da yalnızca dosya sorusu varsa hemen başvuru).
+        save_draft(data, form.id, interaction.user.id, &vec![None; questions.len()]).await?;
+        if questions.iter().any(Question::is_menu) {
+            interaction.create_response(ctx, CreateInteractionResponse::Message(menu_message(&form))).await?;
+            return Ok(());
+        }
+        let Some(guild_id) = interaction.guild_id else { return Ok(()) };
+        let text = finalize(ctx, data, guild_id, &interaction.user, &form, vec![None; questions.len()]).await?;
+        return ephemeral(ctx, interaction, &text).await;
+    }
     let title: String = form.name.chars().take(45).collect();
     let modal = CreateModal::new(format!("{PREFIX}submit:{}", form.id), title).components(fields);
     interaction.create_response(ctx, CreateInteractionResponse::Modal(modal)).await?;
+    Ok(())
+}
+
+async fn pick_choice(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction, form_id: i64, index: &str) -> anyhow::Result<()> {
+    let Ok(index) = index.parse::<usize>() else { return Ok(()) };
+    let ComponentInteractionDataKind::StringSelect { values } = &interaction.data.kind else { return Ok(()) };
+    let Some(mut answers) = load_draft(data, form_id, interaction.user.id).await else {
+        return ephemeral(ctx, interaction, "⏰ Sürenin dolduğu için seçimin kaydedilemedi; **Başvur** butonuna tekrar bas.").await;
+    };
+    if let Some(slot) = answers.get_mut(index) {
+        *slot = Some(values.join(", "));
+    }
+    save_draft(data, form_id, interaction.user.id, &answers).await?;
+    interaction.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
+    Ok(())
+}
+
+async fn send_draft(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction, form_id: i64) -> anyhow::Result<()> {
+    let (Some(guild_id), Some(form)) = (interaction.guild_id, form_by_id(&data.db, form_id).await?) else {
+        return ephemeral(ctx, interaction, "Bu başvuru formu artık yok.").await;
+    };
+    let Some(answers) = load_draft(data, form_id, interaction.user.id).await else {
+        return ephemeral(ctx, interaction, "⏰ Süre doldu; **Başvur** butonuna tekrar bas.").await;
+    };
+    let questions = questions_of(&form);
+    let missing: Vec<&str> = questions.iter().zip(&answers).filter(|(q, a)| q.is_menu() && a.is_none()).map(|(q, _)| q.title()).collect();
+    if !missing.is_empty() {
+        let list = missing.iter().map(|t| format!("• {t}")).collect::<Vec<_>>().join("\n");
+        return ephemeral(ctx, interaction, &format!("Şunları seçmeden gönderemezsin:\n{list}")).await;
+    }
+    let mut conn = data.redis.clone();
+    let _: Result<(), _> = redis::cmd("DEL").arg(draft_key(form_id, interaction.user.id)).query_async::<()>(&mut conn).await;
+    let text = finalize(ctx, data, guild_id, &interaction.user, &form, answers).await?;
+    let done = CreateInteractionResponseMessage::new().content(text).components(Vec::new());
+    interaction.create_response(ctx, CreateInteractionResponse::UpdateMessage(done)).await?;
     Ok(())
 }
 
@@ -184,7 +403,7 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
         return Ok(());
     };
     match kind {
-        "submit" => submit(ctx, &data.db, modal, id).await,
+        "submit" => submit(ctx, data, modal, id).await,
         "reason" => {
             let reason = modals::values(modal).into_iter().next().filter(|r| !r.trim().is_empty());
             review_from_modal(ctx, &data.db, modal, id, reason).await
@@ -193,52 +412,174 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
     }
 }
 
-async fn submit(ctx: &serenity::Context, db: &PgPool, modal: &ModalInteraction, form_id: i64) -> anyhow::Result<()> {
-    let (Some(guild_id), Some(form)) = (modal.guild_id, form_by_id(db, form_id).await?) else {
+async fn submit(ctx: &serenity::Context, data: &Data, modal: &ModalInteraction, form_id: i64) -> anyhow::Result<()> {
+    let (Some(guild_id), Some(form)) = (modal.guild_id, form_by_id(&data.db, form_id).await?) else {
         return modal_reply(ctx, modal, "Bu başvuru formu artık yok.").await;
     };
+    let questions = questions_of(&form);
+    // Modal yalnızca metin sorularını taşır; cevaplar soru sırasına yerleştirilir.
+    let mut typed = modals::values(modal).into_iter();
+    let answers: Vec<Option<String>> =
+        questions.iter().map(|q| if matches!(q, Question::Text(_)) { typed.next() } else { None }).collect();
+    if questions.iter().any(Question::is_menu) {
+        save_draft(data, form.id, modal.user.id, &answers).await?;
+        modal.create_response(ctx, CreateInteractionResponse::Message(menu_message(&form))).await?;
+        return Ok(());
+    }
+    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers).await?;
+    modal_reply(ctx, modal, &text).await
+}
+
+/// Dosya bekleme durumu (üyenin DM'i): başvuru mesajı ve sıradaki dosya soruları.
+#[derive(Serialize, Deserialize)]
+struct FileWait {
+    app: i64,
+    channel: u64,
+    message: u64,
+    guild: u64,
+    pending: Vec<String>,
+}
+
+fn file_key(user: UserId) -> String {
+    format!("app:file:{user}")
+}
+
+/// Başvuruyu kaydeder ve yetkili kanalına gönderir; başvurana gösterilecek metni döner.
+async fn finalize(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: &serenity::User, form: &Form, answers: Vec<Option<String>>) -> anyhow::Result<String> {
+    let db = &data.db;
     let Some(channel) = form.review_channel() else {
-        return modal_reply(ctx, modal, "Başvuru kanalı ayarlı değil.").await;
+        return Ok("Başvuru kanalı ayarlı değil.".to_owned());
     };
-    let answers = modals::values(modal);
+    let questions = questions_of(form);
+    let files: Vec<String> = questions.iter().filter_map(|q| match q {
+        Question::File(t) => Some(t.clone()),
+        _ => None,
+    }).collect();
+    let answers: Vec<String> = questions
+        .iter()
+        .zip(answers.into_iter().chain(std::iter::repeat(None)))
+        .map(|(q, a)| match q {
+            Question::File(_) => "📎 DM ile bekleniyor".to_owned(),
+            _ => a.unwrap_or_default(),
+        })
+        .collect();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO applications (form_id, guild_id, user_id, answers, channel_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(form.id)
     .bind(snowflake(guild_id.get())?)
-    .bind(snowflake(modal.user.id.get())?)
+    .bind(snowflake(user.id.get())?)
     .bind(&answers)
     .bind(snowflake(channel.get())?)
     .fetch_one(db)
     .await?;
 
     let mut embed = CreateEmbed::new()
-        .author(CreateEmbedAuthor::new(modal.user.tag()).icon_url(modal.user.face()))
+        .author(CreateEmbedAuthor::new(user.tag()).icon_url(user.face()))
         .title(format!("📝 {} — Başvuru #{id}", form.name))
         .colour(serenity::Colour::BLURPLE)
-        .field("Başvuran", format!("{} (`{}`)", modal.user.id.mention(), modal.user.id), false)
+        .field("Başvuran", format!("{} (`{}`)", user.id.mention(), user.id), false)
         .timestamp(serenity::Timestamp::now());
-    for (question, answer) in form.questions.iter().zip(&answers) {
+    for (question, answer) in questions.iter().zip(&answers) {
         let answer: String = answer.chars().take(1024).collect();
-        embed = embed.field(question.chars().take(256).collect::<String>(), if answer.is_empty() { "—".to_owned() } else { answer }, false);
+        embed = embed.field(question.title().chars().take(256).collect::<String>(), if answer.is_empty() { "—".to_owned() } else { answer }, false);
     }
     let buttons = review_buttons(&format!("{PREFIX}accept:{id}"), &format!("{PREFIX}deny:{id}"), false);
-    match channel.send_message(ctx, CreateMessage::new().embed(embed).components(buttons)).await {
+    let message = match channel.send_message(ctx, CreateMessage::new().embed(embed).components(buttons)).await {
         Ok(message) => {
             sqlx::query("UPDATE applications SET message_id = $2 WHERE id = $1")
                 .bind(id)
                 .bind(snowflake(message.id.get())?)
                 .execute(db)
                 .await?;
+            message
         }
         Err(e) => {
             sqlx::query("DELETE FROM applications WHERE id = $1").bind(id).execute(db).await?;
             warn!(guild = %guild_id, error = %e, "Başvuru yetkili kanalına gönderilemedi");
-            return modal_reply(ctx, modal, "❌ Başvurun iletilemedi; lütfen yetkililere haber ver.").await;
+            return Ok("❌ Başvurun iletilemedi; lütfen yetkililere haber ver.".to_owned());
+        }
+    };
+    info!(guild = %guild_id, form = %form.name, application = id, "Başvuru alındı");
+    let mut text = format!("✅ **{}** başvurun alındı! Sonuç sana DM ile bildirilecek.", form.name);
+    if let Some(first) = files.first() {
+        let wait = FileWait { app: id, channel: channel.get(), message: message.id.get(), guild: guild_id.get(), pending: files.clone() };
+        let mut conn = data.redis.clone();
+        let _: () = redis::cmd("SET").arg(file_key(user.id)).arg(serde_json::to_string(&wait)?).arg("EX").arg(FILE_SECS).query_async(&mut conn).await?;
+        let ask = CreateMessage::new().content(file_prompt(&form.name, first));
+        text.push_str(if user.direct_message(ctx, ask).await.is_ok() {
+            "\n📎 Dosya sorusu için sana DM attım; dosyayı oraya gönder (30 dakika)."
+        } else {
+            "\n⚠️ Dosya sorusu için sana DM atamadım; DM'lerini açıp yetkililere haber ver."
+        });
+    }
+    Ok(text)
+}
+
+fn file_prompt(form: &str, question: &str) -> String {
+    format!("📎 **{form}** başvurun için: **{question}**\nDosyayı bu mesaja cevap olarak ek şeklinde gönder (en fazla 3 dosya, her biri 8 MB). Vazgeçmek için `iptal` yaz.")
+}
+
+/// Bekleyen dosya sorusu varsa üyenin DM'ini alır (`true`: mesaj işlendi, ModMail'e gitmez).
+pub async fn on_dm_file(ctx: &serenity::Context, data: &Data, msg: &serenity::Message) -> bool {
+    let mut conn = data.redis.clone();
+    let key = file_key(msg.author.id);
+    let Ok(Some(raw)) = redis::cmd("GET").arg(&key).query_async::<Option<String>>(&mut conn).await else { return false };
+    let Ok(mut wait) = serde_json::from_str::<FileWait>(&raw) else { return false };
+    let reply = |text: String| async move {
+        let _ = msg.channel_id.say(&ctx.http, text).await;
+    };
+    if msg.content.trim().eq_ignore_ascii_case("iptal") && msg.attachments.is_empty() {
+        let _: Result<(), _> = redis::cmd("DEL").arg(&key).query_async::<()>(&mut conn).await;
+        reply("Tamam, dosya göndermeyi bıraktın. Başvurun dosyasız değerlendirilecek.".to_owned()).await;
+        return true;
+    }
+    if msg.attachments.is_empty() {
+        reply(format!("📎 Bekleyen soru: **{}** — dosyayı ek olarak gönder ya da `iptal` yaz.", wait.pending.first().map_or("", String::as_str))).await;
+        return true;
+    }
+    let mut files = Vec::new();
+    for attachment in msg.attachments.iter().take(MAX_FILES) {
+        if attachment.size > FILE_MAX_BYTES {
+            reply(format!("❌ `{}` 8 MB'tan büyük; daha küçük bir dosya gönder.", attachment.filename)).await;
+            return true;
+        }
+        match CreateAttachment::url(&ctx.http, &attachment.url).await {
+            Ok(file) => files.push(file),
+            Err(e) => {
+                warn!(error = %e, "Başvuru dosyası indirilemedi");
+                reply("❌ Dosya alınamadı; tekrar dene.".to_owned()).await;
+                return true;
+            }
         }
     }
-    info!(guild = %guild_id, form = %form.name, application = id, "Başvuru alındı");
-    modal_reply(ctx, modal, &format!("✅ **{}** başvurun alındı! Sonuç sana DM ile bildirilecek.", form.name)).await
+    let question = wait.pending.remove(0);
+    let channel = ChannelId::new(wait.channel);
+    let post = CreateMessage::new()
+        .content(format!("📎 Başvuru #{} — **{question}** ({})", wait.app, msg.author.id.mention()))
+        .allowed_mentions(CreateAllowedMentions::new())
+        .reference_message((channel, MessageId::new(wait.message)))
+        .files(files);
+    if let Err(e) = channel.send_message(&ctx.http, post).await {
+        warn!(guild = wait.guild, error = %e, "Başvuru dosyası yetkili kanalına gönderilemedi");
+        reply("❌ Dosya yetkililere iletilemedi; tekrar dene ya da yetkililere haber ver.".to_owned()).await;
+        wait.pending.insert(0, question);
+        return true;
+    }
+    match wait.pending.first() {
+        Some(next) => {
+            let form = ctx.cache.guild(GuildId::new(wait.guild)).map_or_else(|| "Başvuru".to_owned(), |g| g.name.clone());
+            reply(format!("✅ Alındı.\n{}", file_prompt(&form, next))).await;
+            if let Ok(json) = serde_json::to_string(&wait) {
+                let _: Result<(), _> = redis::cmd("SET").arg(&key).arg(json).arg("EX").arg(FILE_SECS).query_async::<()>(&mut conn).await;
+            }
+        }
+        None => {
+            let _: Result<(), _> = redis::cmd("DEL").arg(&key).query_async::<()>(&mut conn).await;
+            reply("✅ Dosyaların yetkililere iletildi. Sonuç sana DM ile bildirilecek.".to_owned()).await;
+        }
+    }
+    true
 }
 
 pub fn review_buttons(accept_id: &str, deny_id: &str, disabled: bool) -> Vec<CreateActionRow> {
@@ -440,5 +781,27 @@ mod tests {
         assert_eq!(parse("app:accept:7"), Some(("accept", 7)));
         assert_eq!(parse("app:open:x"), None);
         assert_eq!(parse("gw:12"), None);
+        assert_eq!(parse("app:pick3:12"), Some(("pick3", 12)));
+    }
+
+    #[test]
+    fn parses_and_validates_question_types() {
+        assert_eq!(Question::parse("Kaç yaşındasın?"), Question::Text("Kaç yaşındasın?".to_owned()));
+        assert_eq!(
+            Question::parse("[seç] Saat dilimin | TR | EU"),
+            Question::Choice { title: "Saat dilimin".to_owned(), options: vec!["TR".to_owned(), "EU".to_owned()], multi: false }
+        );
+        assert!(matches!(Question::parse("[Multi] Diller | a | b"), Question::Choice { multi: true, .. }));
+        assert_eq!(Question::parse("[onay] Kuralları okudum"), Question::Confirm("Kuralları okudum".to_owned()));
+        assert_eq!(Question::parse("[dosya] Özgeçmiş"), Question::File("Özgeçmiş".to_owned()));
+        assert_eq!(Question::parse("[bilinmez] x"), Question::Text("[bilinmez] x".to_owned()));
+
+        let q = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(validate_questions(&q(&["Yaş?", "[seç] Bölge | A | B", "[onay] Kurallar", "[dosya] CV"])), Ok(()));
+        assert_eq!(validate_questions(&q(&["[seç] Tek | A"])), Err("secenek"));
+        assert_eq!(validate_questions(&q(&["[dosya] "])), Err("bos"));
+        assert_eq!(validate_questions(&q(&["a", "b", "c", "d", "e", "f"])), Err("limit"));
+        assert_eq!(validate_questions(&q(&["[onay] 1", "[onay] 2", "[onay] 3", "[onay] 4", "[onay] 5"])), Err("limit"));
+        assert_eq!(validate_questions(&q(&[&"x".repeat(46)])), Err("soru_metin"));
     }
 }

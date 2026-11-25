@@ -45,6 +45,9 @@ use uuid::Uuid;
 use crate::db::snowflake;
 use crate::guild_config::to_id;
 
+mod bitrate;
+pub use self::bitrate::restore_leftovers;
+
 use self::events::{IdleLeaver, TrackNotice, TrackNotifier};
 pub use self::events::track_line;
 
@@ -158,6 +161,8 @@ pub struct Shared {
     pub(crate) suppressed_ends: Arc<dashmap::DashSet<Uuid>>,
     /// seek_to ile atlanan saniye ofseti (kart ve panel senkronizasyonu).
     pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
+    /// Bit hızı yükseltilen ses kanalı (ayrılınca eski değerine döner).
+    boosted: DashMap<GuildId, bitrate::Boost>,
 }
 
 /// Müzik sistemi; ucuzca klonlanır, alanlarına `Deref` ile erişilir.
@@ -348,7 +353,50 @@ impl Music {
             filters: Arc::new(DashMap::new()),
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
+            boosted: DashMap::new(),
         }))
+    }
+
+    /// Yardımcı bot hesabı için ikinci çalar: ayarlar ve araçlar ortak, ses bağlantısı ve
+    /// sunucu başına çalma durumu (kuyruk, kart, ses seviyesi) ayrı.
+    pub fn helper(&self, songbird: Arc<Songbird>) -> Self {
+        Self(Arc::new(Shared {
+            songbird,
+            http: self.http.clone(),
+            redis: self.redis.clone(),
+            ytdlp: self.ytdlp,
+            ytdlp_args: self.ytdlp_args.clone(),
+            // Ortak olamaz: `stop_and_leave` sunucunun tüm parçalarını siler.
+            tracks: Arc::new(DashMap::new()),
+            volumes: DashMap::new(),
+            text_channels: Arc::new(DashMap::new()),
+            settings: Arc::clone(&self.settings),
+            session_started: Arc::new(DashMap::new()),
+            history: DashMap::new(),
+            cards: DashMap::new(),
+            card_tasks: dashmap::DashSet::new(),
+            autoplay_tasks: Arc::new(dashmap::DashSet::new()),
+            empty_channels: Arc::new(DashMap::new()),
+            covers: DashMap::new(),
+            names: DashMap::new(),
+            guild_names: DashMap::new(),
+            filters: Arc::new(DashMap::new()),
+            suppressed_ends: Arc::new(dashmap::DashSet::new()),
+            position_offsets: Arc::new(DashMap::new()),
+            boosted: DashMap::new(),
+        }))
+    }
+
+    /// Bu mesaj bu çaların son "şimdi çalıyor" kartı mı?
+    pub fn owns_card(&self, guild_id: GuildId, message: serenity::MessageId) -> bool {
+        self.cards.get(&guild_id).is_some_and(|c| c.1 == message)
+    }
+
+    /// Bu çaların sunucuda bağlı olduğu ses kanalı.
+    pub async fn channel_in(&self, guild_id: GuildId) -> Option<ChannelId> {
+        let call = self.songbird.get(guild_id)?;
+        let channel = call.lock().await.current_channel();
+        channel.map(|c| ChannelId::new(c.0.get()))
     }
 
     /// Sunucunun ses filtresi; sıradaki şarkıdan itibaren geçerli olur.
@@ -1227,6 +1275,10 @@ impl Music {
             );
             info!(guild = %guild_id, channel = %voice_channel, "Ses kanalına katılındı");
         }
+        // Kanal sunucunun izin verdiği en yüksek bit hızına çekilir; kodlayıcı da kanalın değerinde
+        // kodlar (songbird varsayılanı 128 kbps).
+        let bitrate = self.boost_bitrate(http, guild_id, voice_channel).await;
+        call.lock().await.set_bitrate(songbird::driver::Bitrate::Bits(i32::try_from(bitrate).unwrap_or(128_000)));
         Ok(call)
     }
 
@@ -1278,6 +1330,7 @@ impl Music {
         if let Err(e) = self.songbird.remove(guild_id).await {
             warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
         }
+        self.restore_bitrate(guild_id).await;
         self.tracks.retain(|_, t| t.guild_id != guild_id);
         let _ = cache::prune_cache();
     }
@@ -1347,6 +1400,15 @@ impl Music {
             let _ = channel.say(&ctx.http, "👋 Ses kanalında kimse kalmadığı için ayrıldım.").await;
         }
     }
+}
+
+/// İstek yardımcı bota mı gitmeli? Üyenin kanalında olan çalar seçilir; ikisi de orada değilse
+/// boştaki (önce ana bot); ikisi de başka kanaldaysa ana bot (komut "başka kanalda çalıyorum" der).
+pub fn use_helper(main_at: Option<ChannelId>, helper_at: Option<ChannelId>, user: Option<ChannelId>) -> bool {
+    if user.is_none() || main_at == user {
+        return false;
+    }
+    helper_at == user || (main_at.is_some() && helper_at.is_none())
 }
 
 /// Kanaldaki bot olmayan üye sayısı. Önbellekteki ses durumlarında `member` her zaman dolu
@@ -1908,6 +1970,18 @@ fn reorder<T>(queue: &mut VecDeque<T>, from: usize, to: usize) -> Option<&T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_takes_the_second_channel() {
+        let (a, b, c) = (Some(ChannelId::new(1)), Some(ChannelId::new(2)), Some(ChannelId::new(3)));
+        assert!(!use_helper(None, None, a), "ikisi boşsa ana bot");
+        assert!(!use_helper(a, b, a), "üyenin kanalındaki ana bot");
+        assert!(use_helper(a, b, b), "üyenin kanalındaki yardımcı");
+        assert!(use_helper(a, None, b), "ana bot meşgulse yardımcı");
+        assert!(!use_helper(None, a, b), "yardımcı meşgulse ana bot");
+        assert!(!use_helper(a, b, c), "ikisi de meşgulse ana bot");
+        assert!(!use_helper(a, None, None), "ses kanalında olmayan üye");
+    }
 
     #[test]
     fn reorders_queue_without_touching_current() {

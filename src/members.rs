@@ -78,7 +78,14 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         return Ok(());
     }
 
-    // 2) Baskın algılama.
+    // 2) Giriş kapısı (profil fotoğrafı, isim deseni).
+    if let Some(reason) = data.settings.get::<crate::gate::GateSettings>(&data.db, guild_id).await.ok().and_then(|g| g.reason(&member.user)) {
+        kick(ctx, member, &reason).await;
+        eventlog::alert(ctx, data, guild_id, "🛡️ Giriş kapısı", format!("{} atıldı: {reason}.", member.user.id.mention())).await;
+        return Ok(());
+    }
+
+    // 3) Baskın algılama.
     if cfg.raid_join_threshold > 0 {
         match raid_state(&data.redis, guild_id, cfg.raid_join_threshold).await {
             Ok(RaidState::Started) => {
@@ -96,21 +103,33 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
                     ),
                 )
                 .await;
+                crate::gate::panic(ctx, data, guild_id, "baskın algılandı").await;
             }
             Ok(RaidState::Active | RaidState::Calm) => {}
             Err(e) => warn!(error = %e, "Baskın sayacı güncellenemedi"),
         }
-        if is_raid_mode(&data.redis, guild_id).await && age_days < RAID_MIN_ACCOUNT_AGE_DAYS {
-            kick(ctx, member, "Baskın modu: yeni hesaplar geçici olarak kabul edilmiyor").await;
-            return Ok(());
-        }
+    }
+    // Baskın modu panikle de açılabilir; eşik kapalı olsa da uygulanır.
+    if is_raid_mode(&data.redis, guild_id).await && age_days < RAID_MIN_ACCOUNT_AGE_DAYS {
+        kick(ctx, member, "Baskın modu: yeni hesaplar geçici olarak kabul edilmiyor").await;
+        return Ok(());
     }
 
     let welcome = welcome_settings(data, guild_id).await;
 
-    // 3) Otomatik rol ve ek roller.
+    // 4) Otomatik rol ve ek roller.
     let extra = welcome.extra_roles.iter().filter(|id| **id != 0).map(|id| serenity::RoleId::new(*id));
-    let wanted: Vec<serenity::RoleId> = cfg.autorole.into_iter().chain(extra.filter(|role| Some(*role) != cfg.autorole)).collect();
+    let mut wanted: Vec<serenity::RoleId> = cfg.autorole.into_iter().chain(extra.filter(|role| Some(*role) != cfg.autorole)).collect();
+    // Davetle rol: yetkili ya da botun üstündeki roller (ayardan sonra değişmiş olabilir) verilmez.
+    if let Some(code) = invite.as_ref().map(|i| i.code.as_str()) {
+        let by_invite = data.settings.get::<crate::invites::InviteSettings>(&data.db, guild_id).await.map(|s| s.roles_for(code)).unwrap_or_default();
+        for role_id in by_invite.into_iter().map(serenity::RoleId::new) {
+            let role = ctx.cache.guild(guild_id).and_then(|g| g.roles.get(&role_id).cloned());
+            if role.is_some_and(|role| crate::reaction_roles::check_role(ctx, guild_id, &role).is_ok()) && !wanted.contains(&role_id) {
+                wanted.push(role_id);
+            }
+        }
+    }
     // Sunucuda artık olmayan roller verilmeye çalışılmaz; ayardan da temizlenir (kilit `await`'ten önce bırakılır).
     let gone: Vec<serenity::RoleId> = match ctx.cache.guild(guild_id) {
         Some(guild) => wanted.iter().copied().filter(|role| !guild.roles.contains_key(role)).collect(),
@@ -135,7 +154,7 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         });
     }
 
-    // 4) Karşılama mesajı.
+    // 5) Karşılama mesajı.
     let (guild, count) = (guild_name(ctx, guild_id), member_count(ctx, guild_id));
     if let Some(channel) = cfg.welcome_channel {
         let message = welcome_message(data, guild_id, cfg.welcome_message.as_deref(), &member.user, &guild, count, true).await;
@@ -144,7 +163,7 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         }
     }
 
-    // 5) Özelden karşılama (üyenin DM'leri kapalıysa sessizce geçilir).
+    // 6) Özelden karşılama (üyenin DM'leri kapalıysa sessizce geçilir).
     if welcome.dm {
         let template = welcome.dm_message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or(DEFAULT_DM);
         let text = render(template, &member.user, &guild, count);
@@ -351,6 +370,12 @@ async fn raid_state(redis: &ConnectionManager, guild_id: GuildId, threshold: u32
         .query_async(&mut conn)
         .await?;
     Ok(if started.is_some() { RaidState::Started } else { RaidState::Active })
+}
+
+/// Baskın modunu elle açar (panik modu); zaten açıksa süresi yenilenir.
+pub async fn start_raid_mode(redis: &ConnectionManager, guild_id: GuildId) -> redis::RedisResult<()> {
+    let mut conn = redis.clone();
+    redis::cmd("SET").arg(raid_mode_key(guild_id)).arg(1).arg("EX").arg(RAID_MODE_SECS).query_async(&mut conn).await
 }
 
 pub async fn is_raid_mode(redis: &ConnectionManager, guild_id: GuildId) -> bool {

@@ -285,6 +285,7 @@ async fn check_spam(data: &Data, msg: &Candidate<'_>, settings: &AutoModSettings
         msg.guild_id,
         msg.author.id,
         settings.spam_window_secs,
+        spam::heat(msg.content, msg.media.images + msg.media.videos),
     )
     .await
     {
@@ -296,9 +297,10 @@ async fn check_spam(data: &Data, msg: &Candidate<'_>, settings: &AutoModSettings
         }
     };
 
-    let limit = i64::from(settings.spam_max_messages);
+    // Isı sınırı birden çok puanla aşılabilir; "ilk aşım" bu mesajla eşiğin geçildiği andır.
+    let (limit, weight) = (i64::from(settings.spam_max_messages), spam::heat(msg.content, msg.media.images + msg.media.videos));
     (count > limit).then_some(Violation::Spam {
-        first: count == limit + 1,
+        first: count - weight <= limit,
     })
 }
 

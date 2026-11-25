@@ -86,6 +86,8 @@ pub struct WelcomeSettings {
     pub extra_roles: Vec<u64>,
     /// Doğrulamada işlem sorusu yerine resimli kod (captcha) sorulur.
     pub captcha: bool,
+    /// Doğrulama web sayfasında yapılır; aynı tarayıcı / IP ile gelen alt hesaplar yetkililere bildirilir.
+    pub web_verify: bool,
     /// Kartın yazı tipi (`FONTS` anahtarı).
     pub font: String,
     /// Otomatik rol ve ek roller katılımdan bu kadar dakika sonra verilir (0 = hemen).
@@ -108,6 +110,7 @@ impl Default for WelcomeSettings {
             dm_message: None,
             extra_roles: Vec::new(),
             captcha: false,
+            web_verify: false,
             font: "noto".to_owned(),
             role_delay_mins: 0,
             themes: Vec::new(),
@@ -308,6 +311,52 @@ pub fn render_rank(card: &RankCard, avatar: Option<&RgbaImage>, backdrop: Option
     }
     let total = format!("Toplam {} XP", compact(card.total));
     draw_text_mut(&mut img, Rgba([110, 116, 128, 255]), text_x, 100, PxScale::from(22.0), regular, &total);
+    encode_jpeg(img)
+}
+
+pub struct ChartCard {
+    pub title: String,
+    pub subtitle: String,
+    pub artists: Vec<(String, i64)>,
+    pub tracks: Vec<(String, i64)>,
+    pub accent: [u8; 3],
+}
+
+const CHART_W: u32 = 1000;
+const CHART_H: u32 = 520;
+
+/// Haftalık müzik grafiği: solda en çok dinlenen sanatçılar, sağda şarkılar (en fazla 5'er çubuk).
+pub fn render_chart(card: &ChartCard) -> anyhow::Result<Vec<u8>> {
+    let Some(FontSet { bold, semi, regular }) = font_set("noto") else {
+        anyhow::bail!("yazı tipleri yüklenemedi");
+    };
+    let white = Rgba([255, 255, 255, 255]);
+    let grey = Rgba([160, 166, 178, 255]);
+    let mut img = RgbaImage::from_pixel(CHART_W, CHART_H, Rgba([17, 18, 22, 255]));
+    fill_round_rect(&mut img, 16, 16, CHART_W - 32, CHART_H - 32, 28, [30, 32, 40], 1.0);
+    draw_text_mut(&mut img, white, 48, 36, PxScale::from(40.0), bold, &fit(&card.title, bold, 40.0, CHART_W - 96));
+    draw_text_mut(&mut img, grey, 48, 86, PxScale::from(24.0), regular, &fit(&card.subtitle, regular, 24.0, CHART_W - 96));
+
+    let col_w = (CHART_W - 96 - 32) / 2;
+    for (i, (label, rows)) in [("SANATÇILAR", &card.artists), ("ŞARKILAR", &card.tracks)].into_iter().enumerate() {
+        let x = 48 + i as u32 * (col_w + 32);
+        draw_text_mut(&mut img, rgba(card.accent), x as i32, 136, PxScale::from(24.0), semi, label);
+        let max = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (row, (name, count)) in rows.iter().take(5).enumerate() {
+            let y = 176 + row as u32 * 62;
+            fill_round_rect(&mut img, x, y, col_w, 50, 12, [42, 45, 56], 1.0);
+            let filled = ((col_w as f32 * *count as f32 / max as f32) as u32).clamp(24, col_w);
+            fill_round_rect(&mut img, x, y, filled, 50, 12, card.accent, 0.45);
+            let n = compact(*count as u64);
+            let (nw, _) = text_size(PxScale::from(24.0), semi, &n);
+            draw_text_mut(&mut img, white, (x + col_w) as i32 - 14 - nw as i32, y as i32 + 12, PxScale::from(24.0), semi, &n);
+            let text = fit(&format!("{}. {name}", row + 1), regular, 24.0, col_w - nw - 44);
+            draw_text_mut(&mut img, white, x as i32 + 14, y as i32 + 12, PxScale::from(24.0), regular, &text);
+        }
+        if rows.is_empty() {
+            draw_text_mut(&mut img, grey, x as i32, 186, PxScale::from(24.0), regular, "Kayıt yok");
+        }
+    }
     encode_jpeg(img)
 }
 

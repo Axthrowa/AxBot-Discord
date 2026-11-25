@@ -8,6 +8,7 @@
 //!   (NVIDIA: Tavily aracı, Gemini: yerleşik Google araması).
 
 pub mod assist;
+pub mod build;
 pub mod characters;
 pub mod provider;
 pub mod search;

@@ -17,9 +17,10 @@ pub(crate) mod community;
 mod components;
 mod extras;
 mod health;
+mod icons;
 mod levels;
 pub(crate) mod manage;
-mod media;
+pub(crate) mod media;
 mod moderation;
 mod pages;
 mod plugins;
@@ -27,6 +28,7 @@ pub(crate) mod schema;
 
 mod welcome;
 mod templates;
+mod translate;
 mod transcripts;
 pub mod transfer;
 mod wizard;
@@ -207,6 +209,8 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))
         .route("/panel/panel.js", get(pages::script))
         .route("/panel/theme.js", get(pages::theme_script))
+        .route("/panel/shell.js", get(pages::shell_script))
+        .route("/panel/icons.svg", get(icons::sprite))
         .route("/panel/gorunum", get(components::page))
         // Eski ve elle yazılabilecek adresler aynı sayfaya gider.
         .route("/panel/g%C3%B6r%C3%BCn%C3%BCm", get(components::page))
