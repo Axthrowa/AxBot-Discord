@@ -415,8 +415,10 @@ pub async fn durdur(ctx: Context<'_>) -> Result<(), Error> {
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
+    // Önce cevap: kanaldan ayrılmak (ses bağlantısını kapatmak) ~0,5 sn sürüyor.
+    let reply = ctx.say("⏹️ Müzik durduruldu, kuyruk temizlendi.").await;
     player(ctx, guild_id).await.stop_and_leave(guild_id).await;
-    ctx.say("⏹️ Müzik durduruldu, kuyruk temizlendi.").await?;
+    reply?;
     Ok(())
 }
 
@@ -426,8 +428,9 @@ pub async fn ayril(ctx: Context<'_>) -> Result<(), Error> {
     let Some((guild_id, _)) = same_channel_call(ctx).await? else {
         return Ok(());
     };
+    let reply = ctx.say("👋 Ses kanalından ayrıldım.").await;
     player(ctx, guild_id).await.stop_and_leave(guild_id).await;
-    ctx.say("👋 Ses kanalından ayrıldım.").await?;
+    reply?;
     Ok(())
 }
 

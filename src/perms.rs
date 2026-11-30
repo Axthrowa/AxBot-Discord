@@ -39,6 +39,8 @@ async fn missing(ctx: Context<'_>, required: Permissions) -> Option<Permissions>
 }
 
 pub async fn check(ctx: Context<'_>) -> Result<bool, Error> {
+    crate::timings::start(ctx.id());
+    ctx.set_invocation_data(std::time::Instant::now()).await;
     if let Some(guild_id) = ctx.guild_id() {
         let data = ctx.data();
         let top = ctx.parent_commands().first().map_or(&ctx.command().name, |p| &p.name);

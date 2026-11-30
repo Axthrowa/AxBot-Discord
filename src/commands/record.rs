@@ -60,7 +60,8 @@ async fn baslat(ctx: Context<'_>) -> Result<(), Error> {
     }
     let text = format!(
         "🔴 **Kayıt başladı:** {}\nSesin yalnızca **Kayda katıl**'a basarsan kaydedilir; istediğin an **Kayıttan çık**. \
-         Her konuşmacı ayrı dosyaya yazılır. En fazla 6 saat sürer; dosyalar panelde 7 gün saklanıp silinir.",
+         Her konuşmacı ayrı dosyaya yazılır. En fazla 6 saat sürer; dosyalar panelde 7 gün saklanıp silinir. \
+         Yetkililer **Kaydı durdur** ile bitirebilir.",
         channel.mention()
     );
     let reply = ctx.send(CreateReply::default().content(text).components(recording::buttons())).await?;

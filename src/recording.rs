@@ -78,9 +78,11 @@ struct Session {
     /// Karışık kayıt (ilk onayla açılır; kapanırken alınır ki yazıcısı dosyayı kapatsın).
     mix: std::sync::Mutex<Option<Arc<Track>>>,
     writers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Tanı için: yazılan ses dilimi ve sahibi bilinmeyen (eşlenmemiş) ses kaynağı sayısı.
+    /// Tanı için: yazılan ses dilimi, sahibi bilinmeyen (eşlenmemiş) ses kaynağı ve kayıp paketin
+    /// tahminle doldurulduğu dilim sayısı.
     voices: AtomicU64,
     unmapped: AtomicU64,
+    lost: AtomicU64,
 }
 
 impl Session {
@@ -136,7 +138,12 @@ pub fn active_channel(guild: GuildId) -> Option<ChannelId> {
 /// Ses bağlantısı ayarı: gelen ses baştan çözülür, çünkü songbird bağlantı kurulduktan sonra
 /// çözmeyi açmayı yok sayar. Bot kayıt dışında sağır olduğu için Discord ses göndermez, maliyeti yoktur.
 pub fn voice_config() -> songbird::Config {
-    songbird::Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Mono, SampleRate::Hz48000)))
+    songbird::Config::default()
+        .decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Mono, SampleRate::Hz48000)))
+        // Varsayılan 100 ms tampon tarayıcı istemcisinin titrek paketlerine yetmiyor: geç paket
+        // kayıp sayılıp tahminle doldurulur (bozuk ses). Kayıtta gecikme önemsiz → 300 ms.
+        .playout_buffer_length(std::num::NonZeroU8::new(15).unwrap_or(std::num::NonZeroU8::MIN))
+        .playout_spike_length(10)
 }
 
 /// Kaydı başlatır; onay mesajı gönderildikten sonra `set_message` ile bağlanır.
@@ -166,6 +173,7 @@ pub async fn start(
         writers: Mutex::new(Vec::new()),
         voices: AtomicU64::new(0),
         unmapped: AtomicU64::new(0),
+        lost: AtomicU64::new(0),
     });
     tokio::fs::create_dir_all(session.dir(guild)).await?;
     SESSIONS.insert(guild, Arc::clone(&session));
@@ -219,8 +227,9 @@ pub async fn stop(guild: GuildId, id: Option<&str>, reason: &str) -> Option<Summ
         let _ = tokio::fs::remove_dir(session.dir(guild)).await;
     }
     let duration = session.started.elapsed();
-    let (voices, unmapped) = (session.voices.load(Ordering::Relaxed), session.unmapped.load(Ordering::Relaxed));
-    info!(guild = %guild, speakers, secs = duration.as_secs(), voices, unmapped, reason, "Ses kaydı bitti");
+    let (voices, unmapped, lost) =
+        (session.voices.load(Ordering::Relaxed), session.unmapped.load(Ordering::Relaxed), session.lost.load(Ordering::Relaxed));
+    info!(guild = %guild, speakers, secs = duration.as_secs(), voices, unmapped, lost, reason, "Ses kaydı bitti");
     if let Some(message) = session.message.get() {
         let text = format!(
             "⏹️ **Kayıt bitti** ({reason}): {}, {speakers} konuşmacı. Dosyalar panelde **7 gün** saklanır.",
@@ -348,6 +357,9 @@ impl EventHandler for Receiver {
                     let user = SSRCS.get(&self.guild).and_then(|m| m.get(ssrc).map(|u| *u));
                     match (user, data.decoded_voice.as_ref()) {
                         (Some(user), Some(pcm)) => {
+                            if data.packet.is_none() {
+                                session.lost.fetch_add(1, Ordering::Relaxed);
+                            }
                             voices.insert(user, pcm);
                         }
                         (None, _) => {
@@ -434,12 +446,38 @@ pub fn buttons() -> Vec<serenity::CreateActionRow> {
     vec![serenity::CreateActionRow::Buttons(vec![
         serenity::CreateButton::new(format!("{PREFIX}katil")).label("Kayda katıl").emoji('🎙').style(serenity::ButtonStyle::Success),
         serenity::CreateButton::new(format!("{PREFIX}cik")).label("Kayıttan çık").style(serenity::ButtonStyle::Secondary),
+        serenity::CreateButton::new(format!("{PREFIX}durdur")).label("Kaydı durdur").emoji('⏹').style(serenity::ButtonStyle::Danger),
     ])]
+}
+
+/// "Kaydı durdur": `/kayıt durdur` ile aynı yetki (Sunucuyu Yönet).
+async fn stop_button(ctx: &serenity::Context, component: &serenity::ComponentInteraction, guild: GuildId) -> anyhow::Result<()> {
+    let allowed = component.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| p.manage_guild());
+    if !allowed {
+        let reply = serenity::CreateInteractionResponseMessage::new().content("⛔ Kaydı yalnızca **Sunucuyu Yönet** yetkisi olanlar durdurabilir.").ephemeral(true);
+        component.create_response(ctx, serenity::CreateInteractionResponse::Message(reply)).await?;
+        return Ok(());
+    }
+    // Dosyaların kapanması birkaç saniye sürebilir; Discord 3 sn içinde cevap ister.
+    component.defer_ephemeral(ctx).await?;
+    let text = match stop(guild, None, &format!("{} durdurdu", component.user.name)).await {
+        Some(summary) => format!(
+            "⏹️ Kayıt bitti: {}, {} konuşmacı. Dosyalar: Panel → Ses kayıtları.",
+            crate::music::format_duration(summary.duration),
+            summary.speakers
+        ),
+        None => "Bu kayıt zaten bitti.".to_owned(),
+    };
+    component.edit_response(ctx, serenity::EditInteractionResponse::new().content(text)).await?;
+    Ok(())
 }
 
 /// "Kayda katıl" / "Kayıttan çık" butonları.
 pub async fn handle_button(ctx: &serenity::Context, component: &serenity::ComponentInteraction) -> anyhow::Result<()> {
     let Some(guild) = component.guild_id else { return Ok(()) };
+    if component.data.custom_id.ends_with("durdur") {
+        return stop_button(ctx, component, guild).await;
+    }
     let join = component.data.custom_id.ends_with("katil");
     let user = component.user.id;
     let text = match active_channel(guild) {

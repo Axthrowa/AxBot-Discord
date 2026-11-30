@@ -15,6 +15,9 @@ pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<PgPool> {
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(10))
         .idle_timeout(Duration::from_secs(5 * 60))
+        // Her sorgudan önce bağlantı yoklanmasın: uzak veritabanında her komuta bir ağ gidiş-dönüşü ekliyordu.
+        // Kopmuş bağlantı ilk sorguda hata verip havuzdan atılır.
+        .test_before_acquire(false)
         .connect_with(connect_options(&config.url)?)
         .await
         .context("PostgreSQL'e bağlanılamadı")?;
