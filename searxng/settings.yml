@@ -1,5 +1,15 @@
 # Bot için yerel SearXNG ayarları. Gizli anahtar .env'deki SEARXNG_SECRET'tan gelir.
-use_default_settings: true
+use_default_settings:
+  # Yalnızca botun kullandığı motorlar yüklenir (genel + haber); bellek ve açılış süresi düşer.
+  engines:
+    keep_only:
+      - google
+      - bing
+      - duckduckgo
+      - wikipedia
+      - wikidata
+      - google news
+      - bing news
 
 general:
   instance_name: "discord-bot-search"

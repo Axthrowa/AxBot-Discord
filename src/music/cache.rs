@@ -142,13 +142,13 @@ impl RamAudioCache {
     }
 }
 
-/// Yapılandırılabilir toplam RAM önbellek sınırı: varsayılan 256 MB (64–1024 MB kelepçeli).
+/// Yapılandırılabilir toplam RAM önbellek sınırı: varsayılan 32 MB (en fazla 1024 MB); 0 önbelleği kapatır.
 pub fn configured_ram_cache_limit() -> usize {
     let mb = std::env::var("MUSIC_RAM_CACHE_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256);
-    mb.clamp(64, 1024) * 1024 * 1024
+        .unwrap_or(32);
+    mb.min(1024) * 1024 * 1024
 }
 
 static RAM_CACHE: LazyLock<Mutex<RamAudioCache>> = LazyLock::new(|| {
@@ -365,6 +365,9 @@ pub async fn download_to_ram_cache(
     headers: Option<&std::collections::HashMap<String, String>>,
     duration: Option<Duration>,
 ) -> Result<Bytes, String> {
+    if configured_ram_cache_limit() == 0 {
+        return Err("RAM önbelleği kapalı (MUSIC_RAM_CACHE_MB=0).".to_owned());
+    }
     if let Some(dur) = duration {
         if dur.as_secs() > MAX_CACHEABLE_SECS {
             return Err(format!(

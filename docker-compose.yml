@@ -106,6 +106,8 @@ services:
   postgres:
     <<: *defaults
     image: postgres:17-alpine
+    # Küçük bot veritabanı: varsayılan bellek ayarları gereğinden büyük.
+    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=2MB -c effective_cache_size=256MB
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER .env içinde tanımlı olmalı}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD .env içinde tanımlı olmalı}
@@ -129,6 +131,11 @@ services:
       - ${REDIS_PASSWORD:?REDIS_PASSWORD .env içinde tanımlı olmalı}
       - --appendonly
       - "yes"
+      # XP canlı verisi silinmesin diye noeviction: dolarsa yazmalar hata verir (bot loglar).
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - noeviction
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     ports:
@@ -143,7 +150,10 @@ services:
 
   searxng:
     <<: *defaults
-    image: searxng/searxng:latest
+    image: searxng/searxng:2026.11.20-a7959eeaf
+    # YZ web araması kapalıysa hiç başlamaz: Botu Başlat .env'de SEARXNG_URL doluysa `--profile arama` ekler.
+    # Sunucuda (`--profile docker`) bot ona bağlı olduğu için her zaman başlar.
+    profiles: ["arama", "docker"]
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET:?SEARXNG_SECRET .env içinde tanımlı olmalı}
       SEARXNG_BASE_URL: http://searxng:8080/

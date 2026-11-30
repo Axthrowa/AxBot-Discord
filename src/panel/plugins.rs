@@ -146,6 +146,15 @@ pub(super) fn is_enabled(slug: &str, cfg: &GuildConfig, extra: Extra) -> bool {
 }
 
 /// Rol yapmanın ayarı yok: üyeler karakterlerini komutla açar; modül yukarıdaki anahtarla kapatılır.
+fn recording_note(guild: u64) -> String {
+    section(
+        "Nasıl kullanılır",
+        format!(
+            "<p class=\"note\">Sunucuyu Yönet izni olan biri ses kanalındayken <code>/kayıt başlat</code> der; bot kanala girer ve              yazılan kanala onay mesajı atar. Yalnızca <b>Kayda katıl</b>'a basan üyelerin sesi kaydedilir, her konuşmacı ayrı dosyadır.              <code>/kayıt durdur</code> ile biter (en fazla 6 saat). Dosyalar 7 gün sonra kendiliğinden silinir.</p>             <p><a class=\"btn sm on\" href=\"/panel/sunucu/{guild}/ses-kayitlari\">Kayıtları aç</a></p>"
+        ),
+    )
+}
+
 fn rp_note() -> String {
     section(
         "Nasıl kullanılır",
@@ -569,6 +578,7 @@ pub async fn page(
         (_, "gecici-odalar") => Some(super::manage::tempvoice_fields(&state, guild_id).await),
         (_, "anket") => Some(Ok(super::manage::poll_fields(&options))),
         (_, "rol-yapma") => Some(Ok((rp_note(), true))),
+        (_, "ses-kaydi") => Some(Ok((recording_note(guild_id.get()), true))),
         (_, "cekilis") => Some(Ok(super::manage::giveaway_fields(&options))),
         (_, "basarimlar") => Some(super::automation::achievement_fields(&state, guild_id, &options).await),
         _ => None,
@@ -872,7 +882,7 @@ pub async fn save(
         (_, "basvurular") => Some(super::manage::application_save(&state, guild_id, &input).await),
         (_, "gecici-odalar") => Some(super::manage::tempvoice_save(&state, guild_id, &input).await),
         (_, "anket") => Some(super::manage::poll_save(&state, guild_id, &input).await),
-        (_, "rol-yapma") => Some(Ok(())),
+        (_, "rol-yapma") | (_, "ses-kaydi") => Some(Ok(())),
         (_, "cekilis") => Some(super::manage::giveaway_save(&state, guild_id, &input).await),
         (_, "basarimlar") => Some(super::automation::achievement_save(&state, guild_id, &input).await),
         _ => None,
@@ -990,7 +1000,7 @@ mod tests {
             assert!(seen.insert(plugin.slug));
             assert!(!is_enabled(plugin.slug, &cfg, Extra::default()));
             // Bu eklentilerin formu kendi modülünde (veritabanı okur).
-            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma"];
+            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma", "ses-kaydi"];
             if !own_module.contains(&plugin.slug) {
                 assert!(!form_fields(plugin.slug, &cfg, &options).is_empty(), "form yok: {}", plugin.slug);
             }

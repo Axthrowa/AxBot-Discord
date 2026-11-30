@@ -161,12 +161,11 @@ async fn handle_inner(
         }
         // Mesajı gönderdikten sonra düzenleyerek filtreyi atlatmayı engeller.
         serenity::FullEvent::MessageUpdate {
-            old_if_available,
             event: update,
             ..
         } => {
             if let Some(guild_id) = update.guild_id {
-                eventlog::message_edited(ctx, data, guild_id, old_if_available.as_ref(), update).await;
+                eventlog::message_edited(ctx, data, guild_id, update).await;
             }
             let (Some(guild_id), Some(author), Some(content)) =
                 (update.guild_id, &update.author, &update.content)
@@ -241,6 +240,8 @@ async fn handle_inner(
                         tracing::warn!(error = ?e, "Müzik buton hatası");
                     }
                 });
+            } else if id.starts_with(crate::recording::PREFIX) {
+                crate::recording::handle_button(ctx, component).await?;
             } else if id.starts_with(crate::rsvp::POLL_PREFIX) {
                 crate::rsvp::handle_poll(ctx, data, component).await?;
             } else if id.starts_with(crate::rsvp::PREFIX) {

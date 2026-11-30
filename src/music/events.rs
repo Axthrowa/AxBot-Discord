@@ -77,8 +77,13 @@ impl EventHandler for TrackNotifier {
                     if music.suppressed_ends.remove(&id).is_some() {
                         return None;
                     }
+                    music.autoplayed.remove(&id);
+                    let forget = music.forget_end.remove(&id).is_some();
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         music.position_offsets.remove(&info.guild_id);
+                        if !forget {
+                            music.remember_played(info.clone());
+                        }
                         if music.settings.get(&info.guild_id).is_some_and(|s| s.autoplay) {
                             // Kuyruk kilidi burada alınmaz; ayrı görevde bakılır.
                             tokio::spawn(Shared::autoplay_after(Arc::clone(&music), Arc::clone(&self.http), info, false));
@@ -89,6 +94,8 @@ impl EventHandler for TrackNotifier {
                     if music.suppressed_ends.remove(&id).is_some() {
                         return None;
                     }
+                    music.autoplayed.remove(&id);
+                    music.forget_end.remove(&id);
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         music.position_offsets.remove(&info.guild_id);
                         let err_detail = handle.get_info().await.map(|st| format!("{:?}", st.playing)).unwrap_or_default();
@@ -160,7 +167,7 @@ impl EventHandler for IdleLeaver {
                         if let Err(e) = music.songbird.remove(guild_id).await {
                             warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
                         }
-                        music.restore_bitrate(guild_id).await;
+                        music.restore_bitrate_later(guild_id);
                         if let Some(channel) = channel {
                             let _ = channel
                                 .say(&http, "⏳ Maksimum oturum süresi dolduğu için ses kanalından ayrıldım.")
@@ -179,7 +186,7 @@ impl EventHandler for IdleLeaver {
 
         // 3. Boşta kalma (kuyruk boş) kontrolü
         let is_autoplay_busy = music.autoplay_tasks.contains(&self.guild_id);
-        let busy = music.tracks.iter().any(|t| t.guild_id == self.guild_id) || is_autoplay_busy;
+        let busy = music.tracks.iter().any(|t| t.guild_id == self.guild_id) || is_autoplay_busy || crate::recording::is_active(self.guild_id);
         if busy || always_on {
             self.idle_secs.store(0, Ordering::Relaxed);
             return None;
@@ -201,7 +208,7 @@ impl EventHandler for IdleLeaver {
             if let Err(e) = music.songbird.remove(guild_id).await {
                 warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
             }
-            music.restore_bitrate(guild_id).await;
+            music.restore_bitrate_later(guild_id);
             if let Some(channel) = channel {
                 let _ = channel
                     .say(&http, "💤 Bir süredir müzik çalmadığı için ses kanalından ayrıldım.")

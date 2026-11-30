@@ -66,6 +66,8 @@ const CARD_REFRESH: Duration = Duration::from_secs(12);
 const CARD_FILE: &str = "kart.jpg";
 /// Otomatik çalmada tekrar etmesin diye hatırlanan son şarkı sayısı.
 const HISTORY_LEN: usize = 30;
+/// "Önceki şarkı" için saklanan biten şarkı sayısı.
+const PLAYED_LEN: usize = 20;
 
 /// Çözümlenen şarkı metadata ve akış URL önbelleği (15 dk TTL, maks 500 kayıt).
 static RESOLVE_CACHE: std::sync::LazyLock<dashmap::DashMap<String, (songbird::input::AuxMetadata, String, std::time::Instant)>> =
@@ -163,6 +165,14 @@ pub struct Shared {
     pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
     /// Bit hızı yükseltilen ses kanalı (ayrılınca eski değerine döner).
     boosted: DashMap<GuildId, bitrate::Boost>,
+    /// Biten şarkılar (en yenisi sonda): "önceki şarkı" butonu.
+    played: DashMap<GuildId, VecDeque<TrackInfo>>,
+    /// Bitişi geçmişe yazılmayacak parçalar ("önceki"ye dönerken geçilen şarkı).
+    pub(crate) forget_end: dashmap::DashSet<Uuid>,
+    /// Otomatik çalmanın eklediği parçalar: üye şarkı ekleyince sıradan çıkarılır.
+    pub(crate) autoplayed: dashmap::DashSet<Uuid>,
+    /// Otomatik çalmanın benzerini aradığı şarkı: üyenin son eklediği (zincir konudan kaymasın).
+    seeds: DashMap<GuildId, String>,
 }
 
 /// Müzik sistemi; ucuzca klonlanır, alanlarına `Deref` ile erişilir.
@@ -354,6 +364,10 @@ impl Music {
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
             boosted: DashMap::new(),
+            played: DashMap::new(),
+            forget_end: dashmap::DashSet::new(),
+            autoplayed: dashmap::DashSet::new(),
+            seeds: DashMap::new(),
         }))
     }
 
@@ -384,6 +398,10 @@ impl Music {
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
             boosted: DashMap::new(),
+            played: DashMap::new(),
+            forget_end: dashmap::DashSet::new(),
+            autoplayed: dashmap::DashSet::new(),
+            seeds: DashMap::new(),
         }))
     }
 
@@ -749,6 +767,49 @@ impl Music {
                 let _ = handle.set_volume(volume);
             }
         }
+    }
+
+    /// Önceki şarkıya döner: önceki ve çalan şarkı sıranın başına konur, çalan geçilir.
+    /// Geçmiş boşsa `None` (çağıran şarkıyı baştan başlatır).
+    pub async fn play_previous(&self, http: &Arc<Http>, guild_id: GuildId) -> Option<String> {
+        let call = self.songbird.get(guild_id)?;
+        let mut handler = call.lock().await;
+        let prev = self.played.get_mut(&guild_id)?.pop_back()?;
+        let current = handler.queue().current();
+        let mut items = vec![self.lazy_track(prev.url.clone()?, prev.title.clone(), prev.duration, prev.thumbnail.clone(), prev.requester, guild_id)];
+        if let Some(info) = current.as_ref().and_then(|c| self.track_info(c.uuid())) {
+            if let Some(url) = info.url {
+                items.push(self.lazy_track(url, info.title, info.duration, info.thumbnail, info.requester, guild_id));
+            }
+        }
+        let added = Shared::push(&self.0, &mut handler, http, items).len();
+        handler.queue().modify_queue(|q| move_tail_to_front(q, added));
+        if let Some(current) = current {
+            self.forget_end.insert(current.uuid());
+            let _ = handler.queue().skip();
+        }
+        Some(prev.title)
+    }
+
+    /// Sıradaki bir şarkıyı (parça kimliğiyle) hemen çalar: sıranın başına alınır, çalan geçilir.
+    pub async fn jump_to(&self, guild_id: GuildId, id: Uuid) -> Option<String> {
+        let call = self.songbird.get(guild_id)?;
+        let handler = call.lock().await;
+        let queue = handler.queue();
+        let from = queue.current_queue().iter().position(|h| h.uuid() == id)?;
+        if from > 1 {
+            queue.modify_queue(|q| reorder(q, from, 1).map(|_| ()))?;
+        }
+        if from > 0 {
+            let _ = queue.skip();
+        }
+        self.track_info(id).map(|i| i.title)
+    }
+
+    /// Sıradaki `index`. şarkıyı hemen çalar (bkz. `jump_to`).
+    pub async fn jump_to_index(&self, guild_id: GuildId, index: usize) -> Option<String> {
+        let id = self.songbird.get(guild_id)?.lock().await.queue().current_queue().get(index)?.uuid();
+        self.jump_to(guild_id, id).await
     }
 
     /// Çalan hariç sıradaki tüm şarkıları siler; silinen sayısı.
@@ -1262,6 +1323,11 @@ impl Music {
         voice_channel: ChannelId,
     ) -> anyhow::Result<Arc<Mutex<Call>>> {
         let first_join = self.songbird.get(guild_id).is_none();
+        if first_join {
+            // Discord konuşmacıların ses kaynaklarını bağlanır bağlanmaz bildirir; dinleyici önceden kurulur.
+            let call = self.songbird.get_or_insert(guild_id);
+            crate::recording::watch_speakers(&mut *call.lock().await, guild_id);
+        }
         let call = self.songbird.join(guild_id, voice_channel).await?;
         if first_join {
             self.session_started.insert(guild_id, std::time::Instant::now());
@@ -1277,8 +1343,7 @@ impl Music {
         }
         // Kanal sunucunun izin verdiği en yüksek bit hızına çekilir; kodlayıcı da kanalın değerinde
         // kodlar (songbird varsayılanı 128 kbps).
-        let bitrate = self.boost_bitrate(http, guild_id, voice_channel).await;
-        call.lock().await.set_bitrate(songbird::driver::Bitrate::Bits(i32::try_from(bitrate).unwrap_or(128_000)));
+        Shared::boost_bitrate_later(&self.0, http, guild_id, voice_channel, Arc::clone(&call));
         Ok(call)
     }
 
@@ -1307,8 +1372,30 @@ impl Music {
     ) -> anyhow::Result<Enqueued> {
         self.text_channels.insert(guild_id, text_channel);
 
+        if let Some(seed) = items.last().and_then(|(_, i)| i.url.as_deref()).and_then(extra::youtube_video_id) {
+            self.seeds.insert(guild_id, seed);
+        }
         let call = self.ensure_connected(&http, guild_id, voice_channel).await?;
         let mut handler = call.lock().await;
+
+        // Otomatik çalmanın sıraya koyduğu dolgu şarkılar çıkarılır: üyenin şarkısı hemen sıradadır.
+        let fillers = handler.queue().modify_queue(|q| {
+            let mut out = Vec::new();
+            let mut i = 1;
+            while i < q.len() {
+                if self.autoplayed.contains(&q[i].uuid()) {
+                    out.extend(q.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        });
+        for track in &fillers {
+            self.autoplayed.remove(&track.uuid());
+            self.tracks.remove(&track.uuid());
+            let _ = track.stop();
+        }
 
         let position = handler.queue().len();
         Shared::push(&self.0, &mut handler, &http, items);
@@ -1324,13 +1411,15 @@ impl Music {
         self.empty_channels.remove(&guild_id);
         self.card_tasks.remove(&guild_id);
         self.position_offsets.remove(&guild_id);
+        self.played.remove(&guild_id);
+        self.seeds.remove(&guild_id);
         if let Some(call) = self.songbird.get(guild_id) {
             call.lock().await.queue().stop();
         }
         if let Err(e) = self.songbird.remove(guild_id).await {
             warn!(guild = %guild_id, error = %e, "Ses kanalından ayrılırken hata");
         }
-        self.restore_bitrate(guild_id).await;
+        self.restore_bitrate_later(guild_id);
         self.tracks.retain(|_, t| t.guild_id != guild_id);
         let _ = cache::prune_cache();
     }
@@ -1675,6 +1764,12 @@ impl Shared {
     /// son kartın butonlarını kaldırıp kapanır.
     async fn live_card(this: Arc<Self>, http: Arc<Http>, guild_id: GuildId) {
         let mut last_key = None;
+        // Şarkı geçişlerinde (otomatik çalma şarkı ararken) kısa süre çalan olmaz; kart hemen silinmez.
+        let mut idle_rounds = 0;
+        // Yalnızca bu kart hâlâ kayıtlıysa unutulur: arada yeni şarkının kartı gelmiş olabilir.
+        let forget = |message: serenity::MessageId| {
+            this.cards.remove_if(&guild_id, |_, c| c.1 == message);
+        };
         loop {
             tokio::time::sleep(CARD_REFRESH).await;
             let Some((channel, message)) = this.cards.get(&guild_id).map(|c| *c) else {
@@ -1686,21 +1781,26 @@ impl Shared {
             };
             let Some(call) = this.songbird.get(guild_id) else {
                 delete_card(&http, channel, message).await;
-                this.cards.remove(&guild_id);
+                forget(message);
                 break;
             };
             let in_vc = call.lock().await.current_channel().is_some();
             if !in_vc {
                 delete_card(&http, channel, message).await;
-                this.cards.remove(&guild_id);
+                forget(message);
                 break;
             }
             let Some((info, state)) = this.card_state(guild_id).await else {
+                idle_rounds += 1;
+                if idle_rounds < 3 {
+                    continue;
+                }
                 // Müzik bitti: son kart da sohbette kalmasın.
                 delete_card(&http, channel, message).await;
-                this.cards.remove(&guild_id);
+                forget(message);
                 break;
             };
+            idle_rounds = 0;
             // Duraklatılmışsa / değişen bir şey yoksa Discord'a istek atılmaz.
             let key = (message, info.title.clone(), state.position.as_secs() / 12, state.paused, state.looping, state.upcoming);
             if last_key.as_ref() == Some(&key) {
@@ -1717,7 +1817,11 @@ impl Shared {
                 .components(buttons);
             if let Err(e) = channel.edit_message(&http, message, edit).await {
                 tracing::debug!(error = %e, "Şarkı kartı güncellenemedi (silinmiş olabilir)");
-                this.cards.remove(&guild_id);
+                forget(message);
+                // Yeni şarkının kartı geldiyse onu güncellemeye devam edilir.
+                if this.cards.contains_key(&guild_id) {
+                    continue;
+                }
                 break;
             }
         }
@@ -1725,10 +1829,11 @@ impl Shared {
     }
 
     /// Parçaları kuyruğa ekler ve olay dinleyicilerini bağlar. `Call` kilidi çağıranda tutulur.
-    fn push(this: &Arc<Self>, handler: &mut Call, http: &Arc<Http>, items: Vec<(Input, TrackInfo)>) {
+    fn push(this: &Arc<Self>, handler: &mut Call, http: &Arc<Http>, items: Vec<(Input, TrackInfo)>) -> Vec<Uuid> {
         let Some(guild_id) = items.first().map(|(_, info)| info.guild_id) else {
-            return;
+            return Vec::new();
         };
+        let mut added = Vec::with_capacity(items.len());
         let volume = this.volume_of(guild_id);
         for (input, mut info) in items {
             let input = filters::wrap(input, guild_id, &this.filters);
@@ -1741,6 +1846,7 @@ impl Shared {
             let queue = handler.queue().clone();
             let handle = queue.add_with_preload(Track::new(input).volume(volume), handler, preload);
             this.tracks.insert(handle.uuid(), info);
+            added.push(handle.uuid());
             for (event, notice) in [
                 (TrackEvent::Play, TrackNotice::Started),
                 (TrackEvent::End, TrackNotice::Ended),
@@ -1755,6 +1861,19 @@ impl Shared {
                     warn!(error = %e, "Parça olayı eklenemedi");
                 }
             }
+        }
+        added
+    }
+
+    /// Biten şarkıyı "önceki şarkı" geçmişine ekler.
+    pub(crate) fn remember_played(&self, info: TrackInfo) {
+        if info.url.is_none() {
+            return;
+        }
+        let mut played = self.played.entry(info.guild_id).or_default();
+        played.push_back(info);
+        while played.len() > PLAYED_LEN {
+            played.pop_front();
         }
     }
 
@@ -1773,6 +1892,11 @@ impl Shared {
     /// geçiş beklemesiz olur. `ahead` değilse şarkı bittikten sonra kuyruk boşsa ekler (yedek yol).
     async fn autoplay_after(this: Arc<Self>, http: Arc<Http>, finished: TrackInfo, ahead: bool) {
         let guild_id = finished.guild_id;
+        // Bitişten hemen sonra sıradaki şarkı başlamış olabilir; kısa bekleyip bakılır. Bekleme kilitten
+        // ÖNCE: yoksa yeni başlayan şarkının önceden eklemesi kilide takılıp atlanıyordu.
+        if !ahead {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
         if !this.autoplay_tasks.insert(guild_id) {
             return;
         }
@@ -1783,11 +1907,6 @@ impl Shared {
             }
         }
         let _guard = AutoplayGuard(&this.autoplay_tasks, guild_id);
-
-        // Bitişten hemen sonra sıradaki şarkı başlamış olabilir; kısa bekleyip bakılır.
-        if !ahead {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-        }
         let Some(call) = this.songbird.get(guild_id) else {
             return;
         };
@@ -1797,18 +1916,24 @@ impl Shared {
         if call.lock().await.queue().len() > wanted_len {
             return;
         }
-        let Some(seed) = finished.url.as_deref().and_then(extra::youtube_video_id) else {
-            return;
-        };
+        // Önce üyenin son eklediği şarkının benzerleri (otomatik şarkıdan otomatik şarkıya zincir konudan
+        // kayıyordu); hepsi çalındıysa biten şarkınınkiler.
+        let mut seeds: Vec<String> = this.seeds.get(&guild_id).map(|s| s.clone()).into_iter().collect();
+        seeds.extend(finished.url.as_deref().and_then(extra::youtube_video_id));
+        seeds.dedup();
         let recent: Vec<String> = this.history.get(&guild_id).map(|h| h.iter().cloned().collect()).unwrap_or_default();
-        let next = match extra::related_track(this.ytdlp, &this.args(), &seed, &recent).await {
-            Ok(Some(next)) => next,
-            Ok(None) => return,
-            Err(e) => {
-                warn!(guild = %guild_id, error = ?e, "Otomatik çalma için şarkı bulunamadı");
-                return;
+        let mut next = None;
+        for seed in &seeds {
+            match extra::related_track(this.ytdlp, &this.args(), seed, &recent).await {
+                Ok(Some(found)) => {
+                    next = Some(found);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => warn!(guild = %guild_id, error = ?e, "Otomatik çalma için şarkı bulunamadı"),
             }
-        };
+        }
+        let Some(next) = next else { return };
         let input = prefetch::Prefetched::lazy(
             next.url.clone(),
             YoutubeDl::new_ytdl_like(this.ytdlp, this.http.clone(), next.url.clone()).user_args(this.args()),
@@ -1829,7 +1954,9 @@ impl Shared {
         if handler.queue().len() > wanted_len || handler.current_channel().is_none() {
             return;
         }
-        Shared::push(&this, &mut handler, &http, vec![(input, info)]);
+        for id in Shared::push(&this, &mut handler, &http, vec![(input, info)]) {
+            this.autoplayed.insert(id);
+        }
         info!(guild = %guild_id, "Otomatik çalma: benzer şarkı eklendi");
     }
 }
@@ -1958,6 +2085,15 @@ pub fn format_duration(d: Duration) -> String {
 }
 
 /// Kuyrukta `from`'daki parçayı `to`'ya taşır (0 = çalan parça; ona dokunulmaz). Taşınan parçayı döner.
+/// Sona eklenen `count` parçayı çalanın hemen arkasına taşır (çalan yoksa en başa).
+fn move_tail_to_front<T>(queue: &mut VecDeque<T>, count: usize) {
+    let tail: Vec<T> = queue.drain(queue.len().saturating_sub(count)..).collect();
+    let at = usize::from(!queue.is_empty());
+    for (k, item) in tail.into_iter().enumerate() {
+        queue.insert(at + k, item);
+    }
+}
+
 fn reorder<T>(queue: &mut VecDeque<T>, from: usize, to: usize) -> Option<&T> {
     if from == 0 || to == 0 || from >= queue.len() || to >= queue.len() {
         return None;
@@ -1970,6 +2106,16 @@ fn reorder<T>(queue: &mut VecDeque<T>, from: usize, to: usize) -> Option<&T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_tracks_go_right_after_current() {
+        let mut q: VecDeque<u8> = [1, 2, 3, 8, 9].into_iter().collect();
+        move_tail_to_front(&mut q, 2);
+        assert_eq!(q, [1, 8, 9, 2, 3]);
+        let mut single: VecDeque<u8> = [8].into_iter().collect();
+        move_tail_to_front(&mut single, 1);
+        assert_eq!(single, [8]);
+    }
 
     #[test]
     fn helper_takes_the_second_channel() {

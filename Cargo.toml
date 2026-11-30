@@ -62,6 +62,8 @@ songbird = { version = "0.6", default-features = false, features = [
     "rustls",
     "tungstenite",
     "builtin-queue",
+    # Ses kaydı (`/kayıt`): gelen sesi çözme.
+    "receive",
 ] }
 symphonia = { version = "0.5", features = ["all"] }
 async-trait = "0.1"

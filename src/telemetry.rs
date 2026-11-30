@@ -21,6 +21,18 @@ pub struct LogGuard(#[allow(dead_code)] Option<WorkerGuard>);
 pub fn init() -> anyhow::Result<LogGuard> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
+    // Ses kaydında şifre anahtarı yenilenirken (biri kayda girince) birkaç paket çözülemez; paket başına
+    // ERROR yazar ama kayıt bozulmaz. Asıl şifre çözme hataları `udp_rx` içinde görünmeye devam eder.
+    let filter = match "songbird::driver::tasks::udp_rx::ssrc_state=off".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    };
+    // Discord'un RTCP (ses istatistiği) paketleri DAVE ile çözülemiyor; ses etkilenmez ama dakikada
+    // onlarca WARN yazıyordu. Yalnızca gerçek hatalar kalır.
+    let filter = match "songbird::driver::tasks::udp_rx=error".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    };
 
     let console = fmt::layer()
         .with_target(true)
