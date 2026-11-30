@@ -71,7 +71,7 @@ pub async fn list_page(State(state): State<WebState>, headers: HeaderMap, Path(g
     body.push_str(
         "<div class=\"card\"><h2>🎙️ Ses kayıtları</h2>\
          <p>Her konuşmacı ayrı dosyadır (Opus, .ogg); ayrıca <b>Herkes (karışık kayıt)</b> karşılıklı konuşmayı tek dosyada verir. \
-         Dosyalar aynı anda başlar, bir ses düzenleyicide üst üste koyulabilir. \
+         Her dosya o dosyadaki ilk sesle başlar (baştaki sessizlik kesilir). \
          Yalnızca <b>Kayda katıl</b>'a basan üyeler kaydedilir. Kayıtlar 7 gün sonra kendiliğinden silinir.</p></div>",
     );
     if sessions.is_empty() {
