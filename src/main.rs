@@ -306,6 +306,15 @@ async fn run() -> anyhow::Result<()> {
                 .collect(),
             command_check: Some(|ctx| Box::pin(perms::check(ctx))),
             on_error: |err| Box::pin(error::on_error(err)),
+            // Kullanıcının beklediği süre: komut başından ilk cevaba kadar.
+            reply_callback: Some(|ctx, reply| {
+                let deferred = match ctx {
+                    poise::Context::Application(app) => app.has_sent_initial_response.load(std::sync::atomic::Ordering::Relaxed),
+                    poise::Context::Prefix(_) => false,
+                };
+                timings::first_reply(ctx.id(), &ctx.command().qualified_name, deferred);
+                reply
+            }),
             pre_command: |ctx| {
                 Box::pin(async move {
                     debug!(
@@ -314,7 +323,6 @@ async fn run() -> anyhow::Result<()> {
                         guild = ?ctx.guild_id(),
                         "Komut çalıştırılıyor"
                     );
-                    ctx.set_invocation_data(std::time::Instant::now()).await;
                     // Para birimi bellekte hazır olsun (yalnızca ekonomi/profil/mağaza komutlarında).
                     if let Some(guild_id) = ctx.guild_id() {
                         let cat = ctx.command().category.as_deref();
@@ -330,6 +338,7 @@ async fn run() -> anyhow::Result<()> {
             // Yavaş komutlar loglanır (panelin Loglar sayfasında görünür); hız sorunları ölçülebilsin.
             post_command: |ctx| {
                 Box::pin(async move {
+                    timings::finish(ctx.id());
                     let Some(started) = ctx.invocation_data::<std::time::Instant>().await.map(|s| *s) else {
                         return;
                     };

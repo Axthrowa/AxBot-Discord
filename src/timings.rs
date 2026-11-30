@@ -17,6 +17,34 @@ pub fn is_interactive(command: &str) -> bool {
     command.starts_with("oyun ") || matches!(command, "ekonomi blackjack" | "ekonomi soy" | "eğlence anket")
 }
 
+/// Komut başlangıçları (etkileşim kimliği → an); ilk cevaba kadar geçen süre için.
+static STARTED: LazyLock<DashMap<u64, std::time::Instant>> = LazyLock::new(DashMap::new);
+/// Kullanıcının "yavaş" hissettiği eşik: bundan geç gelen ilk cevap loglanır.
+const SLOW_FIRST_REPLY_MS: u128 = 300;
+
+/// Komut kontrolden geçmeden önce çağrılır (kontrolün süresi de ölçüme girer).
+pub fn start(id: u64) {
+    STARTED.insert(id, std::time::Instant::now());
+}
+
+/// Her cevaptan hemen önce çağrılır; komutun ilk cevabıysa süreyi loglar. Erteleme (`defer`) bu yoldan
+/// geçmediği için ertelenmiş komutlarda ölçüm yapılmaz.
+pub fn first_reply(id: u64, command: &str, deferred: bool) {
+    let Some((_, started)) = STARTED.remove(&id) else { return };
+    let ms = started.elapsed().as_millis();
+    if !deferred && ms >= SLOW_FIRST_REPLY_MS {
+        tracing::warn!(command, ms, "Yavaş ilk cevap");
+    }
+}
+
+/// Komut bitince (cevapsız ya da ertelenmiş komutlar dahil) kaydı siler; sınırsız büyümesin.
+pub fn finish(id: u64) {
+    STARTED.remove(&id);
+    if STARTED.len() > 1000 {
+        STARTED.retain(|_, t| t.elapsed().as_secs() < 900);
+    }
+}
+
 pub fn record(command: &str, ms: u32) {
     let mut samples = SAMPLES.entry(command.to_owned()).or_default();
     if samples.len() == KEEP {
