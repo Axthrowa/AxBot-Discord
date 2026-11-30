@@ -28,6 +28,7 @@ mod ping;
 mod planning;
 mod profile;
 mod rp;
+mod record;
 mod recommend;
 mod roles;
 mod search;
@@ -96,6 +97,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         social::yardim(),
         streams::yayin(),
         music::cal(),
+        music::hemen_cal(),
         music::muzik(),
         fm::fm(),
         forms::dogrulama(),
@@ -104,6 +106,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         fun::eglence(),
         fun::hayvan(),
         rp::rp(),
+        record::kayit(),
         tools::duyuru(),
         tools::otocevap(),
         search::ara(),

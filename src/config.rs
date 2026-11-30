@@ -6,7 +6,7 @@ use poise::serenity_prelude::GuildId;
 
 use crate::error::ConfigError;
 
-const DEFAULT_DB_MAX_CONNECTIONS: u32 = 25;
+const DEFAULT_DB_MAX_CONNECTIONS: u32 = 5;
 const DEFAULT_STREAM_POLL_SECS: u32 = 60;
 /// 2026-10 karşılaştırmasında Türkçesi en doğal ve hızlı (~6-17 sn) model; araç çağırmayı destekler.
 /// Önceki nemotron-3-super yabancı kelime karıştırıp hatalı cümle kuruyordu.

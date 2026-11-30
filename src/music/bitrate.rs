@@ -105,12 +105,40 @@ impl Shared {
     /// Bot ayrılınca kanalın bit hızını eski değerine döndürür.
     pub(crate) async fn restore_bitrate(&self, guild_id: GuildId) {
         let Some((_, boost)) = self.boosted.remove(&guild_id) else { return };
-        match set(&boost.http, boost.channel, boost.original, "Müzik bitti: bit hızı eski değerine döndü").await {
-            Ok(()) => info!(guild = %guild_id, channel = %boost.channel, to = boost.original, "Kanal bit hızı geri alındı"),
-            Err(e) => warn!(guild = %guild_id, channel = %boost.channel, error = %e, "Kanal bit hızı geri alınamadı"),
+        undo(boost, guild_id, self.redis.clone()).await;
+    }
+
+    /// `restore_bitrate` gibi, ama Discord isteği arka planda (ayrılma / ses olayı beklemesin).
+    /// Kayıt hemen silinir: hemen yeniden katılan bot kanalı yeniden yükseltir.
+    pub(crate) fn restore_bitrate_later(&self, guild_id: GuildId) {
+        if let Some((_, boost)) = self.boosted.remove(&guild_id) {
+            tokio::spawn(undo(boost, guild_id, self.redis.clone()));
         }
-        // Kanal silindiyse de kayıt kalmasın.
-        forget(self.redis.as_ref(), boost.channel).await;
+    }
+}
+
+async fn undo(boost: Boost, guild_id: GuildId, redis: Option<ConnectionManager>) {
+    match set(&boost.http, boost.channel, boost.original, "Müzik bitti: bit hızı eski değerine döndü").await {
+        Ok(()) => info!(guild = %guild_id, channel = %boost.channel, to = boost.original, "Kanal bit hızı geri alındı"),
+        Err(e) => warn!(guild = %guild_id, channel = %boost.channel, error = %e, "Kanal bit hızı geri alınamadı"),
+    }
+    // Kanal silindiyse de kayıt kalmasın.
+    forget(redis.as_ref(), boost.channel).await;
+}
+
+impl Shared {
+    /// Arka planda kanalı yükseltir ve kodlayıcıyı kanalın bit hızına ayarlar (katılma beklemesin).
+    pub(crate) fn boost_bitrate_later(this: &Arc<Self>, http: &Arc<Http>, guild_id: GuildId, channel_id: ChannelId, call: Arc<tokio::sync::Mutex<songbird::Call>>) {
+        let (this, http) = (Arc::clone(this), Arc::clone(http));
+        tokio::spawn(async move {
+            let bitrate = this.boost_bitrate(&http, guild_id, channel_id).await;
+            // Bu arada ayrıldıysa kanal yükseltilmiş kalmasın.
+            if this.songbird.get(guild_id).is_none() {
+                this.restore_bitrate(guild_id).await;
+                return;
+            }
+            call.lock().await.set_bitrate(songbird::driver::Bitrate::Bits(i32::try_from(bitrate).unwrap_or(128_000)));
+        });
     }
 }
 

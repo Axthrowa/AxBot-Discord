@@ -98,7 +98,8 @@ Müzik için ayrıca `yt-dlp`, `deno` (YouTube koruması için) ve `ffmpeg` (Sou
 Servisleri elle yönetmek için:
 
 ```bash
-docker compose up -d --wait      # PostgreSQL + Redis + SearXNG (sadece 127.0.0.1)
+docker compose --profile arama up -d --wait   # PostgreSQL + Redis + SearXNG (sadece 127.0.0.1)
+# SearXNG yalnızca `--profile arama` ile başlar; Botu Başlat .env'de SEARXNG_URL doluysa bunu kendisi ekler.
 docker compose down              # durdur (veriler volume'larda kalır)
 ```
 
@@ -147,6 +148,8 @@ YouTube veri merkezi IP'lerini sık engeller: sunucuda YouTube müziği çalış
 | `AI_MODEL`, `AI_FALLBACK_MODEL`, `AI_PROVIDER`, `AI_SYSTEM_PROMPT` | | Varsayılan: `nvidia/nemotron-3.5-super-vl-120b-a12b` / `gemini-flash-lite-latest`; yedek sırası asıl model → `AI_FALLBACK_MODEL` (`nvidia/nemotron-3.5-lightning-30b-a3b`) → Gemini |
 | `SEARXNG_URL`, `SEARXNG_SECRET` | | Yapay zekânın web araması (üyelik gerektirmez) |
 | `TAVILY_API_KEY` | | SearXNG yerine Tavily kullanmak için |
+| `DATABASE_MAX_CONNECTIONS` | | Veritabanı bağlantı sınırı (varsayılan 5) |
+| `MUSIC_RAM_CACHE_MB` | | Müzik RAM önbelleği (varsayılan 32 MB, en fazla 1024; `0` kapatır) |
 | `TWITCH_CLIENT_ID/SECRET`, `KICK_CLIENT_ID/SECRET` | | Yayın duyuruları |
 | `RUST_LOG` | | Log seviyesi, örn. `info,serenity=warn,sqlx=warn` |
 | `LOG_DIR` | | Log dosyalarının klasörü (varsayılan `logs`); boşsa sadece konsola yazılır |

@@ -160,6 +160,8 @@ P | yayın sil | yayıncı | streamer | Channel name
 C | yayın liste | list | Lists followed streamers.
 C | çal | play | Plays a song or adds it to the queue (song name or YouTube/Spotify/SoundCloud link).
 P | çal | şarkı | song | Song name or link (YouTube, Spotify, SoundCloud, playlist)
+C | hemen-çal | play-now | Plays the song right away, even if there is a queue (the current song is skipped).
+P | hemen-çal | şarkı | song | Song name or link (YouTube, SoundCloud)
 C | müzik | music | Music settings and extras (24/7, autoplay, radio, lyrics, queue editing).
 C | müzik geç | skip | Skips the current song.
 C | müzik durdur | stop | Stops the music, clears the queue and leaves the voice channel.
@@ -277,6 +279,9 @@ P | rp oluştur | avatar | avatar | Link to the avatar image (https://…)
 C | rp sil | delete | Deletes one of your characters.
 P | rp sil | ad | name | Character to delete
 C | rp liste | list | Shows your characters.
+C | kayıt | record | Records the voice channel; only members who press "Join recording" are recorded.
+C | kayıt başlat | start | Starts recording the voice channel you are in (up to 6 hours).
+C | kayıt durdur | stop | Stops the current recording.
 C | hayvan | animal | Animal catching game.
 C | hayvan koleksiyon | collection | Animals you have caught.
 P | hayvan koleksiyon | kullanıcı | user | Member to look at (empty = you)

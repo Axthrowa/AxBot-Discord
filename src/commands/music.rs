@@ -35,6 +35,24 @@ pub async fn cal(
     #[autocomplete = "autocomplete_song"]
     query: String,
 ) -> Result<(), Error> {
+    play(ctx, query, false).await
+}
+
+/// İstenen şarkıyı sıra olsa bile hemen çalar (çalan şarkı geçilir).
+#[poise::command(slash_command, guild_only, rename = "hemen-çal", category = "Müzik")]
+pub async fn hemen_cal(
+    ctx: Context<'_>,
+    #[rename = "şarkı"]
+    #[description = "Şarkı adı veya bağlantı (YouTube, SoundCloud)"]
+    #[max_length = 300]
+    #[autocomplete = "autocomplete_song"]
+    query: String,
+) -> Result<(), Error> {
+    play(ctx, query, true).await
+}
+
+/// `/çal` ve `/hemen-çal`: `now` ise eklenen şarkı sıranın başına alınıp hemen çalınır.
+async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let music = player(ctx, guild_id).await;
 
@@ -146,6 +164,17 @@ pub async fn cal(
         "Şarkı eklendi"
     );
 
+    if now && enqueued.position > 0 && music.jump_to_index(guild_id, enqueued.position).await.is_some() {
+        // Kart şarkı başlayınca gelir; "bulundu" mesajı kısa bilgiyle değişir.
+        let text = format!("⏭️ Hemen çalıyor: **{}**", info.title);
+        match found {
+            Some(handle) => handle.edit(ctx, CreateReply::default().content(text)).await?,
+            None => {
+                ctx.say(text).await?;
+            }
+        }
+        return Ok(());
+    }
     reply_enqueued(ctx, guild_id, &info, enqueued.position, found).await
 }
 

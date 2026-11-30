@@ -1,0 +1,489 @@
+//! Ses kaydı: `/kayıt başlat` ile bot ses kanalını kaydeder. Yalnızca "Kayda katıl" butonuna basan
+//! üyelerin sesi yazılır; her konuşmacı ayrı dosyadır (`recordings/{sunucu}/{başlangıç}/{üye}.ogg`,
+//! 48 kHz mono Opus). Ayrıca onaylayanların hepsi tek dosyada karışık kaydedilir (`0.ogg`, karşılıklı
+//! konuşma). Dosyalar zamanda hizalıdır: konuşulmayan anlar sessizlikle doldurulur.
+//! En fazla 6 saat sürer, dosyalar 7 gün sonra silinir. Panelden indirilir.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use dashmap::{DashMap, DashSet};
+use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Http, MessageId, UserId};
+use songbird::driver::{Channels, DecodeConfig, DecodeMode, SampleRate};
+use songbird::{Call, CoreEvent, Event, EventContext, EventHandler};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Mutex};
+use tracing::{info, warn};
+
+pub const PREFIX: &str = "kayit:";
+pub const MAX_DURATION: Duration = Duration::from_secs(6 * 3600);
+pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+const DIR: &str = "recordings";
+/// 20 ms, 48 kHz mono.
+const TICK: Duration = Duration::from_millis(20);
+const TICK_BYTES: usize = 960 * 2;
+/// Herkesin sesinin karıştırıldığı dosya (adı sayı: panel yolu denetimi aynı kalır, 0 üye kimliği olamaz).
+pub const MIX_FILE: &str = "0.ogg";
+
+enum Chunk {
+    Voice(Vec<i16>),
+    Silence(u64),
+}
+
+struct Track {
+    tx: mpsc::UnboundedSender<Chunk>,
+    /// Dosyaya yazılmış (sırada bekleyen dahil) 20 ms'lik dilim sayısı.
+    written: AtomicU64,
+}
+
+impl Track {
+    /// `tick` anına kadar sessizlikle doldurur.
+    fn pad_to(&self, tick: u64) {
+        let written = self.written.load(Ordering::Relaxed);
+        if tick > written {
+            self.written.store(tick, Ordering::Relaxed);
+            let _ = self.tx.send(Chunk::Silence(tick - written));
+        }
+    }
+}
+
+struct Session {
+    /// Başlangıç (unix saniyesi); klasör adı.
+    id: String,
+    channel: ChannelId,
+    text_channel: ChannelId,
+    message: OnceLock<MessageId>,
+    started: Instant,
+    http: Arc<Http>,
+    call: Arc<Mutex<Call>>,
+    consented: DashSet<UserId>,
+    tracks: DashMap<UserId, Arc<Track>>,
+    /// Karışık kayıt (ilk onayla açılır; kapanırken alınır ki yazıcısı dosyayı kapatsın).
+    mix: std::sync::Mutex<Option<Arc<Track>>>,
+    writers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Tanı için: yazılan ses dilimi ve sahibi bilinmeyen (eşlenmemiş) ses kaynağı sayısı.
+    voices: AtomicU64,
+    unmapped: AtomicU64,
+}
+
+impl Session {
+    fn tick(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis() / TICK.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn dir(&self, guild: GuildId) -> PathBuf {
+        guild_dir(guild).join(&self.id)
+    }
+}
+
+static SESSIONS: LazyLock<DashMap<GuildId, Arc<Session>>> = LazyLock::new(DashMap::new);
+/// Ses kaynağı (SSRC) → üye. Discord bunu bağlanınca bir kez bildirir; kayıt başlamadan önce de tutulmalı.
+static SSRCS: LazyLock<DashMap<GuildId, DashMap<u32, UserId>>> = LazyLock::new(DashMap::new);
+
+/// Bağlanmadan önce çağrılır: konuşan üyelerin SSRC'lerini kayıt için not eder.
+pub fn watch_speakers(call: &mut Call, guild: GuildId) {
+    SSRCS.remove(&guild);
+    call.add_global_event(CoreEvent::SpeakingStateUpdate.into(), SpeakerMap { guild });
+}
+
+struct SpeakerMap {
+    guild: GuildId,
+}
+
+#[async_trait]
+impl EventHandler for SpeakerMap {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::SpeakingStateUpdate(speaking) = ctx {
+            if let Some(user) = speaking.user_id.filter(|u| u.0 != 0) {
+                SSRCS.entry(self.guild).or_default().insert(speaking.ssrc, UserId::new(user.0));
+            }
+        }
+        None
+    }
+}
+
+pub fn guild_dir(guild: GuildId) -> PathBuf {
+    Path::new(DIR).join(guild.to_string())
+}
+
+/// Sunucuda süren kayıt var mı (bot boşta diye kanaldan ayrılmasın).
+pub fn is_active(guild: GuildId) -> bool {
+    SESSIONS.contains_key(&guild)
+}
+
+/// Süren kaydın başlangıç kimliği (panelde yarım dosyalar indirilmesin).
+pub fn active_id(guild: GuildId) -> Option<String> {
+    SESSIONS.get(&guild).map(|s| s.id.clone())
+}
+
+pub fn active_channel(guild: GuildId) -> Option<ChannelId> {
+    SESSIONS.get(&guild).map(|s| s.channel)
+}
+
+/// Ses bağlantısı ayarı: gelen ses baştan çözülür, çünkü songbird bağlantı kurulduktan sonra
+/// çözmeyi açmayı yok sayar. Bot kayıt dışında sağır olduğu için Discord ses göndermez, maliyeti yoktur.
+pub fn voice_config() -> songbird::Config {
+    songbird::Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Mono, SampleRate::Hz48000)))
+}
+
+/// Kaydı başlatır; onay mesajı gönderildikten sonra `set_message` ile bağlanır.
+pub async fn start(
+    http: Arc<Http>,
+    guild: GuildId,
+    channel: ChannelId,
+    text_channel: ChannelId,
+    call: Arc<Mutex<Call>>,
+) -> anyhow::Result<()> {
+    if is_active(guild) {
+        anyhow::bail!("bu sunucuda zaten kayıt sürüyor");
+    }
+    let id = serenity::Timestamp::now().unix_timestamp().to_string();
+    let session = Arc::new(Session {
+        id: id.clone(),
+        channel,
+        text_channel,
+        message: OnceLock::new(),
+        started: Instant::now(),
+        http,
+        call: Arc::clone(&call),
+        consented: DashSet::new(),
+        tracks: DashMap::new(),
+        mix: std::sync::Mutex::new(None),
+        writers: Mutex::new(Vec::new()),
+        voices: AtomicU64::new(0),
+        unmapped: AtomicU64::new(0),
+    });
+    tokio::fs::create_dir_all(session.dir(guild)).await?;
+    SESSIONS.insert(guild, Arc::clone(&session));
+    {
+        let mut handler = call.lock().await;
+        // Sağırken Discord ses göndermez.
+        if let Err(e) = handler.deafen(false).await {
+            warn!(guild = %guild, error = %e, "Kayıt için sağırlık kapatılamadı");
+        }
+        for event in [CoreEvent::VoiceTick, CoreEvent::DriverDisconnect] {
+            handler.add_global_event(event.into(), Receiver { guild, id: id.clone() });
+        }
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(MAX_DURATION).await;
+        stop(guild, Some(&id), "6 saat sınırı doldu").await;
+    });
+    info!(guild = %guild, channel = %channel, "Ses kaydı başladı");
+    Ok(())
+}
+
+pub fn set_message(guild: GuildId, message: MessageId) {
+    if let Some(session) = SESSIONS.get(&guild) {
+        let _ = session.message.set(message);
+    }
+}
+
+pub struct Summary {
+    pub duration: Duration,
+    pub speakers: usize,
+}
+
+/// Kaydı bitirir ve dosyaları kapatır. `id` verilirse yalnızca o kayıt durdurulur.
+pub async fn stop(guild: GuildId, id: Option<&str>, reason: &str) -> Option<Summary> {
+    let (_, session) = SESSIONS.remove_if(&guild, |_, s| id.is_none_or(|id| s.id == id))?;
+    let tick = session.tick();
+    for track in session.tracks.iter() {
+        track.pad_to(tick);
+    }
+    let speakers = session.tracks.len();
+    // Göndericiler düşünce yazıcılar dosyayı kapatır.
+    session.tracks.clear();
+    if let Some(mix) = session.mix.lock().ok().and_then(|mut m| m.take()) {
+        mix.pad_to(tick);
+    }
+    for writer in session.writers.lock().await.drain(..) {
+        let _ = writer.await;
+    }
+    {
+        let mut handler = session.call.lock().await;
+        if handler.current_channel().is_some() {
+            let _ = handler.deafen(true).await;
+        }
+    }
+    if speakers == 0 {
+        let _ = tokio::fs::remove_dir_all(session.dir(guild)).await;
+    }
+    let duration = session.started.elapsed();
+    let (voices, unmapped) = (session.voices.load(Ordering::Relaxed), session.unmapped.load(Ordering::Relaxed));
+    info!(guild = %guild, speakers, secs = duration.as_secs(), voices, unmapped, reason, "Ses kaydı bitti");
+    if let Some(message) = session.message.get() {
+        let text = format!(
+            "⏹️ **Kayıt bitti** ({reason}): {}, {speakers} konuşmacı. Dosyalar panelde **7 gün** saklanır.",
+            crate::music::format_duration(duration)
+        );
+        let edit = serenity::EditMessage::new().content(text).components(Vec::new());
+        if let Err(e) = session.text_channel.edit_message(&session.http, *message, edit).await {
+            warn!(guild = %guild, error = %e, "Kayıt mesajı güncellenemedi");
+        }
+    }
+    Some(Summary { duration, speakers })
+}
+
+/// Üye kayda katılır (`true`) ya da çıkar.
+pub fn consent(guild: GuildId, user: UserId, join: bool) -> Result<(), &'static str> {
+    let session = SESSIONS.get(&guild).map(|s| Arc::clone(&s)).ok_or("Şu an kayıt yok.")?;
+    if !join {
+        session.consented.remove(&user);
+        return Ok(());
+    }
+    session.consented.insert(user);
+    if !session.tracks.contains_key(&user) {
+        session.tracks.insert(user, open_track(&session, guild, &format!("{user}.ogg")));
+    }
+    if let Ok(mut mix) = session.mix.lock() {
+        if mix.is_none() {
+            *mix = Some(open_track(&session, guild, MIX_FILE));
+        }
+    }
+    Ok(())
+}
+
+/// Yeni dosya ve yazıcısı; dosya kaydın başından başlar (geç katılan da hizalı kalır).
+fn open_track(session: &Arc<Session>, guild: GuildId, file: &str) -> Arc<Track> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let track = Arc::new(Track { tx, written: AtomicU64::new(0) });
+    track.pad_to(session.tick());
+    let writer = tokio::spawn(write_track(session.dir(guild).join(file), rx));
+    if let Ok(mut writers) = session.writers.try_lock() {
+        writers.push(writer);
+    } else {
+        let session = Arc::clone(session);
+        tokio::spawn(async move { session.writers.lock().await.push(writer) });
+    }
+    track
+}
+
+/// Aynı 20 ms'deki sesleri toplar (taşma kırpılır).
+fn mix_frames(frames: &[&Vec<i16>]) -> Vec<i16> {
+    let len = frames.iter().map(|f| f.len()).max().unwrap_or(0);
+    (0..len)
+        .map(|i| {
+            let sum: i32 = frames.iter().filter_map(|f| f.get(i)).map(|s| i32::from(*s)).sum();
+            i16::try_from(sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Bir konuşmacının sesini ffmpeg ile Opus'a (Ogg) yazar.
+async fn write_track(path: PathBuf, mut rx: mpsc::UnboundedReceiver<Chunk>) {
+    let child = tokio::process::Command::new(crate::music::filters::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "64k", "-y"])
+        .arg(&path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "Kayıt dosyası açılamadı (ffmpeg)");
+            return;
+        }
+    };
+    let Some(mut stdin) = child.stdin.take() else { return };
+    let silence = vec![0u8; TICK_BYTES * 50];
+    'chunks: while let Some(chunk) = rx.recv().await {
+        let result = match chunk {
+            Chunk::Voice(pcm) => {
+                let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+                stdin.write_all(&bytes).await
+            }
+            Chunk::Silence(ticks) => {
+                let mut left = usize::try_from(ticks).unwrap_or(usize::MAX).saturating_mul(TICK_BYTES);
+                let mut result = Ok(());
+                while left > 0 && result.is_ok() {
+                    let n = left.min(silence.len());
+                    result = stdin.write_all(&silence[..n]).await;
+                    left -= n;
+                }
+                result
+            }
+        };
+        if let Err(e) = result {
+            warn!(path = %path.display(), error = %e, "Kayıt dosyasına yazılamadı");
+            break 'chunks;
+        }
+    }
+    drop(stdin);
+    let _ = child.wait().await;
+}
+
+struct Receiver {
+    guild: GuildId,
+    id: String,
+}
+
+#[async_trait]
+impl EventHandler for Receiver {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let Some(session) = SESSIONS.get(&self.guild).map(|s| Arc::clone(&s)) else {
+            return Some(Event::Cancel);
+        };
+        if session.id != self.id {
+            return Some(Event::Cancel);
+        }
+        match ctx {
+            EventContext::VoiceTick(tick) => {
+                let now = session.tick();
+                let mut voices: HashMap<UserId, &Vec<i16>> = HashMap::new();
+                for (ssrc, data) in &tick.speaking {
+                    let user = SSRCS.get(&self.guild).and_then(|m| m.get(ssrc).map(|u| *u));
+                    match (user, data.decoded_voice.as_ref()) {
+                        (Some(user), Some(pcm)) => {
+                            voices.insert(user, pcm);
+                        }
+                        (None, _) => {
+                            session.unmapped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (Some(_), None) => {}
+                    }
+                }
+                let mut heard = Vec::new();
+                for track in session.tracks.iter() {
+                    let user = *track.key();
+                    let Some(pcm) = voices.get(&user).filter(|_| session.consented.contains(&user)) else { continue };
+                    track.pad_to(now);
+                    track.written.fetch_add(1, Ordering::Relaxed);
+                    session.voices.fetch_add(1, Ordering::Relaxed);
+                    let _ = track.tx.send(Chunk::Voice((*pcm).clone()));
+                    heard.push(*pcm);
+                }
+                if !heard.is_empty() {
+                    if let Some(mix) = session.mix.lock().ok().and_then(|m| m.clone()) {
+                        mix.pad_to(now);
+                        mix.written.fetch_add(1, Ordering::Relaxed);
+                        let _ = mix.tx.send(Chunk::Voice(mix_frames(&heard)));
+                    }
+                }
+            }
+            EventContext::DriverDisconnect(_) => {
+                let (guild, id) = (self.guild, self.id.clone());
+                tokio::spawn(async move { stop(guild, Some(&id), "bot ses kanalından ayrıldı").await });
+                return Some(Event::Cancel);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Saklama süresi dolan kayıtları siler (klasör adı başlangıç zamanıdır).
+pub async fn cleanup() {
+    let now = serenity::Timestamp::now().unix_timestamp();
+    let Ok(mut guilds) = tokio::fs::read_dir(DIR).await else { return };
+    while let Ok(Some(guild)) = guilds.next_entry().await {
+        let Ok(mut sessions) = tokio::fs::read_dir(guild.path()).await else { continue };
+        while let Ok(Some(session)) = sessions.next_entry().await {
+            let started = session.file_name().to_str().and_then(|n| n.parse::<i64>().ok());
+            let expired = started.is_some_and(|t| now - t > i64::try_from(RETENTION.as_secs()).unwrap_or(i64::MAX));
+            if expired {
+                match tokio::fs::remove_dir_all(session.path()).await {
+                    Ok(()) => info!(path = %session.path().display(), "Süresi dolan ses kaydı silindi"),
+                    Err(e) => warn!(path = %session.path().display(), error = %e, "Ses kaydı silinemedi"),
+                }
+            }
+        }
+    }
+}
+
+/// Üyenin bütün kayıt dosyalarını siler (gizlilik silme isteği); sesi karışık dosyada da olduğundan
+/// o kayıtların karışık dosyası da silinir.
+pub async fn forget_user(user: UserId) {
+    let name = format!("{user}.ogg");
+    let Ok(mut guilds) = tokio::fs::read_dir(DIR).await else { return };
+    while let Ok(Some(guild)) = guilds.next_entry().await {
+        let Ok(mut sessions) = tokio::fs::read_dir(guild.path()).await else { continue };
+        while let Ok(Some(session)) = sessions.next_entry().await {
+            if tokio::fs::remove_file(session.path().join(&name)).await.is_ok() {
+                let _ = tokio::fs::remove_file(session.path().join(MIX_FILE)).await;
+            }
+        }
+    }
+}
+
+/// Sunucunun bütün kayıtlarını siler.
+pub async fn forget_guild(guild: GuildId) {
+    let _ = tokio::fs::remove_dir_all(guild_dir(guild)).await;
+}
+
+/// Panelden gelen kayıt kimliği / dosya adı güvenli mi (klasör dışına çıkılmasın).
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn valid_file(name: &str) -> bool {
+    name.strip_suffix(".ogg").is_some_and(valid_id)
+}
+
+/// Kanalda süren kaydın onay butonları.
+pub fn buttons() -> Vec<serenity::CreateActionRow> {
+    vec![serenity::CreateActionRow::Buttons(vec![
+        serenity::CreateButton::new(format!("{PREFIX}katil")).label("Kayda katıl").emoji('🎙').style(serenity::ButtonStyle::Success),
+        serenity::CreateButton::new(format!("{PREFIX}cik")).label("Kayıttan çık").style(serenity::ButtonStyle::Secondary),
+    ])]
+}
+
+/// "Kayda katıl" / "Kayıttan çık" butonları.
+pub async fn handle_button(ctx: &serenity::Context, component: &serenity::ComponentInteraction) -> anyhow::Result<()> {
+    let Some(guild) = component.guild_id else { return Ok(()) };
+    let join = component.data.custom_id.ends_with("katil");
+    let user = component.user.id;
+    let text = match active_channel(guild) {
+        None => "Bu kayıt bitti.".to_owned(),
+        Some(channel) if join && ctx.cache.guild(guild).and_then(|g| g.voice_states.get(&user).and_then(|v| v.channel_id)) != Some(channel) => {
+            format!("🎧 Kayda katılmak için <#{channel}> ses kanalında olmalısın.")
+        }
+        Some(_) => match consent(guild, user, join) {
+            Ok(()) if join => "🔴 Sesin artık kaydediliyor. İstediğin an **Kayıttan çık**'a basabilirsin.".to_owned(),
+            Ok(()) => "⚪ Sesin artık kaydedilmiyor. Şimdiye kadar kaydedilen kısım dosyada kalır.".to_owned(),
+            Err(e) => e.to_owned(),
+        },
+    };
+    component
+        .create_response(
+            ctx,
+            serenity::CreateInteractionResponse::Message(serenity::CreateInteractionResponseMessage::new().content(text).ephemeral(true)),
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_paths_stay_inside_the_folder() {
+        assert!(valid_id("1795635908") && valid_file("341923883617878017.ogg"));
+        assert!(!valid_id("..") && !valid_id("") && !valid_id("12/34") && !valid_file("../x.ogg") && !valid_file("12.wav"));
+    }
+
+    #[test]
+    fn mixes_voices_and_clips() {
+        let (a, b) = (vec![100, i16::MAX, -5], vec![50, 10]);
+        assert_eq!(mix_frames(&[&a, &b]), vec![150, i16::MAX, -5]);
+        assert!(valid_file(MIX_FILE));
+    }
+
+    #[tokio::test]
+    async fn late_tracks_are_padded_from_the_start() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let track = Track { tx, written: AtomicU64::new(0) };
+        track.pad_to(5);
+        track.pad_to(3);
+        track.pad_to(8);
+        assert!(matches!(rx.recv().await, Some(Chunk::Silence(5))));
+        assert!(matches!(rx.recv().await, Some(Chunk::Silence(3))));
+        assert!(rx.try_recv().is_err());
+    }
+}

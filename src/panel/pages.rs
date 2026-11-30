@@ -80,6 +80,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let t_wizard = crate::i18n::t(l, "panel.wizard", &[]);
     let t_stats = crate::i18n::t(l, "panel.stats", &[]);
     let t_transcripts = crate::i18n::t(l, "panel.transcripts", &[]);
+    let t_recordings = crate::i18n::t(l, "panel.recordings", &[]);
     let t_templates = crate::i18n::t(l, "panel.templates", &[]);
     let t_health = crate::i18n::t(l, "panel.health", &[]);
     let t_logout = crate::i18n::t(l, "panel.logout", &[]);
@@ -147,6 +148,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
             ("siralama", "trophy", t_board.as_str()),
             ("istatistik", "chart-column", t_stats.as_str()),
             ("transkriptler", "file-text", t_transcripts.as_str()),
+            ("ses-kayitlari", "mic", t_recordings.as_str()),
             ("sablonlar", "layout-template", t_templates.as_str()),
             ("saglik", "heart-pulse", t_health.as_str()),
         ];

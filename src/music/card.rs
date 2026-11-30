@@ -207,6 +207,23 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
         return reply(ctx, interaction, acked, "Şu an çalan bir şarkı yok.").await;
     };
 
+    // Önceki şarkı: geçmişte şarkı varsa ona dönülür (yeni kart gelir), yoksa şarkı baştan başlar.
+    if action == "restart" && music.play_previous(&ctx.http, guild_id).await.is_some() {
+        return Ok(());
+    }
+    if action == "jump" {
+        let chosen = match &interaction.data.kind {
+            serenity::ComponentInteractionDataKind::StringSelect { values } => values.first().and_then(|v| uuid::Uuid::parse_str(v).ok()),
+            _ => None,
+        };
+        if let Some(id) = chosen {
+            if music.jump_to(guild_id, id).await.is_none() {
+                return reply(ctx, interaction, acked, "Bu şarkı artık sırada değil.").await;
+            }
+        }
+        return Ok(());
+    }
+
     match action {
         "pause" => {
             if matches!(current.get_info().await?.playing, PlayMode::Pause) { queue.resume()? } else { queue.pause()? }
@@ -444,7 +461,30 @@ async fn show_queue(ctx: &serenity::Context, music: &Music, interaction: &Compon
     if total > 11 {
         text.push_str(&format!("\n_…ve {} şarkı daha_", total - 11));
     }
-    reply(ctx, interaction, true, &format!("📜 **Kuyruk — {total} şarkı**\n{text}")).await
+    // Sıradaki şarkılardan biri seçilince hemen o çalar (Discord menüsü en fazla 25 seçenek).
+    let options: Vec<_> = queue
+        .current_queue()
+        .iter()
+        .skip(1)
+        .filter_map(|h| music.track_info(h.uuid()).map(|info| (h.uuid(), info)))
+        .take(25)
+        .enumerate()
+        .map(|(i, (id, info))| {
+            let label: String = format!("{}. {}", i + 1, info.title).chars().take(100).collect();
+            serenity::CreateSelectMenuOption::new(label, id.to_string())
+        })
+        .collect();
+    let mut followup = serenity::CreateInteractionResponseFollowup::new()
+        .content(format!("📜 **Kuyruk — {total} şarkı**\n{text}"))
+        .allowed_mentions(serenity::CreateAllowedMentions::new())
+        .ephemeral(true);
+    if !options.is_empty() {
+        let menu = serenity::CreateSelectMenu::new(format!("{PREFIX}jump"), serenity::CreateSelectMenuKind::String { options })
+            .placeholder("⏭️ Hemen çalmak için şarkı seç…");
+        followup = followup.components(vec![CreateActionRow::SelectMenu(menu)]);
+    }
+    interaction.create_followup(ctx, followup).await?;
+    Ok(())
 }
 
 /// Kullanıcı botla aynı ses kanalında değilse açıklama.

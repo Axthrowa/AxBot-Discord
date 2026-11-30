@@ -48,6 +48,7 @@ mod invites;
 mod leveling;
 mod listens;
 mod proxy;
+mod recording;
 mod members;
 mod modals;
 mod moderation;
@@ -107,13 +108,15 @@ use crate::music::Music;
 use crate::scheduler::{Executor, Scheduler};
 use crate::streams::Streams;
 
-/// Silinen/düzenlenen mesaj logları için kanal başına önbellekte tutulan mesaj sayısı.
-const MESSAGE_CACHE_PER_CHANNEL: usize = 200;
+/// Bellekte tam mesaj tutulmaz: silinen/düzenlenen mesaj logu, yalnızca kayıt kanalı açık sunucularda
+/// Redis'e yazılan kısaltılmış kopyayı kullanır (`eventlog::remember`).
+const MESSAGE_CACHE_PER_CHANNEL: usize = 0;
 /// Bu süreden uzun süren komutlar uyarı olarak loglanır (yapay zekâ / müzik gibi doğası yavaş
 /// olanlar da dahil; hangi komutların yavaşladığını görmek için).
 const SLOW_COMMAND_MS: u128 = 400;
 
-#[tokio::main]
+// Bot çoğunlukla ağ bekler; 4 iş parçacığı yeter, çekirdek sayısı kadar açmak bellek harcar.
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> ExitCode {
     // .env'yi loglamadan önce okuyoruz ki RUST_LOG oradan da gelebilsin.
     let dotenv_result = dotenvy::dotenv();
@@ -205,11 +208,11 @@ async fn run() -> anyhow::Result<()> {
     let stream_poll = std::time::Duration::from_secs(u64::from(config.stream_poll_secs));
 
     // Ses bağlantıları (müzik). Discord istemcisine de kaydedilir.
-    let songbird = songbird::Songbird::serenity();
+    let songbird = songbird::Songbird::serenity_from_config(recording::voice_config());
     let music = Music::with_options(Arc::clone(&songbird), client.clone(), Some(redis.clone()));
     // İkinci bot hesabı (isteğe bağlı): ayrı ses bağlantısı, ayarları ana botla ortak.
     let helper_token = config.music_helper_token.clone();
-    let helper_songbird = helper_token.as_ref().map(|_| songbird::Songbird::serenity());
+    let helper_songbird = helper_token.as_ref().map(|_| songbird::Songbird::serenity_from_config(recording::voice_config()));
     let music_helper = helper_songbird.as_ref().map(|sb| music.helper(Arc::clone(sb)));
     music.load_settings(&db).await?;
     match music.ytdlp_version().await {
@@ -363,7 +366,6 @@ async fn run() -> anyhow::Result<()> {
                     .collect();
                 commands::register(ctx, framework, dev_guild_id, &guilds, &db, &plugin_settings).await?;
                 info!(link = %commands::invite_url(ready.user.id), "Botu sunucuya ekleme bağlantısı");
-                // Silinen/düzenlenen mesajları loglayabilmek için kanal başına son mesajlar tutulur.
                 ctx.cache.set_max_messages(MESSAGE_CACHE_PER_CHANNEL);
                 // Müzik kartı ikonları (botun kendi emojileri); açılışı geciktirmesin diye arka planda.
                 {
@@ -550,6 +552,13 @@ async fn run() -> anyhow::Result<()> {
                 if let Some(metrics) = &web_config.tunnel_metrics {
                     panel::spawn_tunnel_watcher(http_client.clone(), metrics.clone(), public_url.clone());
                 }
+                // Süresi dolan ses kayıtları (açılışta ve 6 saatte bir).
+                tokio::spawn(async {
+                    loop {
+                        recording::cleanup().await;
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
+                });
                 // Önceki oturumda geri yazılamamış müzik kanalı bit hızları.
                 {
                     let http = Arc::clone(&ctx.http);

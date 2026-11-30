@@ -65,7 +65,10 @@ Write-Host 'Docker hazır.'
 
 # ---------------------------------------------------------------- 2. Servisler
 Step 'Veritabanı ve arama servisleri başlatılıyor'
-& docker compose up -d --wait
+# SearXNG yalnızca YZ web araması açıksa (.env'de SEARXNG_URL dolu) başlar; kapalıysa bellek harcamaz.
+$profileArgs = @()
+if (Select-String -Path (Join-Path $root '.env') -Pattern '^SEARXNG_URL=.+' -Quiet) { $profileArgs = @('--profile', 'arama') }
+& docker compose @profileArgs up -d --wait
 if ($LASTEXITCODE -ne 0) { Fail 'Servisler başlatılamadı (docker compose logs ile bakın).' }
 
 # ---------------------------------------------------------------- 3. Derleme

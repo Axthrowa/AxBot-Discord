@@ -111,7 +111,7 @@ pub async fn related_track(ytdlp: &str, args: &[String], seed: &str, recent: &[S
         MIX_TIMEOUT,
         Command::new(ytdlp)
             .args(args)
-            .args(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", "25"])
+            .args(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", "50"])
             .arg(&url)
             .kill_on_drop(true)
             .output(),

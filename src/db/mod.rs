@@ -12,9 +12,9 @@ use crate::config::DatabaseConfig;
 pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
-        .min_connections(2)
+        .min_connections(1)
         .acquire_timeout(Duration::from_secs(10))
-        .idle_timeout(Duration::from_secs(10 * 60))
+        .idle_timeout(Duration::from_secs(5 * 60))
         .connect_with(connect_options(&config.url)?)
         .await
         .context("PostgreSQL'e bağlanılamadı")?;

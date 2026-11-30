@@ -113,6 +113,7 @@ pub async fn delete_user(db: &PgPool, redis: &ConnectionManager, guilds: &[Guild
     }
     tx.commit().await?;
     rows += crate::backup::forget_author(db, user.get()).await?;
+    crate::recording::forget_user(user).await;
 
     let now = serenity::Timestamp::now().unix_timestamp();
     let mut pipe = redis::pipe();
@@ -142,6 +143,7 @@ pub async fn delete_guild(db: &PgPool, redis: &ConnectionManager, settings: &cra
     for sql in GUILD_SQL {
         rows += sqlx::query(*sql).bind(id).execute(&mut *tx).await?.rows_affected();
     }
+    crate::recording::forget_guild(guild).await;
     tx.commit().await?;
     settings.forget_guild(guild);
 
@@ -219,7 +221,7 @@ pub const POLICY_TR: &str = "\
 
 ## Hangi veriler tutulur
 - **Discord kimlikleri:** sunucu, kanal, rol ve kullanıcı kimlikleri (sayılar). Ad ve avatar saklanmaz; gerektiğinde Discord'dan okunur.
-- **Etkinlik verileri:** XP ve seviye, ekonomi hesabı (cüzdan, banka, envanter, hisseler), başarımlar, prestij, itibar puanı, rütbe kartı ayarı, doğum günü ve saat dilimi (verirsen), kişisel çalma listeleri, rol yapma karakterlerin (ad, önek, avatar bağlantısı), AxBot'un çaldığı ve dinlediğin şarkılar (sanatçı, şarkı adı, zaman), haber tercihleri, vurgu kelimeleri, davetle gelme kaydı.
+- **Etkinlik verileri:** XP ve seviye, ekonomi hesabı (cüzdan, banka, envanter, hisseler), başarımlar, prestij, itibar puanı, rütbe kartı ayarı, doğum günü ve saat dilimi (verirsen), kişisel çalma listeleri, rol yapma karakterlerin (ad, önek, avatar bağlantısı), ses kayıtlarında **Kayda katıl**'a bastıysan sesin (7 gün), AxBot'un çaldığı ve dinlediğin şarkılar (sanatçı, şarkı adı, zaman), haber tercihleri, vurgu kelimeleri, davetle gelme kaydı.
 - **Moderasyon ve destek kayıtları:** uyarı, susturma, yasak gibi vakalar ve sebepleri, yetkili notları, karantina, biletler, ban itirazları, başvuru cevapları, öneriler.
 - **Sunucu ayarları:** yöneticilerin bot ve panel üzerinden yaptığı ayarlar ve sunucu yapısı yedekleri (roller, kanallar, izinler; mesaj içeriği değil).
 

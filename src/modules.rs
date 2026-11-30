@@ -296,7 +296,7 @@ pub const MODULES: &[Module] = &[
         name: "Müzik",
         about: "7/24 modu, otomatik çalma ve şu an çalan şarkı.",
         group: "eglence",
-        commands: &["çal", "müzik", "fm"],
+        commands: &["çal", "hemen-çal", "müzik", "fm"],
         schema: None,
     },
     Module {
@@ -306,6 +306,15 @@ pub const MODULES: &[Module] = &[
         about: "Sunucu parası, mağaza ürünleri ve en zenginler.",
         group: "eglence",
         commands: &["ekonomi", "mağaza-yönet", "ekonomi-yönet"],
+        schema: None,
+    },
+    Module {
+        slug: "ses-kaydi",
+        icon: "🎙️",
+        name: "Ses kaydı",
+        about: "Yöneticiler ses kanalını kaydeder; yalnızca onay veren üyelerin sesi, kişi başına ayrı dosya. 7 gün saklanır.",
+        group: "eglence",
+        commands: &["kayıt"],
         schema: None,
     },
     Module {

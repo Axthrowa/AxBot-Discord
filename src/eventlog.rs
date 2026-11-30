@@ -144,16 +144,11 @@ pub async fn message_deleted(
     if log.settings.log.ignores(channel_id.get()) {
         return;
     }
-    let cached: Option<Message> = ctx.cache.message(channel_id, message_id).map(|m| m.clone());
-    // Önbellekte yoksa (bot yeniden başladıysa) Redis'teki kısa ömürlü kopyaya bakılır.
-    let saved = match cached {
-        Some(msg) => {
-            if log.skips_bot(&msg.author) {
-                return;
-            }
-            Some((user_line(&msg.author), msg.author.id.get(), msg.content, msg.attachments.into_iter().map(|a| a.filename).collect()))
-        }
-        None => recall(data, channel_id, message_id).await.map(|r| (format!("<@{}> ({})", r.author_id, r.author), r.author_id, r.content, r.files)),
+    // Mesajın kısaltılmış kopyası Redis'te (bkz. `remember`); bellekte tam mesaj tutulmaz.
+    let saved = match recall(data, channel_id, message_id, true).await {
+        Some(r) if r.bot && log.settings.log.skip_bots => return,
+        Some(r) => Some((format!("<@{}> ({})", r.author_id, r.author), r.author_id, r.content, r.files)),
+        None => None,
     };
 
     let mut embed = CreateEmbed::new()
@@ -181,8 +176,10 @@ pub async fn message_deleted(
     send(ctx, log.channel, embed).await;
 }
 
-/// Silinen mesaj kaydı için Redis'te tutulan kopyanın ömrü.
+/// Silinen / düzenlenen mesaj kaydı için Redis'te tutulan kopyanın ömrü.
 const REMEMBER_SECS: u64 = 6 * 3600;
+/// Kopyada saklanan en fazla karakter (Redis belleği sınırlı).
+const REMEMBER_CHARS: usize = 500;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Remembered {
@@ -190,38 +187,51 @@ struct Remembered {
     author: String,
     content: String,
     files: Vec<String>,
+    #[serde(default)]
+    bot: bool,
 }
 
 fn remembered_key(channel: ChannelId, message: MessageId) -> String {
     format!("silinen:{channel}:{message}")
 }
 
-/// Kayıt kanalı ve "mesaj silindi" olayı açıksa mesajın kopyası 6 saat Redis'te tutulur; bot yeniden başlasa
-/// da silinen mesajın içeriği yazılabilir (bellek önbelleği yeniden başlatmada boşalır).
+/// Kayıt kanalı ve "mesaj silindi" ya da "mesaj düzenlendi" olayı açıksa mesajın kısaltılmış kopyası 6 saat
+/// Redis'te tutulur. Başka kanalların mesajı hiç saklanmaz; bot yeniden başlasa da kopya kalır.
 pub async fn remember(data: &Data, guild_id: GuildId, msg: &Message) {
-    let Some(log) = target(data, guild_id, "message_delete").await else { return };
-    if log.settings.log.ignores(msg.channel_id.get()) {
+    let log = match target(data, guild_id, "message_delete").await {
+        Some(log) => log,
+        None => match target(data, guild_id, "message_edit").await {
+            Some(log) => log,
+            None => return,
+        },
+    };
+    if log.settings.log.ignores(msg.channel_id.get()) || log.skips_bot(&msg.author) {
         return;
     }
     let copy = Remembered {
         author_id: msg.author.id.get(),
         author: msg.author.tag(),
-        content: msg.content.chars().take(FIELD_MAX).collect(),
+        content: msg.content.chars().take(REMEMBER_CHARS).collect(),
         files: msg.attachments.iter().map(|a| a.filename.clone()).collect(),
+        bot: msg.author.bot,
     };
-    let Ok(json) = serde_json::to_string(&copy) else { return };
+    store(data, msg.channel_id, msg.id, &copy).await;
+}
+
+async fn store(data: &Data, channel: ChannelId, message: MessageId, copy: &Remembered) {
+    let Ok(json) = serde_json::to_string(copy) else { return };
     let mut conn = data.redis.clone();
     let saved: redis::RedisResult<()> =
-        redis::cmd("SET").arg(remembered_key(msg.channel_id, msg.id)).arg(json).arg("EX").arg(REMEMBER_SECS).query_async(&mut conn).await;
+        redis::cmd("SET").arg(remembered_key(channel, message)).arg(json).arg("EX").arg(REMEMBER_SECS).query_async(&mut conn).await;
     if let Err(e) = saved {
         tracing::debug!(error = %e, "Mesaj kopyası Redis'e yazılamadı");
     }
 }
 
-/// Redis'teki kopyayı okur ve siler (bir kez yazılır).
-async fn recall(data: &Data, channel: ChannelId, message: MessageId) -> Option<Remembered> {
+/// Redis'teki kopyayı okur; `take` ise siler (silinen mesaj bir kez yazılır).
+async fn recall(data: &Data, channel: ChannelId, message: MessageId, take: bool) -> Option<Remembered> {
     let mut conn = data.redis.clone();
-    let raw: Option<String> = redis::cmd("GETDEL").arg(remembered_key(channel, message)).query_async(&mut conn).await.ok()?;
+    let raw: Option<String> = redis::cmd(if take { "GETDEL" } else { "GET" }).arg(remembered_key(channel, message)).query_async(&mut conn).await.ok()?;
     serde_json::from_str(&raw?).ok()
 }
 
@@ -243,20 +253,19 @@ pub async fn messages_bulk_deleted(
     send(ctx, log.channel, embed).await;
 }
 
-pub async fn message_edited(
-    ctx: &serenity::Context,
-    data: &Data,
-    guild_id: GuildId,
-    old: Option<&Message>,
-    event: &MessageUpdateEvent,
-) {
+pub async fn message_edited(ctx: &serenity::Context, data: &Data, guild_id: GuildId, event: &MessageUpdateEvent) {
+    let Some(new_content) = event.content.as_ref() else { return };
+    let Some(mut old) = recall(data, event.channel_id, event.id, false).await else { return };
+    let new_short: String = new_content.chars().take(REMEMBER_CHARS).collect();
     // İçerik değişmediyse (ör. sadece link önizlemesi eklendi) loglanmaz.
-    let (Some(old), Some(new_content)) = (old, event.content.as_ref()) else { return };
-    if &old.content == new_content {
+    if old.content == new_short {
         return;
     }
+    let previous = std::mem::replace(&mut old.content, new_short);
+    // Sonraki düzenleme ya da silme yeni hâli görsün.
+    store(data, event.channel_id, event.id, &old).await;
     let Some(log) = target(data, guild_id, "message_edit").await else { return };
-    if log.skips_bot(&old.author) || log.settings.log.ignores(event.channel_id.get()) {
+    if (old.bot && log.settings.log.skip_bots) || log.settings.log.ignores(event.channel_id.get()) {
         return;
     }
 
@@ -265,11 +274,11 @@ pub async fn message_edited(
         .title("✏️ Mesaj düzenlendi")
         .url(link)
         .colour(serenity::Colour::from_rgb(254, 231, 92))
-        .field("Yazar", user_line(&old.author), true)
+        .field("Yazar", format!("<@{}> ({})", old.author_id, old.author), true)
         .field("Kanal", event.channel_id.mention().to_string(), true)
-        .field("Önce", quote(&old.content), false)
+        .field("Önce", quote(&previous), false)
         .field("Sonra", quote(new_content), false)
-        .footer(CreateEmbedFooter::new(format!("Kullanıcı ID: {}", old.author.id)));
+        .footer(CreateEmbedFooter::new(format!("Kullanıcı ID: {}", old.author_id)));
     send(ctx, log.channel, embed).await;
 }
 

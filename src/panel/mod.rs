@@ -29,6 +29,7 @@ pub(crate) mod schema;
 mod welcome;
 mod templates;
 mod translate;
+mod recordings;
 mod transcripts;
 pub mod transfer;
 mod wizard;
@@ -199,6 +200,9 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sistem/durum", post(botpage::presence_save))
         .route("/panel/sunucu/{guild}/istatistik", get(analytics::page))
         .route("/panel/sunucu/{guild}/transkriptler", get(transcripts::list_page))
+        .route("/panel/sunucu/{guild}/ses-kayitlari", get(recordings::list_page))
+        .route("/panel/sunucu/{guild}/ses-kaydi/{id}/{file}", get(recordings::download))
+        .route("/panel/sunucu/{guild}/ses-kaydi/{id}/sil", post(recordings::delete))
         .route("/panel/sunucu/{guild}/transkript/{number}", get(transcripts::view_html))
         .route("/panel/sunucu/{guild}/sablonlar", get(templates::list_page))
         .route("/panel/sunucu/{guild}/sablon-olustur", post(templates::create_template))

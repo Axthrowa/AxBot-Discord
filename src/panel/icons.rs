@@ -51,6 +51,7 @@ pub fn module(slug: &str) -> &'static str {
         "ekonomi" => "coins",
         "hayvanlar" => "paw-print",
         "rol-yapma" => "sparkle",
+        "ses-kaydi" => "mic",
         "ozel-komutlar" => "square-terminal",
         "otocevap" => "message-square-reply",
         "otomasyon" => "workflow",
