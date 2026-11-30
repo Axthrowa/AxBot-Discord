@@ -1,7 +1,7 @@
 //! Ses kaydı: `/kayıt başlat` ile bot ses kanalını kaydeder. Yalnızca "Kayda katıl" butonuna basan
 //! üyelerin sesi yazılır; her konuşmacı ayrı dosyadır (`recordings/{sunucu}/{başlangıç}/{üye}.ogg`,
 //! 48 kHz mono Opus). Ayrıca onaylayanların hepsi tek dosyada karışık kaydedilir (`0.ogg`, karşılıklı
-//! konuşma). Dosyalar zamanda hizalıdır: konuşulmayan anlar sessizlikle doldurulur.
+//! konuşma). Her dosya o dosyadaki ilk sesle başlar; aradaki konuşulmayan anlar sessizlikle doldurulur.
 //! En fazla 6 saat sürer, dosyalar 7 gün sonra silinir. Panelden indirilir.
 
 use std::collections::HashMap;
@@ -24,8 +24,8 @@ pub const MAX_DURATION: Duration = Duration::from_secs(6 * 3600);
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const DIR: &str = "recordings";
 /// 20 ms, 48 kHz mono.
-const TICK: Duration = Duration::from_millis(20);
-const TICK_BYTES: usize = 960 * 2;
+const TICK_SAMPLES: usize = 960;
+const TICK_BYTES: usize = TICK_SAMPLES * 2;
 /// Herkesin sesinin karıştırıldığı dosya (adı sayı: panel yolu denetimi aynı kalır, 0 üye kimliği olamaz).
 pub const MIX_FILE: &str = "0.ogg";
 
@@ -36,18 +36,28 @@ enum Chunk {
 
 struct Track {
     tx: mpsc::UnboundedSender<Chunk>,
+    /// İlk sesin geldiği tık; dosya buradan başlar (baştaki sessizlik yazılmaz).
+    start: OnceLock<u64>,
     /// Dosyaya yazılmış (sırada bekleyen dahil) 20 ms'lik dilim sayısı.
     written: AtomicU64,
 }
 
 impl Track {
-    /// `tick` anına kadar sessizlikle doldurur.
-    fn pad_to(&self, tick: u64) {
+    fn new(tx: mpsc::UnboundedSender<Chunk>) -> Self {
+        Self { tx, start: OnceLock::new(), written: AtomicU64::new(0) }
+    }
+
+    /// `tick` anındaki 20 ms sesi yazar; önceki boşluğu sessizlikle doldurur.
+    fn voice(&self, tick: u64, mut pcm: Vec<i16>) {
+        let at = tick - *self.start.get_or_init(|| tick);
         let written = self.written.load(Ordering::Relaxed);
-        if tick > written {
-            self.written.store(tick, Ordering::Relaxed);
-            let _ = self.tx.send(Chunk::Silence(tick - written));
+        if at > written {
+            let _ = self.tx.send(Chunk::Silence(at - written));
         }
+        self.written.store(at.max(written) + 1, Ordering::Relaxed);
+        // songbird 0.6.1 kayıp paketi mono'da 2 kat uzun (yarısı sıfır) çözer: patlama ve kayma yapar.
+        pcm.truncate(TICK_SAMPLES);
+        let _ = self.tx.send(Chunk::Voice(pcm));
     }
 }
 
@@ -58,6 +68,9 @@ struct Session {
     text_channel: ChannelId,
     message: OnceLock<MessageId>,
     started: Instant,
+    /// songbird'ün 20 ms'lik VoiceTick sayısı: zaman çizgisi saatle değil bununla tutulur
+    /// (olay gecikince konuşmanın ortasına sessizlik girmesin).
+    ticks: AtomicU64,
     http: Arc<Http>,
     call: Arc<Mutex<Call>>,
     consented: DashSet<UserId>,
@@ -71,10 +84,6 @@ struct Session {
 }
 
 impl Session {
-    fn tick(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis() / TICK.as_millis()).unwrap_or(u64::MAX)
-    }
-
     fn dir(&self, guild: GuildId) -> PathBuf {
         guild_dir(guild).join(&self.id)
     }
@@ -148,6 +157,7 @@ pub async fn start(
         text_channel,
         message: OnceLock::new(),
         started: Instant::now(),
+        ticks: AtomicU64::new(0),
         http,
         call: Arc::clone(&call),
         consented: DashSet::new(),
@@ -191,16 +201,10 @@ pub struct Summary {
 /// Kaydı bitirir ve dosyaları kapatır. `id` verilirse yalnızca o kayıt durdurulur.
 pub async fn stop(guild: GuildId, id: Option<&str>, reason: &str) -> Option<Summary> {
     let (_, session) = SESSIONS.remove_if(&guild, |_, s| id.is_none_or(|id| s.id == id))?;
-    let tick = session.tick();
-    for track in session.tracks.iter() {
-        track.pad_to(tick);
-    }
-    let speakers = session.tracks.len();
+    let speakers = session.tracks.iter().filter(|t| t.start.get().is_some()).count();
     // Göndericiler düşünce yazıcılar dosyayı kapatır.
     session.tracks.clear();
-    if let Some(mix) = session.mix.lock().ok().and_then(|mut m| m.take()) {
-        mix.pad_to(tick);
-    }
+    drop(session.mix.lock().ok().and_then(|mut m| m.take()));
     for writer in session.writers.lock().await.drain(..) {
         let _ = writer.await;
     }
@@ -211,7 +215,8 @@ pub async fn stop(guild: GuildId, id: Option<&str>, reason: &str) -> Option<Summ
         }
     }
     if speakers == 0 {
-        let _ = tokio::fs::remove_dir_all(session.dir(guild)).await;
+        // Kimse konuşmadıysa dosya açılmadı; boş klasör kalmasın.
+        let _ = tokio::fs::remove_dir(session.dir(guild)).await;
     }
     let duration = session.started.elapsed();
     let (voices, unmapped) = (session.voices.load(Ordering::Relaxed), session.unmapped.load(Ordering::Relaxed));
@@ -248,11 +253,10 @@ pub fn consent(guild: GuildId, user: UserId, join: bool) -> Result<(), &'static 
     Ok(())
 }
 
-/// Yeni dosya ve yazıcısı; dosya kaydın başından başlar (geç katılan da hizalı kalır).
+/// Yeni dosya ve yazıcısı; dosya ilk ses gelince açılır.
 fn open_track(session: &Arc<Session>, guild: GuildId, file: &str) -> Arc<Track> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let track = Arc::new(Track { tx, written: AtomicU64::new(0) });
-    track.pad_to(session.tick());
+    let track = Arc::new(Track::new(tx));
     let writer = tokio::spawn(write_track(session.dir(guild).join(file), rx));
     if let Ok(mut writers) = session.writers.try_lock() {
         writers.push(writer);
@@ -276,6 +280,8 @@ fn mix_frames(frames: &[&Vec<i16>]) -> Vec<i16> {
 
 /// Bir konuşmacının sesini ffmpeg ile Opus'a (Ogg) yazar.
 async fn write_track(path: PathBuf, mut rx: mpsc::UnboundedReceiver<Chunk>) {
+    // Hiç ses gelmezse dosya da açılmaz.
+    let Some(first) = rx.recv().await else { return };
     let child = tokio::process::Command::new(crate::music::filters::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "64k", "-y"])
         .arg(&path)
@@ -292,7 +298,9 @@ async fn write_track(path: PathBuf, mut rx: mpsc::UnboundedReceiver<Chunk>) {
     };
     let Some(mut stdin) = child.stdin.take() else { return };
     let silence = vec![0u8; TICK_BYTES * 50];
-    'chunks: while let Some(chunk) = rx.recv().await {
+    let mut next = Some(first);
+    'chunks: while let Some(chunk) = next.take() {
+        next = rx.recv().await;
         let result = match chunk {
             Chunk::Voice(pcm) => {
                 let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -334,7 +342,7 @@ impl EventHandler for Receiver {
         }
         match ctx {
             EventContext::VoiceTick(tick) => {
-                let now = session.tick();
+                let now = session.ticks.fetch_add(1, Ordering::Relaxed);
                 let mut voices: HashMap<UserId, &Vec<i16>> = HashMap::new();
                 for (ssrc, data) in &tick.speaking {
                     let user = SSRCS.get(&self.guild).and_then(|m| m.get(ssrc).map(|u| *u));
@@ -352,17 +360,13 @@ impl EventHandler for Receiver {
                 for track in session.tracks.iter() {
                     let user = *track.key();
                     let Some(pcm) = voices.get(&user).filter(|_| session.consented.contains(&user)) else { continue };
-                    track.pad_to(now);
-                    track.written.fetch_add(1, Ordering::Relaxed);
                     session.voices.fetch_add(1, Ordering::Relaxed);
-                    let _ = track.tx.send(Chunk::Voice((*pcm).clone()));
+                    track.voice(now, (*pcm).clone());
                     heard.push(*pcm);
                 }
                 if !heard.is_empty() {
                     if let Some(mix) = session.mix.lock().ok().and_then(|m| m.clone()) {
-                        mix.pad_to(now);
-                        mix.written.fetch_add(1, Ordering::Relaxed);
-                        let _ = mix.tx.send(Chunk::Voice(mix_frames(&heard)));
+                        mix.voice(now, mix_frames(&heard));
                     }
                 }
             }
@@ -475,15 +479,17 @@ mod tests {
         assert!(valid_file(MIX_FILE));
     }
 
-    #[tokio::test]
-    async fn late_tracks_are_padded_from_the_start() {
+    #[test]
+    fn tracks_start_at_first_voice_and_keep_frames_20ms() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let track = Track { tx, written: AtomicU64::new(0) };
-        track.pad_to(5);
-        track.pad_to(3);
-        track.pad_to(8);
-        assert!(matches!(rx.recv().await, Some(Chunk::Silence(5))));
-        assert!(matches!(rx.recv().await, Some(Chunk::Silence(3))));
+        let track = Track::new(tx);
+        track.voice(50, vec![1; TICK_SAMPLES * 2]); // songbird'ün iki kat uzun kayıp paketi
+        track.voice(51, vec![2; TICK_SAMPLES]);
+        track.voice(54, vec![3; TICK_SAMPLES]);
+        assert!(matches!(rx.try_recv(), Ok(Chunk::Voice(p)) if p.len() == TICK_SAMPLES));
+        assert!(matches!(rx.try_recv(), Ok(Chunk::Voice(_))));
+        assert!(matches!(rx.try_recv(), Ok(Chunk::Silence(2))));
+        assert!(matches!(rx.try_recv(), Ok(Chunk::Voice(_))));
         assert!(rx.try_recv().is_err());
     }
 }
