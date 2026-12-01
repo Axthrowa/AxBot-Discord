@@ -54,15 +54,7 @@ pub async fn create_login(redis: &ConnectionManager, user: UserId) -> anyhow::Re
 
 /// İstekteki çerezden oturumu bulur.
 pub async fn session(state: &WebState, headers: &HeaderMap) -> Option<Session> {
-    let id = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|c| c.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
-        .map(|(_, v)| v.to_owned())
-        .filter(|v| valid_hex(v))?;
+    let id = cookie_value(headers, COOKIE).filter(|v| valid_hex(v)).map(str::to_owned)?;
     let mut conn = state.redis.clone();
     let value: Option<String> = redis::cmd("GET").arg(format!("panel:oturum:{id}")).query_async(&mut conn).await.ok()?;
     let (user, csrf) = value?.split_once(':').map(|(u, c)| (u.to_owned(), c.to_owned()))?;

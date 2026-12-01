@@ -89,6 +89,10 @@ pub async fn search_lyrics(client: &reqwest::Client, query: &str) -> anyhow::Res
     let res = provider.fetch_lyrics(client, query).await;
     match res {
         Ok(opt) => {
+            // Süresi dolanlar kendiliğinden silinmez; 7/24 otomatik çalmada sınırsız büyümesin.
+            if LYRICS_CACHE.len() > 300 {
+                LYRICS_CACHE.retain(|_, e| e.1.elapsed() < CACHE_TTL);
+            }
             LYRICS_CACHE.insert(clean_key, (opt.clone(), Instant::now()));
             Ok(opt)
         }
