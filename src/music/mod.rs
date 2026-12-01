@@ -530,14 +530,15 @@ impl Music {
         .await?;
 
         if let Ok(json) = serde_json::to_string(&settings) {
-            let _ = sqlx::query(
+            // Bot açılışta ayarları buradan okur; hata yutulursa ayar "kaydedildi" görünüp yeniden başlatınca kaybolur.
+            sqlx::query(
                 "INSERT INTO plugin_settings (guild_id, plugin, data) VALUES ($1, 'music', $2)
                  ON CONFLICT (guild_id, plugin) DO UPDATE SET data = EXCLUDED.data",
             )
             .bind(snowflake(guild_id.get())?)
             .bind(json)
             .execute(db)
-            .await;
+            .await?;
         }
 
         self.settings.insert(guild_id, settings);

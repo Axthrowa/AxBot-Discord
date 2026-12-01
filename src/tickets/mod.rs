@@ -593,11 +593,14 @@ pub async fn finish_close(
 
     // HTML transkripti web panelden görüntülenebilmesi için DB'ye kaydet
     if let Ok(chan_snow) = snowflake(channel_id.get()) {
-        let _ = sqlx::query("UPDATE tickets SET html_transcript = $1 WHERE channel_id = $2")
+        if let Err(e) = sqlx::query("UPDATE tickets SET html_transcript = $1 WHERE channel_id = $2")
             .bind(&html)
             .bind(chan_snow)
             .execute(db)
-            .await;
+            .await
+        {
+            warn!(channel = %channel_id, error = %e, "Bilet konuşma kaydı veritabanına yazılamadı (panelde görünmeyecek)");
+        }
     }
 
     let mut summary = CreateEmbed::new()
