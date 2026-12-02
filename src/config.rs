@@ -45,6 +45,29 @@ pub struct WebConfig {
     pub tunnel_metrics: Option<String>,
     /// Docker'da mı çalışıyor (`AXBOT_DOCKER=1`)? Panelden yeniden başlatma sadece orada.
     pub in_docker: bool,
+    /// İstemci IP'sinin hangi kaynaktan okunacağı (`TRUSTED_PROXY`).
+    pub trusted_proxy: TrustedProxy,
+}
+
+/// Web isteklerinde istemcinin gerçek IP'si nereden okunur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedProxy {
+    /// Önde Cloudflare tüneli var: yalnızca `cf-connecting-ip` başlığı, o da yerel/özel ağdan gelen bağlantıda.
+    Cloudflare,
+    /// Önde güvenilir vekil yok: bağlantının kendi adresi; başlıklar yok sayılır.
+    None,
+}
+
+impl TrustedProxy {
+    /// `TRUSTED_PROXY` boşsa: tünel servisi tanımlıysa Cloudflare, değilse yok.
+    pub(crate) fn parse(raw: Option<&str>, tunnel: bool) -> Result<Self, ConfigError> {
+        match raw.map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(if tunnel { Self::Cloudflare } else { Self::None }),
+            Some("cloudflare") => Ok(Self::Cloudflare),
+            Some("none") => Ok(Self::None),
+            Some(_) => Err(ConfigError::Invalid { key: "TRUSTED_PROXY", reason: "cloudflare ya da none olmalı".to_owned() }),
+        }
+    }
 }
 
 fn web_from_env() -> Result<WebConfig, ConfigError> {
@@ -58,11 +81,14 @@ fn web_from_env() -> Result<WebConfig, ConfigError> {
         .unwrap_or_else(|| "127.0.0.1:8080".to_owned())
         .parse()
         .map_err(|_| ConfigError::Invalid { key: "WEB_BIND", reason: "adres:port biçiminde olmalı (örn. 127.0.0.1:8080)".to_owned() })?;
+    let tunnel_metrics = optional("TUNNEL_METRICS_URL").map(|u| u.trim_end_matches('/').to_owned());
+    let trusted_proxy = TrustedProxy::parse(optional("TRUSTED_PROXY").as_deref(), tunnel_metrics.is_some())?;
     Ok(WebConfig {
         bind,
         public_url: public_url.map(|u| u.trim_end_matches('/').to_owned()),
-        tunnel_metrics: optional("TUNNEL_METRICS_URL").map(|u| u.trim_end_matches('/').to_owned()),
+        tunnel_metrics,
         in_docker: optional("AXBOT_DOCKER").is_some_and(|v| v == "1"),
+        trusted_proxy,
     })
 }
 

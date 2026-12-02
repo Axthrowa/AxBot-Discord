@@ -401,18 +401,19 @@ mod tests {
     }
 
     #[test]
-    fn applies_valid_form_and_keeps_other_fields() {
+    fn applies_valid_form_and_keeps_other_fields() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let data = form(&[("on", "1"), ("n", "3"), ("t", "selam"), ("ch", "10"), ("roles", "21"), ("pick", "b")]);
         let input = Input { form: &data, options: &options };
-        let out = schema().apply(&input, json!({ "eski": 7, "t": "x" })).unwrap();
+        let out = schema().apply(&input, json!({ "eski": 7, "t": "x" }))?;
         assert_eq!(out, json!({ "eski": 7, "on": true, "n": 3, "t": "selam", "ch": 10, "roles": [21], "pick": "b" }));
         let (html, enabled) = schema().render(&out, &options);
         assert!(enabled && html.contains("selam") && html.contains("Açıklama"));
+        Ok(())
     }
 
     #[test]
-    fn rejects_invalid_values() {
+    fn rejects_invalid_values() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let cases: &[(&[(&str, &str)], &str)] = &[
             (&[("n", "10"), ("pick", "a")], "sayi"),
@@ -428,8 +429,9 @@ mod tests {
         }
         // Boş metin ve kanal kapalı demektir.
         let data = form(&[("n", "2"), ("pick", "a")]);
-        let out = schema().apply(&Input { form: &data, options: &options }, json!({})).unwrap();
+        let out = schema().apply(&Input { form: &data, options: &options }, json!({}))?;
         assert_eq!((out["t"].clone(), out["ch"].clone(), out["on"].clone()), (Value::Null, Value::Null, json!(false)));
+        Ok(())
     }
 
     fn upper(raw: &str) -> Result<String, &'static str> {
@@ -455,14 +457,14 @@ mod tests {
     }];
 
     #[test]
-    fn list_adds_removes_and_validates_rows() {
+    fn list_adds_removes_and_validates_rows() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let schema = Schema { title: "L", fields: LIST, store: store::<crate::modules::ModuleSettings>(), enabled_by: Some("rows"), extra: None, verify: None };
         let run = |pairs: &[(&str, &str)], current: Value| schema.apply(&Input { form: &form(pairs), options: &options }, current);
-        let one = run(&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "3")], json!({})).unwrap();
+        let one = run(&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "3")], json!({}))?;
         assert_eq!(one, json!({ "rows": [{ "ad": "A", "ch": 10, "n": 3 }] }));
         // İlk alan boşsa yalnızca silme uygulanır.
-        assert_eq!(run(&[("rows__sil", "0"), ("rows__n", "1")], one.clone()).unwrap(), json!({ "rows": [] }));
+        assert_eq!(run(&[("rows__sil", "0"), ("rows__n", "1")], one.clone())?, json!({ "rows": [] }));
         let cases: &[(&[(&str, &str)], &str)] = &[
             (&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "1")], "tekrar"),
             (&[("rows__ad", "b"), ("rows__n", "1")], "kanal"),
@@ -473,11 +475,12 @@ mod tests {
         for (pairs, code) in cases {
             assert_eq!(run(pairs, one.clone()).err(), Some(*code), "{pairs:?}");
         }
-        let two = run(&[("rows__ad", "b"), ("rows__ch", "10"), ("rows__n", "2")], one).unwrap();
+        let two = run(&[("rows__ad", "b"), ("rows__ch", "10"), ("rows__n", "2")], one)?;
         assert_eq!(run(&[("rows__ad", "c"), ("rows__ch", "10"), ("rows__n", "2")], two.clone()).err(), Some("limit"));
         let (html, enabled) = schema.render(&two, &options);
         assert!(enabled && html.contains("# genel") && html.contains("name=\"rows__sil\" value=\"1\"") && html.contains("name=\"rows__ad\""));
         assert!(!schema.render(&json!({}), &options).1);
+        Ok(())
     }
 
     fn numbers() -> Vec<(&'static str, &'static str)> {
@@ -502,22 +505,24 @@ mod tests {
     };
 
     #[test]
-    fn starboard_schema_adds_board() {
+    fn starboard_schema_adds_board() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let data = form(&[("boards__emoji", "😂"), ("boards__channel", "10"), ("boards__threshold", "3")]);
-        let out = super::super::media::STARBOARDS.apply(&Input { form: &data, options: &options }, json!({ "boards": [] })).unwrap();
-        let parsed: crate::starboard::StarboardSettings = serde_json::from_value(out.clone()).unwrap();
+        let out = super::super::media::STARBOARDS.apply(&Input { form: &data, options: &options }, json!({ "boards": [] }))?;
+        let parsed: crate::starboard::StarboardSettings = serde_json::from_value(out.clone())?;
         assert_eq!(parsed.boards.len(), 1, "{out}");
+        Ok(())
     }
 
     #[test]
-    fn replacing_list_updates_same_key_and_stores_numeric_choice() {
+    fn replacing_list_updates_same_key_and_stores_numeric_choice() -> Result<(), &'static str> {
         let options = options();
         let run = |pairs: &[(&str, &str)], current: &Value| list_apply(&BOOSTS, &Input { form: &form(pairs), options: &options }, current);
-        let one = run(&[("b__role", "21"), ("b__percent", "125")], &json!([])).unwrap();
-        let two = run(&[("b__role", "21"), ("b__percent", "200")], &one).unwrap();
+        let one = run(&[("b__role", "21"), ("b__percent", "125")], &json!([]))?;
+        let two = run(&[("b__role", "21"), ("b__percent", "200")], &one)?;
         assert_eq!(two, json!([{ "role": 21, "percent": 200 }]));
         assert_eq!(run(&[("b__role", "999"), ("b__percent", "200")], &two).err(), Some("rol"));
         assert!(list_section(&BOOSTS, &two, &options).contains("x2"));
+        Ok(())
     }
 }

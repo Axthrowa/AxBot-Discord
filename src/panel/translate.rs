@@ -22,7 +22,14 @@ struct Dictionary {
 
 static EN: LazyLock<Dictionary> = LazyLock::new(|| {
     let raw: HashMap<String, String> = serde_json::from_str(include_str!("../../locales/panel-en.json")).unwrap_or_default();
-    let placeholder = Regex::new(r"\{[^}]*\}").expect("sabit kalıp");
+    let placeholder = match Regex::new(r"\{[^}]*\}") {
+        Ok(re) => re,
+        Err(e) => {
+            // Sabit kalıp; derlenmezse panel Türkçe kalır, sayfa yine açılır.
+            tracing::error!(error = %e, "Panel çeviri kalıbı derlenemedi; çeviri kapalı");
+            return Dictionary { exact: HashMap::new(), patterns: Vec::new() };
+        }
+    };
     let mut exact = HashMap::new();
     let mut patterns = Vec::new();
     for (tr, en) in raw {
@@ -115,10 +122,15 @@ fn translate_text(html: &str) -> Option<String> {
     Some(format!("{}{en}{}", &html[..start], &html[start + core.len()..]))
 }
 
-static ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\b(placeholder|title|aria-label)="([^"]*)""#).expect("sabit kalıp"));
+static ATTR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"\b(placeholder|title|aria-label)="([^"]*)""#)
+        .inspect_err(|e| tracing::error!(error = %e, "Panel öznitelik kalıbı derlenemedi; öznitelikler çevrilmez"))
+        .ok()
+});
 
 fn translate_tag(tag: &str) -> String {
-    ATTR.replace_all(tag, |c: &regex::Captures| match translate_text(&c[2]) {
+    let Some(attr) = ATTR.as_ref() else { return tag.to_owned() };
+    attr.replace_all(tag, |c: &regex::Captures| match translate_text(&c[2]) {
         Some(en) => format!("{}=\"{en}\"", &c[1]),
         None => c[0].to_owned(),
     })
@@ -175,11 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn every_entry_is_a_real_translation() {
-        let raw: std::collections::HashMap<String, String> = serde_json::from_str(include_str!("../../locales/panel-en.json")).unwrap();
+    fn every_entry_is_a_real_translation() -> Result<(), serde_json::Error> {
+        let raw: std::collections::HashMap<String, String> = serde_json::from_str(include_str!("../../locales/panel-en.json"))?;
         assert!(raw.len() > 900);
         for (tr, en) in raw {
             assert!(!en.trim().is_empty(), "{tr}");
         }
+        Ok(())
     }
 }

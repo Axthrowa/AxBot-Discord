@@ -158,6 +158,9 @@ pub const BOT_PERMISSIONS: serenity::Permissions = serenity::Permissions::VIEW_C
     .union(serenity::Permissions::MANAGE_ROLES)
     .union(serenity::Permissions::MANAGE_GUILD)
     .union(serenity::Permissions::MANAGE_GUILD_EXPRESSIONS)
+    // 23 Şubat 2026'dan beri emoji eklemek ve etkinlik açmak ayrı izin; "Yönet" izinleri artık kapsamıyor.
+    .union(serenity::Permissions::CREATE_GUILD_EXPRESSIONS)
+    .union(serenity::Permissions::CREATE_EVENTS)
     .union(serenity::Permissions::CREATE_INSTANT_INVITE)
     .union(serenity::Permissions::VIEW_AUDIT_LOG)
     .union(serenity::Permissions::KICK_MEMBERS)
@@ -187,10 +190,14 @@ pub async fn quick_or_defer<T>(ctx: crate::data::Context<'_>, work: impl std::fu
     }
 }
 
+/// Yavaş Modu Atla (`1 << 52`, 23 Şubat 2026). serenity 0.12 bu biti tanımıyor ve rol izinlerini okurken
+/// atıyor; bu yüzden yalnızca davet bağlantısında istenir, eksik izin kontrolüne girmez (hep eksik görünürdü).
+pub const BYPASS_SLOWMODE: serenity::Permissions = serenity::Permissions::from_bits_retain(1 << 52);
+
 pub fn invite_url(application_id: serenity::UserId) -> String {
     format!(
         "https://discord.com/oauth2/authorize?client_id={application_id}&scope=bot+applications.commands&permissions={}",
-        BOT_PERMISSIONS.bits()
+        BOT_PERMISSIONS.union(BYPASS_SLOWMODE).bits()
     )
 }
 

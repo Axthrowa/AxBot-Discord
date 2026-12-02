@@ -552,10 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn seasons_wrap_the_year_end() {
-        let bear = find_animal("Kutup ayısı").expect("var");
+    fn seasons_wrap_the_year_end() -> Result<(), &'static str> {
+        let bear = find_animal("Kutup ayısı").ok_or("kutup ayısı yok")?;
         assert!(bear.in_season(12) && bear.in_season(1) && bear.in_season(2) && !bear.in_season(3));
-        let fly = find_animal("KELEBEK").expect("var");
+        let fly = find_animal("KELEBEK").ok_or("kelebek yok")?;
         assert!(fly.in_season(4) && !fly.in_season(6));
         assert_eq!(bear.season_label(), "Aralık–Şubat");
         assert!(find_animal("kedi").is_some_and(|a| a.in_season(7) && a.season_label().is_empty()));
@@ -566,6 +566,7 @@ mod tests {
                 assert!(random_animal(month).in_season(month));
             }
         }
+        Ok(())
     }
 
     #[test]
