@@ -213,6 +213,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))
         .route("/panel/panel.js", get(pages::script))
         .route("/panel/theme.js", get(pages::theme_script))
+        .route("/panel/pico.css", get(pages::pico_css))
         .route("/panel/shell.js", get(pages::shell_script))
         .route("/panel/icons.svg", get(icons::sprite))
         .route("/panel/gorunum", get(components::page))

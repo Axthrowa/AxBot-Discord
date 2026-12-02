@@ -36,7 +36,8 @@
   --font: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --fs-xs: 12px; --fs-sm: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 20px;
-  --r-sm: 4px; --r-md: 8px;
+  --r-sm: 6px; --r-md: 10px; --r-lg: 14px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
   --row: 32px;
 
   /* Türetilmiş tonlar: her temada çalışır. */
@@ -47,6 +48,8 @@
   --tint-1: color-mix(in srgb, var(--text) 4%, transparent);
   --tint-2: color-mix(in srgb, var(--text) 8%, transparent);
   --tint-3: color-mix(in srgb, var(--text) 14%, transparent);
+  --lift: 0 6px 18px color-mix(in srgb, black 22%, transparent);
+  --raise: linear-gradient(180deg, color-mix(in srgb, var(--text) 3%, var(--surface)), var(--surface));
 }
 
 /* ---- Açık: tema seçilmemişse sistem tercihine göre, seçilmişse her zaman ---- */
@@ -97,4 +100,111 @@
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+/* ---- Pico CSS köprüsü: Pico'nun değişkenleri panel temalarından gelir ----
+   `:root:not(#_)` Pico'nun kendi `:root:not([data-theme=dark])` kurallarından daha özel; tema/vurgu değişince Pico da değişir. */
+:root:not(#_) {
+  --pico-font-family: var(--font);
+  --pico-font-family-monospace: var(--mono);
+  --pico-font-size: 100%;
+  --pico-line-height: 1.5;
+  --pico-border-radius: var(--r-md);
+  --pico-spacing: 1rem;
+  --pico-typography-spacing-vertical: 0.75rem;
+  --pico-block-spacing-vertical: 1.25rem;
+  --pico-block-spacing-horizontal: 1.25rem;
+  --pico-form-element-spacing-vertical: 0.5rem;
+  --pico-form-element-spacing-horizontal: 0.75rem;
+  --pico-outline-width: 2px;
+  --pico-text-decoration: none;
+  --pico-transition: .18s ease-in-out;
+
+  --pico-background-color: var(--bg);
+  --pico-color: var(--text);
+  --pico-text-selection-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  --pico-muted-color: var(--muted);
+  --pico-muted-border-color: var(--line);
+  --pico-h1-color: var(--text-strong); --pico-h2-color: var(--text-strong); --pico-h3-color: var(--text-strong);
+  --pico-h4-color: var(--text); --pico-h5-color: var(--text); --pico-h6-color: var(--muted);
+
+  --pico-primary: var(--link);
+  --pico-primary-background: var(--accent);
+  --pico-primary-border: var(--accent);
+  --pico-primary-underline: color-mix(in srgb, var(--accent) 50%, transparent);
+  --pico-primary-hover: var(--link-hover);
+  --pico-primary-hover-background: color-mix(in srgb, var(--accent) 85%, var(--text-strong));
+  --pico-primary-hover-border: var(--pico-primary-hover-background);
+  --pico-primary-hover-underline: var(--link-hover);
+  --pico-primary-focus: color-mix(in srgb, var(--accent) 35%, transparent);
+  --pico-primary-inverse: var(--on-accent);
+
+  --pico-secondary: var(--muted);
+  --pico-secondary-background: var(--chip);
+  --pico-secondary-border: var(--line);
+  --pico-secondary-hover: var(--text);
+  --pico-secondary-hover-background: var(--surface-hover);
+  --pico-secondary-hover-border: var(--line);
+  --pico-secondary-focus: color-mix(in srgb, var(--muted) 30%, transparent);
+  --pico-secondary-inverse: var(--text);
+  --pico-contrast: var(--text-strong);
+  --pico-contrast-background: var(--text);
+  --pico-contrast-border: var(--text);
+  --pico-contrast-inverse: var(--bg);
+
+  --pico-box-shadow: var(--shadow);
+  --pico-card-background-color: var(--surface);
+  --pico-card-border-color: var(--line);
+  --pico-card-box-shadow: none;
+  --pico-card-sectioning-background-color: var(--surface-raised);
+
+  --pico-form-element-background-color: var(--field);
+  --pico-form-element-selected-background-color: var(--chip);
+  --pico-form-element-border-color: var(--line);
+  --pico-form-element-color: var(--text);
+  --pico-form-element-placeholder-color: var(--muted);
+  --pico-form-element-active-background-color: var(--field);
+  --pico-form-element-active-border-color: var(--accent);
+  --pico-form-element-focus-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  --pico-form-element-invalid-border-color: var(--err);
+  --pico-form-element-invalid-active-border-color: var(--err);
+  --pico-form-element-invalid-focus-color: color-mix(in srgb, var(--err) 35%, transparent);
+  --pico-form-element-valid-border-color: var(--ok);
+  --pico-form-element-valid-active-border-color: var(--ok);
+  --pico-form-element-valid-focus-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  --pico-switch-background-color: var(--switch-off);
+  --pico-switch-checked-background-color: var(--accent);
+  --pico-switch-color: var(--switch-knob);
+  --pico-range-border-color: var(--line);
+  --pico-range-active-border-color: var(--accent);
+  --pico-range-thumb-color: var(--accent);
+  --pico-range-thumb-active-color: var(--accent);
+
+  --pico-code-background-color: var(--sunken);
+  --pico-code-color: var(--text);
+  --pico-code-kbd-background-color: var(--chip);
+  --pico-code-kbd-color: var(--text);
+  --pico-table-border-color: var(--line);
+  --pico-table-row-stripped-background-color: color-mix(in srgb, var(--text) 3%, transparent);
+  --pico-dropdown-background-color: var(--surface-raised);
+  --pico-dropdown-border-color: var(--line);
+  --pico-dropdown-box-shadow: var(--shadow);
+  --pico-dropdown-color: var(--text);
+  --pico-dropdown-hover-background-color: var(--surface-hover);
+  --pico-modal-overlay-background-color: color-mix(in srgb, var(--sunken) 75%, transparent);
+  --pico-progress-background-color: var(--chip);
+  --pico-progress-color: var(--accent);
+  --pico-accordion-border-color: var(--line);
+  --pico-accordion-active-summary-color: var(--text-strong);
+  --pico-accordion-close-summary-color: var(--text);
+  --pico-accordion-open-summary-color: var(--muted);
+  --pico-tooltip-background-color: var(--text-strong);
+  --pico-tooltip-color: var(--bg);
+  --pico-mark-background-color: color-mix(in srgb, var(--warn) 30%, transparent);
+  --pico-mark-color: var(--text-strong);
+  --pico-ins-color: var(--ok);
+  --pico-del-color: var(--err);
+  --pico-blockquote-border-color: var(--line);
+  --pico-blockquote-footer-color: var(--muted);
+  --pico-loading-spinner-opacity: 0.6;
 }

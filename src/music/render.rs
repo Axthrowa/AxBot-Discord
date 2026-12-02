@@ -341,12 +341,12 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 }
 
 /// Rengi beyaza doğru `amount` (0-1) kadar açar.
-fn lighten(c: [u8; 3], amount: f32) -> [u8; 3] {
+pub(crate) fn lighten(c: [u8; 3], amount: f32) -> [u8; 3] {
     c.map(|v| (f32::from(v) + (255.0 - f32::from(v)) * amount).round() as u8)
 }
 
 /// Soldan sağa `from` → `to` renk geçişli, yuvarlak uçlu çubuk.
-fn gradient_bar(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, from: [u8; 3], to: [u8; 3]) {
+pub(crate) fn gradient_bar(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, from: [u8; 3], to: [u8; 3]) {
     let r = h as f32 / 2.0;
     for py in 0..h {
         for px in 0..w {
@@ -365,7 +365,7 @@ fn gradient_bar(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, from: [u8; 
 }
 
 /// Yarı saydam daire (ışık halkası).
-fn fill_circle_alpha(img: &mut RgbaImage, cx: i32, cy: i32, r: i32, c: [u8; 3], alpha: f32) {
+pub(crate) fn fill_circle_alpha(img: &mut RgbaImage, cx: i32, cy: i32, r: i32, c: [u8; 3], alpha: f32) {
     for y in (cy - r - 1)..=(cy + r + 1) {
         for x in (cx - r - 1)..=(cx + r + 1) {
             if x < 0 || y < 0 || x as u32 >= img.width() || y as u32 >= img.height() {
@@ -625,7 +625,7 @@ pub(crate) fn fill_round_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u3
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_round_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, r: u32, c: [u8; 3], alpha: f32) {
+pub(crate) fn stroke_round_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, r: u32, c: [u8; 3], alpha: f32) {
     for dy in 0..h {
         for dx in 0..w {
             let (px, py) = (x + dx, y + dy);

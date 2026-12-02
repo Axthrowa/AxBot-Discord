@@ -13,7 +13,10 @@ use image::{Rgba, RgbaImage};
 use imageproc::drawing::{draw_line_segment_mut, draw_text_mut, text_size};
 use serde::{Deserialize, Serialize};
 
-use crate::music::render::{blend, crop_square, fill_circle, fill_round_rect, fit, rgba, BOLD, REGULAR, SEMI};
+use crate::music::render::{
+    blend, crop_square, fill_circle, fill_circle_alpha, fill_round_rect, fit, gradient_bar, lighten, rgba, stroke_round_rect, BOLD,
+    REGULAR, SEMI,
+};
 use crate::rand_util;
 use crate::settings::PluginConfig;
 
@@ -252,65 +255,102 @@ pub struct RankCard {
     pub font: String,
 }
 
+/// Kartların ortak zemini: koyu zemin, `(gx, gy)` çevresinde vurgu renginde yumuşak ışık.
+fn glow_background(w: u32, h: u32, accent: [u8; 3], gx: f32, gy: f32) -> RgbaImage {
+    const BASE: [f32; 3] = [13.0, 14.0, 19.0];
+    RgbaImage::from_fn(w, h, |x, y| {
+        let dx = (x as f32 - gx) / w as f32;
+        let dy = (y as f32 - gy) / h as f32 * 0.45;
+        let near = (1.0 - (dx * dx + dy * dy).sqrt() * 1.5).clamp(0.0, 1.0);
+        // Sağa doğru hafif ikinci ton: düz siyah yerine derinlik.
+        let far = (x as f32 / w as f32) * 0.06;
+        let g = near * near * 0.5 + far;
+        let c = [0, 1, 2].map(|i| (BASE[i] + (f32::from(accent[i]) - BASE[i]) * g).round() as u8);
+        Rgba([c[0], c[1], c[2], 255])
+    })
+}
+
+/// Kişisel arka plan resmi: kartı doldurur ve yazılar okunsun diye koyulaştırılır.
+fn photo_background(backdrop: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let mut img = cover_fit(backdrop, w, h);
+    for px in img.pixels_mut() {
+        blend(px, [10, 11, 15], 0.45);
+        px.0[3] = 255;
+    }
+    img
+}
+
+/// Cam görünümlü panel: yarı saydam dolgu + ince açık kenar.
+fn glass_panel(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, photo: bool) {
+    if photo {
+        fill_round_rect(img, x, y, w, h, 28, [16, 17, 22], 0.62);
+    }
+    fill_round_rect(img, x, y, w, h, 28, [255, 255, 255], 0.045);
+    stroke_round_rect(img, x, y, w, h, 28, [255, 255, 255], 0.12);
+}
+
+/// Sağa yaslı hap etiket ("SIRA #1"); sol kenarının x'ini döndürür.
+fn pill(img: &mut RgbaImage, right: i32, y: i32, label: &str, value: &str, accent: [u8; 3], fonts: &FontSet) -> i32 {
+    let (lw, _) = text_size(PxScale::from(20.0), fonts.semi, label);
+    let (vw, _) = text_size(PxScale::from(30.0), fonts.bold, value);
+    let (h, pad, gap) = (50i32, 20i32, 10i32);
+    let w = pad + lw as i32 + gap + vw as i32 + pad;
+    let x = right - w;
+    fill_round_rect(img, x as u32, y as u32, w as u32, h as u32, h as u32 / 2, accent, 0.16);
+    stroke_round_rect(img, x as u32, y as u32, w as u32, h as u32, h as u32 / 2, accent, 0.45);
+    draw_text_mut(img, rgba(lighten(accent, 0.35)), x + pad, y + 15, PxScale::from(20.0), fonts.semi, label);
+    draw_text_mut(img, Rgba([255, 255, 255, 255]), x + pad + lw as i32 + gap, y + 8, PxScale::from(30.0), fonts.bold, value);
+    x
+}
+
 /// Rütbe kartını JPEG olarak çizer.
 pub fn render_rank(card: &RankCard, avatar: Option<&RgbaImage>, backdrop: Option<&RgbaImage>) -> anyhow::Result<Vec<u8>> {
-    let Some(FontSet { bold, semi, regular }) = font_set(&card.font) else {
+    let Some(fonts) = font_set(&card.font) else {
         anyhow::bail!("yazı tipleri yüklenemedi");
     };
+    let FontSet { bold, semi, regular } = fonts;
     let white = Rgba([255, 255, 255, 255]);
-    let grey = Rgba([160, 166, 178, 255]);
-    // Kişisel arka plan varsa kartı doldurur; yazılar okunsun diye üstüne yarı saydam panel gelir.
+    let grey = Rgba([168, 174, 188, 255]);
+    let accent = card.accent;
+    let cy = RANK_H as i32 / 2;
     let mut img = match backdrop {
-        Some(backdrop) => {
-            let mut img = cover_fit(backdrop, RANK_W, RANK_H);
-            for px in img.pixels_mut() {
-                px.0[3] = 255;
-            }
-            img
-        }
-        None => RgbaImage::from_pixel(RANK_W, RANK_H, Rgba([17, 18, 22, 255])),
+        Some(backdrop) => photo_background(backdrop, RANK_W, RANK_H),
+        None => glow_background(RANK_W, RANK_H, accent, 140.0, cy as f32),
     };
-    fill_round_rect(&mut img, 16, 16, RANK_W - 32, RANK_H - 32, 28, [30, 32, 40], if backdrop.is_some() { 0.74 } else { 1.0 });
+    glass_panel(&mut img, 16, 16, RANK_W - 32, RANK_H - 32, backdrop.is_some());
 
-    draw_avatar(&mut img, avatar, 140, RANK_H as i32 / 2, 86, card.accent);
+    // Avatar: vurgu renginde hale + halka.
+    fill_circle_alpha(&mut img, 140, cy, 110, accent, 0.14);
+    fill_circle_alpha(&mut img, 140, cy, 99, accent, 0.18);
+    draw_avatar(&mut img, avatar, 140, cy, 86, accent);
 
     let text_x = 264;
-    let right = RANK_W as i32 - 52;
-    // Sağ üst: SIRA ve SEVİYE.
-    let level = card.level.to_string();
-    let (lw, _) = text_size(PxScale::from(64.0), bold, &level);
-    draw_text_mut(&mut img, rgba(card.accent), right - lw as i32, 44, PxScale::from(64.0), bold, &level);
-    let (llw, _) = text_size(PxScale::from(26.0), semi, "SEVİYE");
-    let level_label_x = right - lw as i32 - 12 - llw as i32;
-    draw_text_mut(&mut img, rgba(card.accent), level_label_x, 76, PxScale::from(26.0), semi, "SEVİYE");
-
+    let right = RANK_W as i32 - 48;
+    // Sağ üst: SEVİYE ve SIRA etiketleri.
+    let level_x = pill(&mut img, right, 40, "SEVİYE", &card.level.to_string(), accent, &fonts);
     let rank = card.rank.map_or_else(|| "—".to_owned(), |r| format!("#{r}"));
-    let (rw, _) = text_size(PxScale::from(64.0), bold, &rank);
-    let rank_x = level_label_x - 28 - rw as i32;
-    draw_text_mut(&mut img, white, rank_x, 44, PxScale::from(64.0), bold, &rank);
-    let (rlw, _) = text_size(PxScale::from(26.0), semi, "SIRA");
-    let rank_label_x = rank_x - 12 - rlw as i32;
-    draw_text_mut(&mut img, grey, rank_label_x, 76, PxScale::from(26.0), semi, "SIRA");
+    let rank_x = pill(&mut img, level_x - 12, 40, "SIRA", &rank, accent, &fonts);
 
-    // İsim (sıra yazısına taşmayacak genişlikte) ve XP.
-    let name_w = (rank_label_x - text_x - 24).max(120) as u32;
-    let name = fit(&card.name, semi, 44.0, name_w.min(RANK_W - text_x as u32 - 60));
-    draw_text_mut(&mut img, white, text_x, 132, PxScale::from(44.0), semi, &name);
-    let xp = format!("{} / {} XP", compact(card.current), compact(card.needed));
-    let (xw, _) = text_size(PxScale::from(28.0), regular, &xp);
-    draw_text_mut(&mut img, grey, right - xw as i32, 146, PxScale::from(28.0), regular, &xp);
-
-    // İlerleme çubuğu.
-    let (bar_x, bar_y, bar_h) = (text_x as u32, 198, 36);
-    let bar_w = right as u32 - bar_x;
-    fill_round_rect(&mut img, bar_x, bar_y, bar_w, bar_h, bar_h / 2, [58, 62, 74], 1.0);
-    let ratio = if card.needed == 0 { 0.0 } else { (card.current as f32 / card.needed as f32).clamp(0.0, 1.0) };
-    let filled = ((bar_w as f32 * ratio) as u32).max(if card.current > 0 { bar_h } else { 0 });
-    if filled > 0 {
-        fill_round_rect(&mut img, bar_x, bar_y, filled.min(bar_w), bar_h, bar_h / 2, card.accent, 1.0);
-    }
+    // İsim (etiketlere taşmadan) ve toplam XP.
+    let name_w = (rank_x - text_x - 20).max(120) as u32;
+    let name = fit(&card.name, bold, 44.0, name_w);
+    draw_text_mut(&mut img, white, text_x, 44, PxScale::from(44.0), bold, &name);
     let total = format!("Toplam {} XP", compact(card.total));
-    draw_text_mut(&mut img, Rgba([110, 116, 128, 255]), text_x, 100, PxScale::from(22.0), regular, &total);
+    draw_text_mut(&mut img, grey, text_x, 100, PxScale::from(24.0), regular, &total);
+
+    // İlerleme: üstte "İLERLEME" ve "x / y XP · %z", altta geçişli çubuk.
+    let ratio = if card.needed == 0 { 0.0 } else { (card.current as f32 / card.needed as f32).clamp(0.0, 1.0) };
+    let (bar_x, bar_y, bar_h) = (text_x, 190, 32);
+    let bar_w = right - bar_x;
+    draw_text_mut(&mut img, rgba(lighten(accent, 0.35)), text_x, 152, PxScale::from(20.0), semi, "İLERLEME");
+    let xp = format!("{} / {} XP  ·  %{}", compact(card.current), compact(card.needed), (ratio * 100.0).round() as u32);
+    let (xw, _) = text_size(PxScale::from(24.0), semi, &xp);
+    draw_text_mut(&mut img, white, right - xw as i32, 149, PxScale::from(24.0), semi, &xp);
+    fill_round_rect(&mut img, bar_x as u32, bar_y as u32, bar_w as u32, bar_h as u32, bar_h as u32 / 2, [255, 255, 255], 0.08);
+    let filled = ((bar_w as f32 * ratio) as i32).max(if card.current > 0 { bar_h } else { 0 });
+    if filled > 0 {
+        gradient_bar(&mut img, bar_x, bar_y, filled.min(bar_w), bar_h, accent, lighten(accent, 0.4));
+    }
     encode_jpeg(img)
 }
 
@@ -331,27 +371,34 @@ pub fn render_chart(card: &ChartCard) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("yazı tipleri yüklenemedi");
     };
     let white = Rgba([255, 255, 255, 255]);
-    let grey = Rgba([160, 166, 178, 255]);
-    let mut img = RgbaImage::from_pixel(CHART_W, CHART_H, Rgba([17, 18, 22, 255]));
-    fill_round_rect(&mut img, 16, 16, CHART_W - 32, CHART_H - 32, 28, [30, 32, 40], 1.0);
+    let grey = Rgba([168, 174, 188, 255]);
+    let accent = card.accent;
+    let mut img = glow_background(CHART_W, CHART_H, accent, 120.0, 40.0);
+    glass_panel(&mut img, 16, 16, CHART_W - 32, CHART_H - 32, false);
     draw_text_mut(&mut img, white, 48, 36, PxScale::from(40.0), bold, &fit(&card.title, bold, 40.0, CHART_W - 96));
     draw_text_mut(&mut img, grey, 48, 86, PxScale::from(24.0), regular, &fit(&card.subtitle, regular, 24.0, CHART_W - 96));
 
     let col_w = (CHART_W - 96 - 32) / 2;
     for (i, (label, rows)) in [("SANATÇILAR", &card.artists), ("ŞARKILAR", &card.tracks)].into_iter().enumerate() {
         let x = 48 + i as u32 * (col_w + 32);
-        draw_text_mut(&mut img, rgba(card.accent), x as i32, 136, PxScale::from(24.0), semi, label);
+        draw_text_mut(&mut img, rgba(lighten(accent, 0.3)), x as i32, 136, PxScale::from(22.0), semi, label);
         let max = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
         for (row, (name, count)) in rows.iter().take(5).enumerate() {
             let y = 176 + row as u32 * 62;
-            fill_round_rect(&mut img, x, y, col_w, 50, 12, [42, 45, 56], 1.0);
-            let filled = ((col_w as f32 * *count as f32 / max as f32) as u32).clamp(24, col_w);
-            fill_round_rect(&mut img, x, y, filled, 50, 12, card.accent, 0.45);
+            fill_round_rect(&mut img, x, y, col_w, 50, 25, [255, 255, 255], 0.06);
+            let filled = ((col_w as f32 * *count as f32 / max as f32) as u32).clamp(50, col_w);
+            // İlk sıra tam renk, sonrakiler giderek soluk.
+            let fade = 0.35 + 0.65 * (1.0 - row as f32 / 5.0);
+            let mut from = [0u8; 3];
+            for (c, (a, b)) in from.iter_mut().zip(accent.iter().zip([22u8, 23, 30])) {
+                *c = (f32::from(*a) * fade + f32::from(b) * (1.0 - fade)).round() as u8;
+            }
+            gradient_bar(&mut img, x as i32, y as i32, filled as i32, 50, from, lighten(from, 0.25));
             let n = compact(*count as u64);
             let (nw, _) = text_size(PxScale::from(24.0), semi, &n);
-            draw_text_mut(&mut img, white, (x + col_w) as i32 - 14 - nw as i32, y as i32 + 12, PxScale::from(24.0), semi, &n);
-            let text = fit(&format!("{}. {name}", row + 1), regular, 24.0, col_w - nw - 44);
-            draw_text_mut(&mut img, white, x as i32 + 14, y as i32 + 12, PxScale::from(24.0), regular, &text);
+            draw_text_mut(&mut img, white, (x + col_w) as i32 - 20 - nw as i32, y as i32 + 12, PxScale::from(24.0), semi, &n);
+            let text = fit(&format!("{}. {name}", row + 1), regular, 24.0, col_w - nw - 54);
+            draw_text_mut(&mut img, white, x as i32 + 20, y as i32 + 12, PxScale::from(24.0), regular, &text);
         }
         if rows.is_empty() {
             draw_text_mut(&mut img, grey, x as i32, 186, PxScale::from(24.0), regular, "Kayıt yok");
@@ -513,6 +560,9 @@ mod tests {
                 std::fs::write(dir.join(format!("yazi-{key}.jpg")), render_welcome(&styled, Some(&avatar), None)?)?;
             }
             std::fs::write(dir.join("captcha.jpg"), render_captcha("AB7KX")?)?;
+            let rows = |names: &[&str]| names.iter().enumerate().map(|(i, n)| ((*n).to_owned(), 40 - i as i64 * 7)).collect();
+            let chart = ChartCard { title: "Haftalık müzik grafiği".to_owned(), subtitle: "Son 7 gün · 128 dinleme".to_owned(), artists: rows(&["Sezen Aksu", "Tarkan", "Duman", "Mor ve Ötesi", "Athena"]), tracks: rows(&["Gidiyorum", "Kuzu Kuzu", "Bu Akşam", "Bir Derdim Var", "Yalan"]), accent: [88, 101, 242] };
+            std::fs::write(dir.join("grafik.jpg"), render_chart(&chart)?)?;
         }
         Ok(())
     }

@@ -331,7 +331,7 @@ pub fn section(title: &str, body: String) -> String {
 /// Onay kutusu (`value="1"`).
 pub fn checkbox(name: &str, checked: bool, label: &str) -> String {
     format!(
-        "<label class=\"check\"><input type=\"checkbox\" name=\"{name}\" value=\"1\"{}> {}</label>",
+        "<label class=\"check\"><input type=\"checkbox\" role=\"switch\" name=\"{name}\" value=\"1\"{}> {}</label>",
         if checked { " checked" } else { "" },
         escape(label)
     )

@@ -84,6 +84,7 @@ pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options
             "Müzik Ayarları",
             checkbox("always_on", settings.always_on, "7/24 modu: kanal boşalsa da sıra bitse de ses kanalından ayrılma")
                 + &checkbox("autoplay", settings.autoplay, "Otomatik çalma: sıra bitince benzer şarkılarla devam et")
+                + &checkbox("track_notices", settings.track_notices, "Şarkı değişince kanala yeni \"Şimdi çalıyor\" kartı gönder (kapalıysa mevcut kart sessizce güncellenir)")
                 + &field(
                     "DJ rolü",
                     &Options::select("dj_role", &options.all_roles, "@ ", settings.dj_role, "— Herkes yönetebilir —"),
@@ -128,6 +129,7 @@ pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let settings = MusicSettings {
         always_on: input.checked("always_on"),
         autoplay: input.checked("autoplay"),
+        track_notices: input.checked("track_notices"),
         dj_role,
         idle_disconnect_secs,
         max_session_mins,
