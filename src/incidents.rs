@@ -2,20 +2,16 @@
 //! Panik modu bunları kanal kilidiyle birlikte açar; `/koruma baskın-bitir` ve kilit açma kapatır.
 //! Ayrıca Discord'un kendi baskın / DM spam tespiti (`incidents_data`) GUILD_UPDATE ile gelince olay kanalına bildirilir.
 //!
-//! serenity 0.12'de bu uç nokta yok: `PUT /guilds/{id}/incident-actions` ham istekle gönderilir. Discord en fazla
-//! 24 saat ileriye izin verir. Gövde iki alanı birden yazar; değiştirilmeyen alan önbellekteki değeriyle korunur.
+//! `PUT /guilds/{id}/incident-actions` serenity'nin `EditGuildIncidentActions` kurucusuyla gönderilir. Discord en fazla
+//! 24 saat ileriye izin verir. İstek iki alanı birden yazar; değiştirilmeyen alan önbellekteki değeriyle korunur.
 
-use std::time::Duration;
-
-use poise::serenity_prelude::{self as serenity, GuildId, IncidentsData, Timestamp};
-use serde_json::json;
+use poise::serenity_prelude::{self as serenity, EditGuildIncidentActions, GuildId, IncidentsData, Timestamp};
 use tracing::{info, warn};
 
 use crate::data::Data;
 
 /// Discord'un izin verdiği en uzun süre.
 pub const MAX_SECS: i64 = 24 * 3600;
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bir eylemin yeni hâli: dokunma, şu ana kadar durdur ya da kaldır.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,16 +21,16 @@ pub enum Change {
     Clear,
 }
 
-/// Önbellekteki geçerli değer ve istenen değişiklikten gönderilecek ISO 8601 değeri (`None` = kapalı).
-fn resolve(current: Option<Timestamp>, change: Change, now: i64) -> Option<String> {
+/// Önbellekteki geçerli değer ve istenen değişiklikten gönderilecek bitiş zamanı (`None` = kapalı).
+fn resolve(current: Option<Timestamp>, change: Change, now: i64) -> Option<Timestamp> {
     match change {
-        Change::Keep => current.filter(|t| t.unix_timestamp() > now).map(|t| t.to_string()),
+        Change::Keep => current.filter(|t| t.unix_timestamp() > now),
         Change::Clear => None,
         Change::PauseFor(secs) => {
             let until = now + secs.clamp(60, MAX_SECS);
             // Zaten daha uzun süre durdurulmuşsa kısaltma.
             let until = current.map_or(until, |t| t.unix_timestamp().max(until));
-            Timestamp::from_unix_timestamp(until).ok().map(|t| t.to_string())
+            Timestamp::from_unix_timestamp(until).ok()
         }
     }
 }
@@ -44,35 +40,26 @@ fn current(ctx: &serenity::Context, guild_id: GuildId) -> Option<IncidentsData> 
 }
 
 /// Davetleri ve/veya özel mesajları durdurur ya da açar. `MANAGE_GUILD` izni gerekir.
-pub async fn apply(ctx: &serenity::Context, data: &Data, guild_id: GuildId, invites: Change, dms: Change) -> anyhow::Result<()> {
+pub async fn apply(ctx: &serenity::Context, guild_id: GuildId, invites: Change, dms: Change) -> anyhow::Result<()> {
     let now = Timestamp::now().unix_timestamp();
     let cur = current(ctx, guild_id);
-    let body = json!({
-        "invites_disabled_until": resolve(cur.and_then(|c| c.invites_disabled_until), invites, now),
-        "dms_disabled_until": resolve(cur.and_then(|c| c.dms_disabled_until), dms, now),
-    });
-    let token = ctx.http.token();
-    let auth = if token.starts_with("Bot ") { token.to_owned() } else { format!("Bot {token}") };
-    let response = data
-        .http_client
-        .put(format!("https://discord.com/api/v10/guilds/{guild_id}/incident-actions"))
-        .header("Authorization", auth)
-        .header("X-Audit-Log-Reason", "AxBot koruma")
-        .json(&body)
-        .timeout(TIMEOUT)
-        .send()
-        .await?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("Discord olay eylemi reddedildi ({status}): {}", text.chars().take(200).collect::<String>());
+    let invites = resolve(cur.and_then(|c| c.invites_disabled_until), invites, now);
+    let dms = resolve(cur.and_then(|c| c.dms_disabled_until), dms, now);
+    // Kurucuda boş bırakılan alan `null` gider, yani o eylem kaldırılır.
+    let mut builder = EditGuildIncidentActions::new();
+    if let Some(until) = invites {
+        builder = builder.invites_disabled_until(until);
     }
-    info!(guild = %guild_id, %body, "Olay eylemleri güncellendi");
+    if let Some(until) = dms {
+        builder = builder.dms_disabled_until(until);
+    }
+    guild_id.edit_guild_incident_actions(&ctx.http, guild_id, builder).await?;
+    info!(guild = %guild_id, ?invites, ?dms, "Olay eylemleri güncellendi");
     Ok(())
 }
 
 /// Panik bitince ya da kilit açılınca: botun açtığı durdurmaları kaldırır. Hata loglanır, akışı durdurmaz.
-pub async fn clear(ctx: &serenity::Context, data: &Data, guild_id: GuildId) -> bool {
+pub async fn clear(ctx: &serenity::Context, guild_id: GuildId) -> bool {
     let active = current(ctx, guild_id).is_some_and(|c| {
         let now = Timestamp::now().unix_timestamp();
         [c.invites_disabled_until, c.dms_disabled_until].iter().flatten().any(|t| t.unix_timestamp() > now)
@@ -80,7 +67,7 @@ pub async fn clear(ctx: &serenity::Context, data: &Data, guild_id: GuildId) -> b
     if !active {
         return false;
     }
-    match apply(ctx, data, guild_id, Change::Clear, Change::Clear).await {
+    match apply(ctx, guild_id, Change::Clear, Change::Clear).await {
         Ok(()) => true,
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "Davet / DM durdurması kaldırılamadı");
@@ -144,15 +131,15 @@ mod tests {
         let now = 1_800_000_000;
         let later = Timestamp::from_unix_timestamp(now + 7200)?;
         let past = Timestamp::from_unix_timestamp(now - 10)?;
-        assert_eq!(resolve(Some(later), Change::Keep, now), Some(later.to_string()));
+        assert_eq!(resolve(Some(later), Change::Keep, now), Some(later));
         assert_eq!(resolve(Some(past), Change::Keep, now), None);
         assert_eq!(resolve(None, Change::Keep, now), None);
         assert_eq!(resolve(Some(later), Change::Clear, now), None);
         // 10 dk istenir ama zaten 2 saat durdurulmuş: kısaltılmaz.
-        assert_eq!(resolve(Some(later), Change::PauseFor(600), now), Some(later.to_string()));
+        assert_eq!(resolve(Some(later), Change::PauseFor(600), now), Some(later));
         // 24 saatten uzun istek 24 saate indirilir.
         let max = Timestamp::from_unix_timestamp(now + MAX_SECS)?;
-        assert_eq!(resolve(None, Change::PauseFor(10 * MAX_SECS), now), Some(max.to_string()));
+        assert_eq!(resolve(None, Change::PauseFor(10 * MAX_SECS), now), Some(max));
         Ok(())
     }
 
@@ -160,7 +147,7 @@ mod tests {
     fn only_new_detections_are_reported() -> Result<(), Box<dyn std::error::Error>> {
         let at = Timestamp::from_unix_timestamp(1_800_000_000)?;
         let raid = |t: Option<Timestamp>| -> Result<IncidentsData, serde_json::Error> {
-            serde_json::from_value(json!({ "invites_disabled_until": null, "dms_disabled_until": null, "raid_detected_at": t }))
+            serde_json::from_value(serde_json::json!({ "invites_disabled_until": null, "dms_disabled_until": null, "raid_detected_at": t }))
         };
         assert_eq!(detected(None, &raid(Some(at))?)[0].1, Some(at));
         assert_eq!(detected(Some(&raid(Some(at))?), &raid(Some(at))?)[0].1, None);

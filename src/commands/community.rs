@@ -334,7 +334,7 @@ async fn koruma_baskin(
 async fn koruma_baskin_bitir(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let ended = members::end_raid_mode(&ctx.data().redis, guild_id).await?;
-    let resumed = crate::incidents::clear(ctx.serenity_context(), ctx.data(), guild_id).await;
+    let resumed = crate::incidents::clear(ctx.serenity_context(), guild_id).await;
     let text = match (ended, resumed) {
         (true, true) => "✅ Baskın modu kapatıldı; yeni hesaplar tekrar katılabilir. Davetler ve özel mesajlar yeniden açıldı.",
         (true, false) => "✅ Baskın modu kapatıldı; yeni hesaplar tekrar katılabilir.",
@@ -397,7 +397,7 @@ Açmak için: `/koruma kilit durum:Kilidi aç`");
             ctx.defer().await?;
             let (done, failed) = crate::lockdown::unlock_all(serenity_ctx, &data.redis, guild_id).await?;
             let mut text = format!("🔓 **Sunucu kilidi açıldı** — {done} kanal eski hâline döndü.");
-            if crate::incidents::clear(serenity_ctx, data, guild_id).await {
+            if crate::incidents::clear(serenity_ctx, guild_id).await {
                 text.push_str("\nDavetler ve özel mesajlar yeniden açıldı.");
             }
             if failed > 0 {
