@@ -129,9 +129,14 @@ async fn undo(boost: Boost, guild_id: GuildId, redis: Option<ConnectionManager>)
 impl Shared {
     /// Arka planda kanalı yükseltir ve kodlayıcıyı kanalın bit hızına ayarlar (katılma beklemesin).
     pub(crate) fn boost_bitrate_later(this: &Arc<Self>, http: &Arc<Http>, guild_id: GuildId, channel_id: ChannelId, call: Arc<tokio::sync::Mutex<songbird::Call>>) {
+        // Sürmekte olan yükseltme aynı sunucunun tek `Call`'ını zaten ayarlayacak.
+        if !this.boosting.insert(guild_id) {
+            return;
+        }
         let (this, http) = (Arc::clone(this), Arc::clone(http));
         tokio::spawn(async move {
             let bitrate = this.boost_bitrate(&http, guild_id, channel_id).await;
+            this.boosting.remove(&guild_id);
             // Bu arada ayrıldıysa kanal yükseltilmiş kalmasın.
             if this.songbird.get(guild_id).is_none() {
                 this.restore_bitrate(guild_id).await;
