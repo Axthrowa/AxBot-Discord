@@ -168,6 +168,8 @@ pub struct Shared {
     pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
     /// Bit hızı yükseltilen ses kanalı (ayrılınca eski değerine döner).
     boosted: DashMap<GuildId, bitrate::Boost>,
+    /// Bit hızı yükseltmesi sürmekte olan sunucular (aynı anda iki katılım çağrısı iki kez yükseltmesin).
+    boosting: dashmap::DashSet<GuildId>,
     /// Biten şarkılar (en yenisi sonda): "önceki şarkı" butonu.
     played: DashMap<GuildId, VecDeque<TrackInfo>>,
     /// Bitişi geçmişe yazılmayacak parçalar ("önceki"ye dönerken geçilen şarkı).
@@ -367,6 +369,7 @@ impl Music {
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
             boosted: DashMap::new(),
+            boosting: dashmap::DashSet::new(),
             played: DashMap::new(),
             forget_end: dashmap::DashSet::new(),
             autoplayed: dashmap::DashSet::new(),
@@ -401,6 +404,7 @@ impl Music {
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
             boosted: DashMap::new(),
+            boosting: dashmap::DashSet::new(),
             played: DashMap::new(),
             forget_end: dashmap::DashSet::new(),
             autoplayed: dashmap::DashSet::new(),
