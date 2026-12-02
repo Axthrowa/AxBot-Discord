@@ -103,7 +103,7 @@ async fn handle_inner(
                     roles,
                     content: &msg.content,
                     is_edit: false,
-                    media: media_of(&msg.attachments),
+                    media: media_of(&msg.attachments, &msg.embeds),
                 },
             )
             .await?;
@@ -167,10 +167,15 @@ async fn handle_inner(
             if let Some(guild_id) = update.guild_id {
                 eventlog::message_edited(ctx, data, guild_id, update).await;
             }
-            let (Some(guild_id), Some(author), Some(content)) =
-                (update.guild_id, &update.author, &update.content)
-            else {
+            let (Some(guild_id), Some(author)) = (update.guild_id, &update.author) else {
                 return Ok(());
+            };
+            let media = media_of(update.attachments.as_deref().unwrap_or_default(), update.embeds.as_deref().unwrap_or_default());
+            // Discord'un içerik taraması bayrakları sonradan, içeriksiz bir güncellemeyle gelebilir.
+            let content = match update.content.as_deref() {
+                Some(content) => content,
+                None if media.scan != 0 => "",
+                None => return Ok(()),
             };
             let roles = update
                 .member
@@ -189,7 +194,7 @@ async fn handle_inner(
                     roles,
                     content,
                     is_edit: true,
-                    media: media_of(update.attachments.as_deref().unwrap_or_default()),
+                    media,
                 },
             )
             .await?;
@@ -480,6 +485,7 @@ async fn handle_inner(
             if let Some(before) = old_data_if_available.as_ref().filter(|g| g.vanity_url_code != new_data.vanity_url_code) {
                 crate::antinuke::on_vanity(ctx, data, new_data.id, before.vanity_url_code.as_deref(), new_data.vanity_url_code.as_deref()).await;
             }
+            crate::incidents::on_guild_update(ctx, data, new_data.id, old_data_if_available.as_ref().and_then(|g| g.incidents_data), new_data.incidents_data).await;
         }
         serenity::FullEvent::GuildEmojisUpdate { guild_id, current_state } => {
             eventlog::emojis_updated(ctx, data, *guild_id, current_state.len()).await;
@@ -504,10 +510,15 @@ async fn run_in_thread(ctx: &serenity::Context, data: &Data, event: automations:
 }
 
 /// Eklerin tür özeti (kısıtlı kanal denetimi için).
-fn media_of(attachments: &[serenity::Attachment]) -> crate::automod::rules::Media {
+fn media_of(attachments: &[serenity::Attachment], embeds: &[serenity::Embed]) -> crate::automod::rules::Media {
+    use crate::automod::rules::scan;
     let mut media = crate::automod::rules::Media::default();
     for attachment in attachments {
         media.add(attachment.content_type.as_deref(), &attachment.filename);
+        media.scan |= attachment.flags & scan::ANY;
+    }
+    for embed in embeds {
+        media.scan |= embed.flags & scan::ANY;
     }
     media
 }

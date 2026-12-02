@@ -98,6 +98,10 @@ dotenvy = "0.15"
 
 # Sadece testte: müzik kartı ikonlarını (assets/icons/src/*.svg, Lucide, ISC) PNG'ye çevirmek için
 # (`cargo test render_icon_pngs -- --ignored`). Bota girmez.
+# serenity 0.12.5'in yamalı kopyası (vendor/serenity/AXBOT-YAMA.md): ek ve embed bayrakları (içerik tarama).
+[patch.crates-io]
+serenity = { path = "vendor/serenity" }
+
 [dev-dependencies]
 resvg = "0.48"
 

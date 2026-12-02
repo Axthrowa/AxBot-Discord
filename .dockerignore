@@ -12,3 +12,5 @@ dist
 deploy
 tools
 *.md
+# Yamalı serenity'nin Cargo.toml'u README.md'yi gösterir.
+!vendor/**/*.md
