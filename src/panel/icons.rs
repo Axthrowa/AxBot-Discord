@@ -26,6 +26,8 @@ pub fn module(slug: &str) -> &'static str {
         "yikim-korumasi" => "shield-ban",
         "giris-kapisi" => "key-round",
         "dogrulama" => "badge-check",
+        "uye-kayit" => "clipboard-list",
+        "sunucu-etiketi" => "tag",
         "kayitlar" => "scroll-text",
         "karsilama" => "hand",
         "tepki-rol" => "list-checks",

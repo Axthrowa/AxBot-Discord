@@ -115,6 +115,9 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         return Ok(());
     }
 
+    // Üye kaydı açıksa kayıtsız rolü ve kayıt kanalına karşılama.
+    crate::registration::on_join(ctx, data, member).await;
+
     let welcome = welcome_settings(data, guild_id).await;
 
     // 4) Otomatik rol ve ek roller.

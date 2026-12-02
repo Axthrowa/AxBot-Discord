@@ -74,14 +74,25 @@ C | kartım profil | profile | Shows a member's profile: level card, balance, re
 P | kartım profil | kullanıcı | user | Member to show (empty = you)
 C | kartım rep | rep | Gives a member a reputation point (once a day).
 P | kartım rep | kullanıcı | user | Member to give reputation to
-C | üye-notu | member-note | Staff notes about members (members don't see them; not a punishment).
-C | üye-notu ekle | add | Adds a note to a member.
-P | üye-notu ekle | kullanıcı | user | Member to add a note to
-P | üye-notu ekle | not | note | Note
-C | üye-notu liste | list | Shows a member's notes.
-P | üye-notu liste | kullanıcı | user | Member whose notes to show
-C | üye-notu sil | delete | Deletes a note.
-P | üye-notu sil | numara | number | Note number (from the note list)
+C | üye | member | Member registration and staff notes about members.
+C | üye kaydet | register | Registers a member: sets the nickname, removes the unregistered role and gives a registration role.
+P | üye kaydet | üye | member | Member to register
+P | üye kaydet | isim | name | Member's name
+P | üye kaydet | rol | role | Registration role to give (must be set in the panel; optional if there is only one)
+P | üye kaydet | yaş | age | Member's age (needed if the name format or an age limit uses it)
+C | üye kayıt-bilgi | registration-info | Shows a member's registration history: who registered them, when, and old names.
+P | üye kayıt-bilgi | üye | member | Member whose history to show
+C | üye kayıt-sayısı | registration-count | Registration counts per staff member (total and last 7 days).
+P | üye kayıt-sayısı | yetkili | staff | Only this staff member (leave empty for the ranking)
+C | üye kayıtsız | unregister | Undoes a registration: takes the roles, gives the unregistered role back, clears the nickname.
+P | üye kayıtsız | üye | member | Member to unregister
+C | üye not-ekle | add-note | Adds a note to a member.
+P | üye not-ekle | kullanıcı | user | Member to add a note to
+P | üye not-ekle | not | note | Note
+C | üye not-liste | notes | Shows a member's notes.
+P | üye not-liste | kullanıcı | user | Member whose notes to show
+C | üye not-sil | delete-note | Deletes a note.
+P | üye not-sil | numara | number | Note number (from the note list)
 C | etkinlik | event | Plan an event: members tell with buttons whether they will join.
 C | etkinlik oluştur | create | Posts an event announcement in this channel.
 P | etkinlik oluştur | başlık | title | Event name
@@ -408,6 +419,7 @@ C | rol süreli-al | remove-temp | Takes a temporary role back right away.
 P | rol süreli-al | üye | member | Member
 P | rol süreli-al | rol | role | Role to take back
 C | rol süreliler | temp-list | Lists pending temporary roles.
+C | rol etiket-durumu | tag-status | How many members wear the server tag and have the tag role.
 C | rol toplu | bulk | Gives or removes a role for many members at once (e.g. autorole for old members).
 P | rol toplu | işlem | action | Give or remove the role?
 K | rol toplu | işlem | Ver | Give
@@ -706,6 +718,12 @@ P | mod uyarı-cezası ekle | pencere | window | Count only warnings within this
 C | mod uyarı-cezası sil | remove | Removes a warning threshold punishment.
 P | mod uyarı-cezası sil | uyarı_sayısı | warnings | Warning count whose punishment to remove
 C | mod uyarı-cezası liste | list | Lists the warning punishments.
+C | mod ses-çek | voice-pull | Moves a member to your voice channel. By default the member confirms with a button first.
+P | mod ses-çek | üye | member | Member to pull into your channel (must be in voice)
+P | mod ses-çek | onaysız | no-confirm | Move without asking the member (default: no, the member confirms first)
+C | mod bağlantı-kes | disconnect | Disconnects a member from voice.
+P | mod bağlantı-kes | üye | member | Member to remove from voice
+C | mod ses-yetkilileri | voice-staff | Lists staff members in voice channels, by channel.
 C | mod log-kanalı | log-channel | Sets a log channel: moderation records or server events (empty = off).
 P | mod log-kanalı | kanal | channel | Log channel (empty = this log type off)
 P | mod log-kanalı | tür | type | Which logs (default: Moderation)

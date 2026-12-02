@@ -161,7 +161,7 @@ Super Mario ya da hepsi karışık (panelde birden fazlası seçilebilir)\n\
         emoji: "🛡️",
         admin: true,
         body: "**Cezalar:** `/mod uyar` · `/mod sustur süre:10dk` · `/mod susturmayı-kaldır` · `/mod at` · `/mod yasakla süre:1g` (süresiz de olur) · `/mod yasağı-kaldır`\n\
-**Kayıtlar:** `/mod uyarılar` · `/mod uyarı-sil vaka:…` · `/mod uyarıları-sıfırla` · `/sicil` (tüm geçmiş) · `/üye-notu ekle/liste/sil`\n\
+**Kayıtlar:** `/mod uyarılar` · `/mod uyarı-sil vaka:…` · `/mod uyarıları-sıfırla` · `/sicil` (tüm geçmiş) · `/üye not-ekle/not-liste/not-sil`\n\
 **Mesaj arama:** `/mod ara kelime:… üye:… kanal:… içerik:Bağlantı` — sunucu mesajlarında arar (yalnızca sana görünür)\n\
 **Otomatik ceza:** `/mod uyarı-cezası ekle uyarı_sayısı:3 ceza:Sustur pencere:1sa` — eşiğe ulaşan otomatik cezalandırılır\n\
 **Kanal:** `/kanal temizle miktar:50` (üye/bot/bağlantı filtresi) · `/kanal yavaşmod` · `/kanal kilitle` · `/kanal kilidi-aç`\n\n\
