@@ -696,7 +696,14 @@ async fn invite_extra(state: &WebState, guild_id: GuildId) -> anyhow::Result<Str
         }
         list.push_str("</table>");
     }
-    let out = section("Davet sıralaması", list)
+    let out = section(
+        "Rol veren davet",
+        format!(
+            "<p class=\"note\">Discord'un kendi özelliği: davetle girene seçilen rolleri Discord verir (hangi davetin kullanıldığını \
+             bulmaya gerek yok). Süre, kullanım sınırı ve isteğe bağlı hedef kullanıcılar seçilebilir.</p>\
+             <p><a class=\"btn\" href=\"/panel/sunucu/{guild_id}/davet-olustur\">Rol veren davet oluştur</a></p>"
+        ),
+    ) + &section("Davet sıralaması", list)
         + &section(
             "Nasıl çalışır",
             "<p class=\"note\">Botun 'Sunucuyu Yönet' izni olmalı. Sunucudan ayrılanlar, belirlenen süreden hızlı çıkanlar ve yeni açılmış sahte hesaplar sayılmaz. \

@@ -281,6 +281,68 @@ pub async fn leaderboard(db: &PgPool, guild_id: GuildId, limit: i64) -> anyhow::
         .collect())
 }
 
+// ===================== Rol veren davet =====================
+
+/// Bir davete en fazla bu kadar hedef kullanıcı yazılabilir (Discord sınırı 1000; panelde elle yazılır).
+pub const MAX_INVITE_TARGETS: usize = 100;
+/// Discord'un davet süresi üst sınırı (7 gün); 0 = süresiz.
+pub const MAX_INVITE_AGE: u32 = 604_800;
+
+/// Discord'un yerel "davetle rol" özelliğiyle oluşturulacak davet: girene rolleri Discord verir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleInvite {
+    pub roles: Vec<u64>,
+    /// Saniye; 0 = süresiz.
+    pub max_age: u32,
+    /// 0 = sınırsız; en fazla 100.
+    pub max_uses: u8,
+    /// Boş değilse davet yalnızca bu kullanıcılar için geçerlidir.
+    pub targets: Vec<u64>,
+}
+
+impl RoleInvite {
+    /// `POST /channels/{id}/invites` gövdesi.
+    pub fn body(&self) -> serde_json::Value {
+        let ids = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>();
+        let mut body = serde_json::json!({
+            "max_age": self.max_age.min(MAX_INVITE_AGE),
+            "max_uses": self.max_uses.min(100),
+            "unique": true,
+            "role_ids": ids(&self.roles),
+        });
+        if !self.targets.is_empty() {
+            body["target_user_ids"] = serde_json::json!(ids(&self.targets));
+        }
+        body
+    }
+}
+
+/// Elle yazılan kullanıcı listesi: kimlikler ya da `<@kimlik>` etiketleri; boşluk, virgül, satır ayırır.
+/// Geçersiz bir parça varsa onu döner (yazım hatası sessizce atlanmasın).
+pub fn parse_targets(text: &str) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for part in text.split(|c: char| c.is_whitespace() || c == ',').filter(|p| !p.is_empty()) {
+        let raw = part.trim_start_matches("<@").trim_start_matches('!').trim_end_matches('>');
+        match raw.parse::<u64>() {
+            Ok(id) if id > 0 => {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            _ => return Err(part.chars().take(40).collect()),
+        }
+    }
+    if out.len() > MAX_INVITE_TARGETS {
+        return Err(format!("en fazla {MAX_INVITE_TARGETS} kullanıcı"));
+    }
+    Ok(out)
+}
+
+/// Daveti oluşturur ve bağlantısını döner.
+pub async fn create_role_invite(http: &serenity::Http, channel: serenity::ChannelId, invite: &RoleInvite, reason: &str) -> anyhow::Result<String> {
+    Ok(http.create_invite(channel, &invite.body(), Some(reason)).await?.url())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +445,22 @@ mod tests {
         let now = map(&[("a", 1)]);
         assert!(find_used(&before, &now).is_none());
         assert!(find_used(&map(&[("a", 1)]), &map(&[("a", 1)])).is_none());
+    }
+
+    #[test]
+    fn role_invite_body_and_targets() -> Result<(), String> {
+        let targets = parse_targets("<@12>, 34\n<@!56> 12")?;
+        assert_eq!(targets, vec![12, 34, 56]);
+        assert!(parse_targets("12 abc").is_err());
+        assert!(parse_targets("").map(|t| t.is_empty())?);
+        let invite = RoleInvite { roles: vec![5], max_age: 999_999, max_uses: 200, targets: Vec::new() };
+        let body = invite.body();
+        assert_eq!(body["max_age"], 604_800);
+        assert_eq!(body["max_uses"], 100);
+        assert_eq!(body["role_ids"], serde_json::json!(["5"]));
+        assert!(body.get("target_user_ids").is_none());
+        let body = RoleInvite { targets, ..invite }.body();
+        assert_eq!(body["target_user_ids"], serde_json::json!(["12", "34", "56"]));
+        Ok(())
     }
 }
