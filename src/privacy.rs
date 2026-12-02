@@ -18,6 +18,8 @@ pub const PURGE_AFTER_DAYS: i64 = 30;
 
 /// Üyenin kişisel verisi (bütün sunucularda). `$1` = kullanıcı kimliği.
 const USER_SQL: &[&str] = &[
+    "DELETE FROM member_registrations WHERE user_id = $1",
+    "UPDATE member_registrations SET staff_id = NULL WHERE staff_id = $1",
     "DELETE FROM animal_catches WHERE user_id = $1",
     "DELETE FROM animal_market WHERE seller_id = $1",
     "DELETE FROM music_listens WHERE user_id = $1",
@@ -50,6 +52,7 @@ const USER_SQL: &[&str] = &[
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
 const GUILD_SQL: &[&str] = &[
+    "DELETE FROM member_registrations WHERE guild_id = $1",
     "DELETE FROM server_daily_stats WHERE guild_id = $1",
     "DELETE FROM channel_daily_stats WHERE guild_id = $1",
     "DELETE FROM member_daily_stats WHERE guild_id = $1",

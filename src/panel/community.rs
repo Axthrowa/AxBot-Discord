@@ -476,6 +476,136 @@ pub async fn reply_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
 
 // ---------------------------------------------------------------- Davet takibi
 
+pub static SERVER_TAG: super::schema::Schema = super::schema::Schema {
+    title: "Sunucu etiketi rolü",
+    fields: &[
+        Field { key: "enabled", label: "Sunucu etiketi rolü açık", hint: "", kind: Kind::Bool },
+        Field {
+            key: "role",
+            label: "Etiket rolü",
+            hint: "Sunucunun etiketini profilinde taşıyan üyeye verilir, etiketi çıkarınca alınır. Botun rolü bu rolün üstünde olmalı.",
+            kind: Kind::Role { give: true },
+        },
+        Field { key: "thanks_channel", label: "Teşekkür kanalı", hint: "Boşsa teşekkür mesajı gönderilmez.", kind: Kind::Channel },
+        Field {
+            key: "thanks_message",
+            label: "Teşekkür mesajı",
+            hint: "<code>{kullanıcı}</code> üyeyi etiketler. Boşsa varsayılan metin.",
+            kind: Kind::Line { max: 300, placeholder: crate::servertag::DEFAULT_THANKS, check: None },
+        },
+        Field { key: "log_channel", label: "Log kanalı", hint: "Takma ve çıkarma kayıtları. Boşsa yazılmaz.", kind: Kind::Channel },
+        Field {
+            key: "scan",
+            label: "Aktif üyeleri arka planda tara",
+            hint: "Etiket bilgisi normalde üye mesaj yazınca okunur. Açıksa son 7 günde aktif üyeler saatte bir Discord'dan sorulur \
+                   (sessiz ama etiketi değiştiren üyeler de yakalanır). İstatistik modülünün üye verisini kullanır.",
+            kind: Kind::Bool,
+        },
+        Field { key: "scan_per_hour", label: "Saatte taranacak üye", hint: "10–1000. Büyük sunucularda düşük tut.", kind: Kind::Number { min: 10, max: 1000 } },
+        Field {
+            key: "",
+            label: "Durumu görmek için: <code>/rol etiket-durumu</code>. Sunucu etiketi Discord'da yalnızca etiket açabilen sunucularda vardır.",
+            hint: "",
+            kind: Kind::Note,
+        },
+    ],
+    store: super::schema::store::<crate::servertag::ServerTagSettings>(),
+    enabled_by: Some("enabled"),
+    extra: None,
+    verify: None,
+};
+
+pub static REGISTRATION: super::schema::Schema = super::schema::Schema {
+    title: "Üye kaydı",
+    fields: &[
+        Field { key: "enabled", label: "Kayıt sistemi açık", hint: "", kind: Kind::Bool },
+        Field {
+            key: "unregistered_role",
+            label: "Kayıtsız rolü",
+            hint: "Sunucuya giren üyeye verilir, kayıtla alınır. Kanalların çoğunu bu role kapatıp yalnızca kayıt kanalını açık bırak.",
+            kind: Kind::Role { give: true },
+        },
+        Field { key: "channel", label: "Kayıt kanalı", hint: "Yeni üye için karşılama ve kayıt butonları buraya gelir.", kind: Kind::Channel },
+        Field {
+            key: "staff_role",
+            label: "Kayıt yetkilisi rolü",
+            hint: "Bu rol kayıt yapabilir. 'Rolleri Yönet' ve 'Kullanıcı Adlarını Yönet' izni olanlar da yapabilir.",
+            kind: Kind::Role { give: false },
+        },
+        Field {
+            key: "roles",
+            label: "Kayıt rolleri",
+            hint: "",
+            kind: Kind::List {
+                item: &[
+                    Field { key: "role", label: "Rol", hint: "", kind: Kind::Role { give: true } },
+                    Field { key: "label", label: "Buton yazısı", hint: "Boşsa rolün adı.", kind: Kind::Line { max: 40, placeholder: "Erkek", check: None } },
+                    Field {
+                        key: "",
+                        label: "Kayıtta verilebilecek roller (ör. Erkek / Kız / Üye). Karşılama mesajında her biri için bir buton çıkar;                                 <code>/üye kaydet</code> yalnızca bu rolleri verir.",
+                        hint: "",
+                        kind: Kind::Note,
+                    },
+                ],
+                max: crate::registration::MAX_ROLES,
+                unique: &["role"],
+                replace: true,
+                empty: "Henüz kayıt rolü yok.",
+                add: "Yeni kayıt rolü",
+            },
+        },
+        Field {
+            key: "name_format",
+            label: "İsim biçimi",
+            hint: "<code>{tag}</code> sembol, <code>{isim}</code> isim, <code>{yaş}</code> yaş. Boşsa <code>{tag} {isim} | {yaş}</code>.                    Biçimde yaş varsa kayıtta yaş sorulur.",
+            kind: Kind::Line { max: 60, placeholder: "{tag} {isim} | {yaş}", check: None },
+        },
+        Field { key: "tag", label: "Sembol", hint: "İsmin başına konur (ör. ★). Boş olabilir.", kind: Kind::Line { max: 8, placeholder: "★", check: None } },
+        Field { key: "min_age", label: "En düşük yaş", hint: "0 = sınır yok.", kind: Kind::Number { min: 0, max: 99 } },
+        Field {
+            key: "self_role",
+            label: "Kendi kendine kayıt rolü",
+            hint: "Doluysa karşılamada <b>Kayıt ol</b> butonu çıkar; üye ismini (ve yaşını) yazıp bu rolü alır, yetkili beklemez.",
+            kind: Kind::Role { give: true },
+        },
+        Field { key: "log_channel", label: "Kayıt log kanalı", hint: "Boşsa olay kayıt kanalına yazılır.", kind: Kind::Channel },
+    ],
+    store: super::schema::store::<crate::registration::RegistrationSettings>(),
+    enabled_by: Some("enabled"),
+    extra: Some(|state, guild_id, _| Box::pin(registration_extra(state, guild_id))),
+    verify: None,
+};
+
+async fn registration_extra(state: &WebState, guild_id: GuildId) -> anyhow::Result<String> {
+    let top = crate::registration::counts(&state.db, guild_id, None, 25).await?;
+    let mut list = String::new();
+    if top.is_empty() {
+        list.push_str("<p class=\"note\">Henüz yetkili kaydı yok.</p>");
+    } else {
+        list.push_str("<table><tr><th>#</th><th>Yetkili</th><th>Toplam</th><th>Son 7 gün</th></tr>");
+        let names: Vec<String> = {
+            let guild = state.cache.guild(guild_id);
+            top.iter()
+                .map(|(staff, _, _)| {
+                    let id = u64::try_from(*staff).ok().filter(|s| *s != 0).map(poise::serenity_prelude::UserId::new);
+                    id.and_then(|id| guild.as_ref().and_then(|g| g.members.get(&id)).map(|m| m.display_name().to_owned()))
+                        .unwrap_or_else(|| format!("Kullanıcı {staff}"))
+                })
+                .collect()
+        };
+        for (i, ((_, total, week), name)) in top.iter().zip(names).enumerate() {
+            let _ = write!(list, "<tr><td>{}</td><td>{}</td><td>{total}</td><td>{week}</td></tr>", i + 1, escape(&name));
+        }
+        list.push_str("</table>");
+    }
+    Ok(section("Kayıt sıralaması", list)
+        + &section(
+            "Komutlar",
+            "<p class=\"note\"><code>/üye kaydet</code>, <code>/üye kayıtsız</code> (geri al), <code>/üye kayıt-bilgi</code> (geçmiş, eski isimler),              <code>/üye kayıt-sayısı</code>. Botun rolü kayıt rollerinin ve üyelerin üstünde olmalı; 'Rolleri Yönet' ve 'Kullanıcı Adlarını Yönet' izni gerekir.              Doğrulama modülüyle birlikte kullanılabilir: kayıtsız rolü girişte, doğrulama rolü doğrulanınca verilir.</p>"
+                .to_owned(),
+        ))
+}
+
 pub static INVITES: super::schema::Schema = super::schema::Schema {
     title: "Sahte Davet ve Hızlı Çıkış Filtresi",
     fields: &[

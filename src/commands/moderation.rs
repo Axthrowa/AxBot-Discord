@@ -792,7 +792,10 @@ pub(super) fn discord_error(e: &serenity::Error) -> String {
         "super::mod_tools::uyarilari_sifirla",
         "super::mod_tools::uyari_cezasi",
         "super::mod_tools::mesaj_ara",
-        "log_kanali"
+        "log_kanali",
+        "super::voice_tools::ses_cek",
+        "super::voice_tools::baglanti_kes",
+        "super::voice_tools::ses_yetkilileri"
     ),
     subcommand_required,
     category = "Moderasyon"
