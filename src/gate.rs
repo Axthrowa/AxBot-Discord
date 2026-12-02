@@ -100,7 +100,7 @@ pub async fn panic(ctx: &serenity::Context, data: &Data, guild_id: GuildId, why:
     if let Err(e) = crate::members::start_raid_mode(&data.redis, guild_id).await {
         warn!(guild = %guild_id, error = %e, "Panik modu: baskın modu açılamadı");
     }
-    let paused = pause_discord(ctx, data, guild_id, &settings).await;
+    let paused = pause_discord(ctx, guild_id, &settings).await;
 
     let now = serenity::Timestamp::now().unix_timestamp();
     let recent: Vec<(serenity::UserId, bool)> = ctx.cache.guild(guild_id).map_or_else(Vec::new, |g| {
@@ -136,7 +136,7 @@ pub async fn panic(ctx: &serenity::Context, data: &Data, guild_id: GuildId, why:
 }
 
 /// Ayara göre davetleri / özel mesajları Discord tarafında baskın modu süresince durdurur; duyuru için kısa metin döner.
-async fn pause_discord(ctx: &serenity::Context, data: &Data, guild_id: GuildId, settings: &GateSettings) -> String {
+async fn pause_discord(ctx: &serenity::Context, guild_id: GuildId, settings: &GateSettings) -> String {
     use crate::incidents::Change;
     if !settings.pause_invites && !settings.pause_dms {
         return String::new();
@@ -148,7 +148,7 @@ async fn pause_discord(ctx: &serenity::Context, data: &Data, guild_id: GuildId, 
         (true, false) => "Davetler",
         _ => "Üyeler arası özel mesajlar",
     };
-    match crate::incidents::apply(ctx, data, guild_id, pick(settings.pause_invites), pick(settings.pause_dms)).await {
+    match crate::incidents::apply(ctx, guild_id, pick(settings.pause_invites), pick(settings.pause_dms)).await {
         Ok(()) => format!("\n{what} Discord tarafında aynı süre durduruldu."),
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "Panik modu: davet / DM durdurulamadı");
