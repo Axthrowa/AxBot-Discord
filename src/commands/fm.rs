@@ -12,8 +12,8 @@ const ACCENT: [u8; 3] = [213, 16, 7];
 /// Müzik istatistiği ve ListenBrainz.
 #[poise::command(
     slash_command,
-    guild_only,
     rename = "fm",
+    install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel",
     subcommands("bagla", "kopar", "kim_dinliyor", "taclar", "haftalik"),
     subcommand_required,
     category = "Müzik"
@@ -23,7 +23,7 @@ pub async fn fm(_ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// ListenBrainz hesabını bağlar; AxBot'ta dinlediğin şarkılar oraya da yazılır.
-#[poise::command(slash_command, guild_only, rename = "bağla", user_cooldown = 5)]
+#[poise::command(slash_command, rename = "bağla", user_cooldown = 5)]
 async fn bagla(
     ctx: Context<'_>,
     #[description = "ListenBrainz kullanıcı token'ın (listenbrainz.org/settings)"]
@@ -45,7 +45,7 @@ async fn bagla(
 }
 
 /// ListenBrainz bağlantısını kaldırır.
-#[poise::command(slash_command, guild_only, rename = "kopar")]
+#[poise::command(slash_command, rename = "kopar")]
 async fn kopar(ctx: Context<'_>) -> Result<(), Error> {
     let text = if listens::unlink(&ctx.data().db, ctx.author().id).await? {
         "✅ ListenBrainz bağlantın kaldırıldı."
@@ -69,7 +69,7 @@ async fn autocomplete_artist(ctx: Context<'_>, partial: &str) -> Vec<serenity::A
 }
 
 /// Bu sunucuda bir sanatçıyı en çok kimin dinlediğini gösterir.
-#[poise::command(slash_command, guild_only, rename = "kim-dinliyor", user_cooldown = 3)]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "kim-dinliyor", user_cooldown = 3)]
 async fn kim_dinliyor(
     ctx: Context<'_>,
     #[rename = "sanatçı"]
@@ -98,7 +98,7 @@ async fn kim_dinliyor(
 }
 
 /// Bir üyenin taçları: bu sunucuda en çok onun dinlediği sanatçılar.
-#[poise::command(slash_command, guild_only, rename = "taçlar", user_cooldown = 3)]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "taçlar", user_cooldown = 3)]
 async fn taclar(ctx: Context<'_>, #[rename = "üye"] #[description = "Kimin taçları (boşsa senin)"] member: Option<serenity::User>) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -119,7 +119,7 @@ async fn taclar(ctx: Context<'_>, #[rename = "üye"] #[description = "Kimin taç
 }
 
 /// Son 7 günün müzik grafiği (resimli).
-#[poise::command(slash_command, guild_only, rename = "haftalık", user_cooldown = 10)]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "haftalık", user_cooldown = 10)]
 async fn haftalik(
     ctx: Context<'_>,
     #[rename = "üye"]

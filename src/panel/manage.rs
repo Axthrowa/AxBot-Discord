@@ -509,7 +509,7 @@ const FORM_NAME_MAX: usize = 45;
 const QUESTION_MAX: usize = 600;
 const FORM_HINT: &str = "Her satıra bir soru (en fazla 10). Öneksiz satır yazılı cevaptır (en fazla 5, her biri 45 karakter). \
      <code>[seç] Soru | A | B</code> tek seçim, <code>[çoklu] Soru | A | B</code> çoklu seçim, <code>[onay] Metin</code> onay kutusu \
-     (seçim ve onay toplam en fazla 4), <code>[dosya] Soru</code> dosya (en fazla 3; başvurudan sonra DM'den istenir).";
+     (seçim ve onay toplam en fazla 4), <code>[dosya] Soru</code> dosya (en fazla 3). <b>En fazla 5 soruluk form tek pencerede açılır</b> \n     (seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.";
 
 pub async fn application_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let forms = applications::forms(&state.db, guild_id).await?;

@@ -163,6 +163,8 @@ pub const BOT_PERMISSIONS: serenity::Permissions = serenity::Permissions::VIEW_C
     // 23 Şubat 2026'dan beri emoji eklemek ve etkinlik açmak ayrı izin; "Yönet" izinleri artık kapsamıyor.
     .union(serenity::Permissions::CREATE_GUILD_EXPRESSIONS)
     .union(serenity::Permissions::CREATE_EVENTS)
+    // Müzik çalarken ses kanalının durumuna şarkı adı yazılır.
+    .union(serenity::Permissions::SET_VOICE_CHANNEL_STATUS)
     .union(serenity::Permissions::CREATE_INSTANT_INVITE)
     .union(serenity::Permissions::VIEW_AUDIT_LOG)
     .union(serenity::Permissions::KICK_MEMBERS)
@@ -205,7 +207,17 @@ pub fn invite_url(application_id: serenity::UserId) -> String {
 
 /// Hesaba kurulabilen (sunucu dışında da çalışan) komutlar. `USER_INSTALL=1` ise bunlar GENEL komut olarak
 /// kaydedilir ve sunucu listelerinden çıkarılır (yoksa sunucularda iki kez görünürlerdi).
-const USER_COMMANDS: [&str; 6] = ["çevir", "hayal-et", "Çevir (Türkçe)", "avatar", "ara", "saat-dilimi"];
+const USER_COMMANDS: [&str; 9] = ["çevir", "hayal-et", "Çevir (Türkçe)", "avatar", "ara", "saat-dilimi", "fm", "tavsiye", "kartım"];
+
+/// Hesaba kurulan komutlarda sunucu verisi gerekenlerin denetimi: DM'de ya da botun olmadığı sunucuda nazikçe reddeder.
+pub async fn in_bot_guild(ctx: crate::data::Context<'_>) -> Result<bool, Error> {
+    let present = ctx.guild_id().is_some_and(|g| ctx.cache().guild(g).is_some());
+    if !present {
+        let text = "Bu komut sunucu verisi kullanır; yalnızca AxBot'un bulunduğu bir sunucuda çalışır.";
+        ctx.send(poise::CreateReply::default().content(text).ephemeral(true)).await?;
+    }
+    Ok(present)
+}
 
 fn user_install() -> bool {
     crate::integrations::get().user_install
