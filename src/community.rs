@@ -646,7 +646,11 @@ pub fn clip_label(owner: &str) -> String {
 
 /// Klip kanalına video geldiyse sayar. Üye mesajlarında ve webhook mesajlarında çağrılır.
 pub async fn on_clip(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) {
-    let is_video = |a: &serenity::Attachment| a.content_type.as_deref().is_some_and(|t| t.starts_with("video/")) || a.filename.to_lowercase().ends_with(".mp4");
+    let is_video = |a: &serenity::Attachment| {
+        // İşaretli medya klip sayılmaz.
+        !crate::automod::rules::scan::flagged(a.flags)
+            && (a.content_type.as_deref().is_some_and(|t| t.starts_with("video/")) || a.filename.to_lowercase().ends_with(".mp4"))
+    };
     if !msg.attachments.iter().any(is_video) {
         return;
     }

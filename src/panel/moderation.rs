@@ -127,6 +127,19 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         ),
     ));
 
+    tabs.add("Kurallar", &section(
+        "Dolandırıcılık ve işaretli medya",
+        field(
+            "Dolandırıcı bağlantı: susturma süresi (dakika)",
+            &number_input("phishing_timeout_mins", settings.phishing_timeout_mins, 0, 10080),
+            "Bağlantıyı paylaşan hesap çoğunlukla ele geçirilmiştir; susturmak yayılmayı durdurur. 0 = susturma.",
+        ) + &checkbox(
+            "self_harm_dm",
+            settings.self_harm_dm,
+            "Kendine zarar içerikli medya paylaşan üyeye destek mesajı gönder",
+        ) + "<p class=\"note\">Kendine zarar içerikli medyada üye hiçbir zaman uyarılmaz; olay kayıt kanalına yetkililer için sessiz bir not düşülür (üye başına saatte bir).</p>",
+    ));
+
     tabs.add("Ayarlar", &section(
         "Muaf roller",
         "<p class=\"note\" style=\"margin:0 0 8px\">Bu rollerden birine sahip üyeler otomatik moderasyondan etkilenmez.</p>".to_owned()
@@ -291,6 +304,8 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     settings.spoiler_limit = small("spoiler_limit", 1, 50)?;
     settings.mention_limit = small("mention_limit", 1, 50)?;
     settings.repeat_limit = small("repeat_limit", 2, 20)?;
+    settings.phishing_timeout_mins = input.number("phishing_timeout_mins", 0, 10080)?;
+    settings.self_harm_dm = input.checked("self_harm_dm");
     auto.spam_max_messages = i32::try_from(input.number("spam_max_messages", 2, 30)?).map_err(|_| "sayi")?;
     auto.spam_window_secs = i32::try_from(input.number("spam_window_secs", 2, 60)?).map_err(|_| "sayi")?;
 
@@ -330,7 +345,12 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     sync_words(state, guild_id, WordList::Blocked, &legacy.custom_words, &blocked).await.map_err(failed)?;
     sync_words(state, guild_id, WordList::Allowed, &legacy.allowed_words, &allowed).await.map_err(failed)?;
     state.automod.refresh(&state.db, &state.redis, guild_id).await.map_err(failed)?;
+    let phishing_on = settings.actions.get(Rule::Phishing) != RuleAction::Off;
     state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    if phishing_on {
+        // Kural ilk kez açıldıysa liste 6 saat beklemeden indirilir.
+        crate::phishing::refresh_soon();
+    }
     for count in punish_removed {
         moderation::remove_punishment(&state.db, guild_id, count).await.map_err(failed)?;
     }
