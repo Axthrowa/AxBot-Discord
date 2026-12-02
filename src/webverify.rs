@@ -4,14 +4,16 @@
 //! "olası alt hesap" uyarısı gider. Karar yetkilinindir: rol yine verilir.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use poise::serenity_prelude::{self as serenity, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, UserId};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use crate::config::TrustedProxy;
 use crate::data::Data;
 use crate::db::snowflake;
 use crate::web::{escape, page, WebState};
@@ -63,12 +65,29 @@ fn device_id(headers: &HeaderMap) -> Option<String> {
         .find(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// shortcut: IP tünelin (Cloudflare) eklediği başlıktan okunur; tünelsiz, doğrudan açık bir sunucuda bu başlık
-/// taklit edilebilir. Yalnızca ipucu olarak kullanılır; doğrudan yayında soket adresine geçilmeli.
-fn client_ip(headers: &HeaderMap) -> Option<String> {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
-    let raw = header("cf-connecting-ip").or_else(|| header("x-forwarded-for").and_then(|v| v.split(',').next()))?;
-    raw.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+/// Yerel ya da özel ağ adresi mi (tünel/vekil konteyneri, aynı bilgisayar)?
+fn is_internal(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// İstemcinin gerçek IP'si. `x-forwarded-for` hiçbir zaman okunmaz (istemci kendisi yazabilir).
+/// - Cloudflare: `cf-connecting-ip`, yalnızca bağlantı yerel/özel ağdan (tünel konteyneri) geliyorsa;
+///   doğrudan internetten gelen istekteki başlık sahtedir, yok sayılır.
+/// - Vekil yok: bağlantının kendi adresi. Yerel/özel adres (önde ters vekil) iz sayılmaz; yoksa herkes aynı
+///   IP'yi paylaşır ve sahte "alt hesap" uyarısı çıkar.
+fn client_ip(headers: &HeaderMap, peer: SocketAddr, proxy: TrustedProxy) -> Option<String> {
+    let peer = peer.ip().to_canonical();
+    let ip = match proxy {
+        TrustedProxy::Cloudflare if is_internal(peer) => {
+            headers.get("cf-connecting-ip")?.to_str().ok()?.trim().parse::<IpAddr>().ok()?.to_canonical()
+        }
+        TrustedProxy::Cloudflare => return None,
+        TrustedProxy::None => peer,
+    };
+    (!is_internal(ip)).then(|| ip.to_string())
 }
 
 /// Özetlerin tuzu: ilk kullanımda rastgele üretilir, Redis'te kalıcı tutulur.
@@ -173,7 +192,12 @@ pub async fn show(State(state): State<WebState>, Path(token): Path<String>, head
 }
 
 /// `POST /dogrula/{anahtar}`: anahtarı harcar, izleri kaydeder, rolü verir ve eşleşme varsa yetkiliye bildirir.
-pub async fn submit(State(state): State<WebState>, Path(token): Path<String>, headers: HeaderMap) -> Response {
+pub async fn submit(
+    State(state): State<WebState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let Some((guild_id, user)) = owner(&state, &token, true).await else { return expired() };
     let role = match state.configs.get(&state.db, guild_id).await {
         Ok(cfg) => cfg.verify_role,
@@ -192,7 +216,7 @@ pub async fn submit(State(state): State<WebState>, Path(token): Path<String>, he
             if let Some(id) = device_id(&headers) {
                 marks.push(("cihaz", digest(&salt, guild_id, &id)));
             }
-            if let Some(ip) = client_ip(&headers) {
+            if let Some(ip) = client_ip(&headers, peer, state.trusted_proxy) {
                 marks.push(("ip", digest(&salt, guild_id, &ip)));
             }
         }
@@ -225,21 +249,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_cookie_and_proxy_ip_and_hashes_per_guild() {
+    fn reads_cookie_and_hashes_per_guild() {
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_static("a=1; axv=0123456789abcdef0123456789abcdef"));
-        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7, 10.0.0.1"));
         assert_eq!(device_id(&headers).as_deref(), Some("0123456789abcdef0123456789abcdef"));
-        assert_eq!(client_ip(&headers).as_deref(), Some("203.0.113.7"));
-
         headers.insert(header::COOKIE, HeaderValue::from_static("axv=<script>"));
-        headers.insert("cf-connecting-ip", HeaderValue::from_static("yanlis"));
         assert_eq!(device_id(&headers), None);
-        assert_eq!(client_ip(&headers), None);
 
         let (a, b) = (GuildId::new(1), GuildId::new(2));
         assert_eq!(digest("s", a, "x"), digest("s", a, "x"));
         assert_ne!(digest("s", a, "x"), digest("s", b, "x"));
         assert_eq!(digest("s", a, "x").len(), 64);
+    }
+
+    #[test]
+    fn spoofed_ip_headers_are_ignored() -> Result<(), Box<dyn std::error::Error>> {
+        let tunnel: SocketAddr = "172.18.0.5:41000".parse()?;
+        let public: SocketAddr = "198.51.100.9:52000".parse()?;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.8"));
+
+        // Tünel konteynerinden gelen istekte Cloudflare'in başlığı geçerli; x-forwarded-for hiç okunmaz.
+        assert_eq!(client_ip(&headers, tunnel, TrustedProxy::Cloudflare).as_deref(), Some("203.0.113.8"));
+        // İnternetten doğrudan gelen istek başlığı kendisi yazmış: yok sayılır.
+        assert_eq!(client_ip(&headers, public, TrustedProxy::Cloudflare), None);
+        // Vekil yok: başlıklar ne olursa olsun bağlantının kendi adresi.
+        assert_eq!(client_ip(&headers, public, TrustedProxy::None).as_deref(), Some("198.51.100.9"));
+        // Önde ters vekil varken bütün istekler yerelden gelir: ortak IP iz sayılmaz.
+        assert_eq!(client_ip(&headers, tunnel, TrustedProxy::None), None);
+
+        // Bozuk ya da özel ağ adresi taşıyan Cloudflare başlığı iz sayılmaz.
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("yanlis"));
+        assert_eq!(client_ip(&headers, tunnel, TrustedProxy::Cloudflare), None);
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("10.1.2.3"));
+        assert_eq!(client_ip(&headers, tunnel, TrustedProxy::Cloudflare), None);
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_proxy_defaults_follow_tunnel() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(TrustedProxy::parse(None, true)?, TrustedProxy::Cloudflare);
+        assert_eq!(TrustedProxy::parse(None, false)?, TrustedProxy::None);
+        assert_eq!(TrustedProxy::parse(Some("NONE"), true)?, TrustedProxy::None);
+        assert!(TrustedProxy::parse(Some("caddy"), false).is_err());
+        Ok(())
     }
 }

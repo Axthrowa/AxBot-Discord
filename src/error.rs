@@ -6,7 +6,7 @@ use tracing::{error, warn};
 
 /// İzinlerin Discord'daki Türkçe adları.
 pub(crate) fn permission_names(perms: Permissions) -> String {
-    let names: [(Permissions, &str); 23] = [
+    let names: [(Permissions, &str); 30] = [
         (Permissions::VIEW_CHANNEL, "Kanalı Görüntüle"),
         (Permissions::SEND_MESSAGES, "Mesaj Gönder"),
         (Permissions::READ_MESSAGE_HISTORY, "Mesaj Geçmişini Oku"),
@@ -30,13 +30,21 @@ pub(crate) fn permission_names(perms: Permissions) -> String {
         (Permissions::VIEW_AUDIT_LOG, "Denetim Kaydını Görüntüle"),
         (Permissions::CONNECT, "Bağlan"),
         (Permissions::SPEAK, "Konuş"),
+        (Permissions::MANAGE_NICKNAMES, "Kullanıcı Adlarını Yönet"),
+        (Permissions::MANAGE_WEBHOOKS, "Webhook'ları Yönet"),
+        (Permissions::MANAGE_GUILD_EXPRESSIONS, "İfadeleri Yönet"),
+        (Permissions::CREATE_GUILD_EXPRESSIONS, "İfade Oluştur"),
+        (Permissions::MANAGE_EVENTS, "Etkinlikleri Yönet"),
+        (Permissions::CREATE_EVENTS, "Etkinlik Oluştur"),
+        (Permissions::SET_VOICE_CHANNEL_STATUS, "Ses Kanalı Durumunu Ayarla"),
     ];
-    let known: Vec<&str> = names.iter().filter(|(p, _)| perms.contains(*p)).map(|(_, n)| *n).collect();
-    if known.is_empty() {
-        perms.to_string()
-    } else {
-        known.join(", ")
+    let mut known: Vec<String> = names.iter().filter(|(p, _)| perms.contains(*p)).map(|(_, n)| (*n).to_owned()).collect();
+    // Listede Türkçe adı olmayanlar kaybolmasın: İngilizce adıyla eklenir.
+    let rest = names.iter().fold(perms, |left, (p, _)| left - *p);
+    if !rest.is_empty() {
+        known.push(rest.to_string());
     }
+    known.join(", ")
 }
 
 use crate::data::Data;
@@ -141,5 +149,18 @@ pub async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
                 error!(error = %e, "Framework hatası işlenemedi");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_names_keep_unlisted_permissions() {
+        let both = Permissions::CREATE_EVENTS | Permissions::USE_SOUNDBOARD;
+        let text = permission_names(both);
+        assert!(text.contains("Etkinlik Oluştur") && text.contains("Use Soundboard"), "{text}");
+        assert_eq!(permission_names(Permissions::CREATE_GUILD_EXPRESSIONS), "İfade Oluştur");
     }
 }

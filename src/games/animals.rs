@@ -545,7 +545,8 @@ mod live_tests {
         let top = leaderboard(&db, guild, 10).await?;
         assert_eq!(top.first().map(|(u, total, unique)| (u.get(), *total, *unique)), Some((1, 3, 2)));
 
-        let (kedi, tilki, ejderha) = (content::find_animal("kedi").unwrap(), content::find_animal("tilki").unwrap(), content::find_animal("ejderha").unwrap());
+        let animal = |name: &str| content::find_animal(name).ok_or_else(|| anyhow::anyhow!("{name} yok"));
+        let (kedi, tilki, ejderha) = (animal("kedi")?, animal("tilki")?, animal("ejderha")?);
         let (a, b) = (UserId::new(1), UserId::new(2));
         // Takas: 1 kedi verir, ejderha alır. 2'de kedi yokken tekrar → olmaz, hiçbir şey değişmez.
         assert!(trade(&db, guild, a, kedi, b, Some(ejderha)).await?);

@@ -43,6 +43,8 @@ pub struct WebState {
     pub scheduler: Arc<crate::scheduler::Scheduler>,
     pub music: crate::music::Music,
     pub event_bus: tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
+    /// Web doğrulamada istemci IP'si hangi kaynaktan okunur.
+    pub trusted_proxy: crate::config::TrustedProxy,
 }
 
 pub fn router(state: WebState) -> Router {
@@ -88,7 +90,8 @@ pub fn spawn(bind: SocketAddr, state: WebState) {
             }
         };
         info!(%bind, "Web sunucusu (panel + itiraz formu) dinliyor");
-        if let Err(e) = axum::serve(listener, router(state)).await {
+        // Bağlantı adresi web doğrulamada gerçek IP olarak kullanılır (`ConnectInfo`).
+        if let Err(e) = axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await {
             warn!(error = %e, "Web formu sunucusu durdu");
         }
     });
@@ -329,10 +332,11 @@ mod live_tests {
             scheduler: crate::scheduler::Scheduler::new(db.clone()),
             music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
             event_bus,
+            trusted_proxy: crate::config::TrustedProxy::None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        tokio::spawn(async move { axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await });
         let client = reqwest::Client::new();
         let base = format!("http://{addr}");
 
@@ -360,7 +364,8 @@ mod live_tests {
         // Sahte sunucuda itiraz kanalı olmadığı için "itiraz kabul etmiyor" denmeli; betik çalışmamalı.
         assert!(body.contains("itiraz kabul etmiyor") && !body.contains("<script>alert"));
 
-        let huge = "a".repeat(20 * 1024);
+        // Gövde sınırı 256 KB (`router`): üstü 413 ile reddedilir.
+        let huge = "a".repeat(300 * 1024);
         let too_big = client.post(format!("{base}/itiraz/{token}")).form(&[("why", huge.as_str()), ("plea", "x")]).send().await?;
         assert_eq!(too_big.status(), 413);
 

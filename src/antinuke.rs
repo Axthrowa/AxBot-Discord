@@ -444,12 +444,13 @@ mod tests {
     }
 
     #[test]
-    fn punishments_round_trip_and_defaults_are_safe() {
+    fn punishments_round_trip_and_defaults_are_safe() -> Result<(), serde_json::Error> {
         // Panel şeması anahtarı doğrudan JSON'a yazar; serde adıyla aynı olmalı.
         for (punishment, key, _) in Punishment::ALL {
-            assert_eq!(serde_json::to_value(punishment).unwrap(), serde_json::json!(key));
+            assert_eq!(serde_json::to_value(punishment)?, serde_json::json!(key));
         }
         let defaults = AntiNukeSettings::default();
         assert!(!defaults.enabled && defaults.punishment == Punishment::Strip && defaults.limit >= MIN_LIMIT);
+        Ok(())
     }
 }
