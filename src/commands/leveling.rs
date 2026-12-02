@@ -28,39 +28,43 @@ pub async fn seviye(
     let progress = formula::progress(rank.total_xp);
 
     // Önce resimli rütbe kartı denenir; çizilemezse eski yazılı görünüme dönülür.
-    ctx.defer().await?;
-    // Üyenin kendi kart ayarı (renk, arka plan, yazı tipi); okunamazsa varsayılan.
-    let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
-    let card = crate::cards::RankCard {
-        name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
-        level: progress.level,
-        rank: rank.position,
-        current: progress.current,
-        needed: progress.needed,
-        total: rank.total_xp,
-        accent: personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]),
-        font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
-    };
-    let backdrop = async {
-        match personal.background.as_deref() {
-            Some(url) => crate::cards::fetch_image(url).await,
-            None => None,
-        }
-    };
-    let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(&user), backdrop);
-    let prestige = prestige_of(&data.db, guild_id, user.id).await.unwrap_or(0);
-    let voice_stats: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT total_voice_seconds, total_voice_xp FROM member_voice_stats WHERE guild_id = $1 AND user_id = $2",
-    )
-    .bind(snowflake(guild_id.get())?)
-    .bind(snowflake(user.id.get())?)
-    .fetch_optional(&data.db)
-    .await
-    .unwrap_or(None);
-    let voice_text = voice_stats.map(|(s, x)| format_voice_summary(s, x));
+    let prepared = super::quick_or_defer(ctx, async {
+        // Üyenin kendi kart ayarı (renk, arka plan, yazı tipi); okunamazsa varsayılan.
+        let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
+        let card = crate::cards::RankCard {
+            name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
+            level: progress.level,
+            rank: rank.position,
+            current: progress.current,
+            needed: progress.needed,
+            total: rank.total_xp,
+            accent: personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]),
+            font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
+        };
+        let backdrop = async {
+            match personal.background.as_deref() {
+                Some(url) => crate::cards::fetch_image(url).await,
+                None => None,
+            }
+        };
+        let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(&user), backdrop);
+        let prestige = prestige_of(&data.db, guild_id, user.id).await.unwrap_or(0);
+        let voice_stats: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT total_voice_seconds, total_voice_xp FROM member_voice_stats WHERE guild_id = $1 AND user_id = $2",
+        )
+        .bind(snowflake(guild_id.get())?)
+        .bind(snowflake(user.id.get())?)
+        .fetch_optional(&data.db)
+        .await
+        .unwrap_or(None);
+        let voice_text = voice_stats.map(|(s, x)| format_voice_summary(s, x));
 
-    let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
-    let drawn = tokio::task::spawn_blocking(move || crate::cards::render_rank(&card, avatar.as_ref(), backdrop.as_ref())).await;
+        let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
+        let drawn = tokio::task::spawn_blocking(move || crate::cards::render_rank(&card, avatar.as_ref(), backdrop.as_ref())).await;
+        Ok::<_, Error>((prestige, voice_text, drawn))
+    })
+    .await?;
+    let (prestige, voice_text, drawn) = prepared?;
     if let Ok(Ok(bytes)) = drawn {
         let file = serenity::CreateAttachment::bytes(bytes, "seviye.jpg");
         let mut reply = CreateReply::default().attachment(file);

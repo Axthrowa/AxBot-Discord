@@ -58,7 +58,7 @@ impl EventHandler for TrackNotifier {
                         crate::listens::on_track_start(Weak::clone(&self.music), id, info);
                     }
                     let guild_id = music.tracks.get(&id).map(|t| t.guild_id);
-                    if let Some(info) = info {
+                    if let Some(info) = info.filter(|i| music.settings.get(&i.guild_id).is_none_or(|s| s.track_notices)) {
                         // Kart çizimi kuyruk kilidi ister; olay görevinde değil, ayrı görevde yapılır.
                         tokio::spawn(Shared::post_card(Arc::clone(&music), Arc::clone(&self.http), info.guild_id));
                     }

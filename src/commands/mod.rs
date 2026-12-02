@@ -171,6 +171,22 @@ pub const BOT_PERMISSIONS: serenity::Permissions = serenity::Permissions::VIEW_C
     .union(serenity::Permissions::MANAGE_WEBHOOKS);
 
 /// Botu bir sunucuya eklemek için bağlantı (gerekli izinler seçili gelir).
+/// Hazırlık kısa sürerse cevap tek istekle gider: önce ertelemek (`defer`) Discord'a bir istek daha
+/// ekliyor (buradan ~0,3-0,5 sn). Uzarsa Discord'un 3 sn sınırı aşılmasın diye ertelenir, iş beklemeye devam eder.
+/// `work` Discord'a cevap göndermemeli: erteleme ile aynı anda giden ilk cevap çakışır.
+pub async fn quick_or_defer<T>(ctx: crate::data::Context<'_>, work: impl std::future::Future<Output = T>) -> Result<T, Error> {
+    const QUICK: std::time::Duration = std::time::Duration::from_millis(1500);
+    tokio::pin!(work);
+    tokio::select! {
+        out = &mut work => Ok(out),
+        () = tokio::time::sleep(QUICK) => {
+            let (deferred, out) = tokio::join!(ctx.defer(), work);
+            deferred?;
+            Ok(out)
+        }
+    }
+}
+
 pub fn invite_url(application_id: serenity::UserId) -> String {
     format!(
         "https://discord.com/oauth2/authorize?client_id={application_id}&scope=bot+applications.commands&permissions={}",

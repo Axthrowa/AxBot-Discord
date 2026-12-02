@@ -78,7 +78,6 @@ pub async fn genel(
     #[rename = "gün"]
     gun: Option<PeriodDays>,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
     let guild_id = guild_id(ctx)?;
     let days = gun.unwrap_or(PeriodDays::Seven).days();
     let data = ctx.data();
@@ -204,7 +203,6 @@ pub async fn mesaj(
     #[rename = "gün"]
     gun: Option<PeriodDays>,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
     let guild_id = guild_id(ctx)?;
     let days = gun.unwrap_or(PeriodDays::Seven).days();
     let data = ctx.data();
@@ -300,7 +298,6 @@ pub async fn ses(
     #[rename = "gün"]
     gun: Option<PeriodDays>,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
     let guild_id = guild_id(ctx)?;
     let days = gun.unwrap_or(PeriodDays::Seven).days();
     let data = ctx.data();
@@ -415,7 +412,6 @@ pub async fn siralama(
     #[rename = "gün"]
     gun: Option<RankingPeriod>,
 ) -> Result<(), Error> {
-    ctx.defer().await?;
     let guild_id = guild_id(ctx)?;
     let days = gun.unwrap_or(RankingPeriod::Seven).days();
     let data = ctx.data();

@@ -1055,6 +1055,14 @@ pub async fn machine_translate(text: &str, target: &str) -> Option<String> {
 }
 
 /// Tek çeviri isteği. `Ok(None)`: yanıt geldi ama çeviri boş.
+/// Kullanıcı cevap beklerken: haber çevirilerinin 1,5 sn aralıklı kuyruğuna girmeden tek deneme.
+pub async fn translate_now(text: &str, target: &str) -> Option<String> {
+    if TRANSLATE_BLOCKED_UNTIL.lock().is_ok_and(|until| std::time::Instant::now() < *until) {
+        return None;
+    }
+    google_translate(text, target).await.ok().flatten()
+}
+
 async fn google_translate(text: &str, target: &str) -> anyhow::Result<Option<String>> {
     let response = crate::net::plain_client()?
         .get("https://translate.googleapis.com/translate_a/single")
