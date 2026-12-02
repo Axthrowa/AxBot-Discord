@@ -45,7 +45,7 @@ fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
-         <title>{} · AxBot Panel</title><style>{CSS}</style><script src=\"/panel/theme.js\"></script><script src=\"/panel/shell.js\" defer></script></head><body>{body}</body></html>",
+         <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"/panel/pico.css\"><style>{CSS}</style><script src=\"/panel/theme.js\"></script><script src=\"/panel/shell.js\" defer></script></head><body>{body}</body></html>",
         escape(title)
     )
 }
@@ -755,6 +755,15 @@ const SCRIPT: &str = r#"(() => {
 
 pub async fn shell_script() -> Response {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("shell.js")).into_response()
+}
+
+/// Pico CSS (v2.0.6, MIT): panelin temel öğe stilleri. Renkleri `tokens.css` panel temalarına bağlar.
+pub async fn pico_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=86400")],
+        include_str!("pico.min.css"),
+    )
+        .into_response()
 }
 
 pub async fn theme_script() -> Response {
