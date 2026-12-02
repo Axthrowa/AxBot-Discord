@@ -93,6 +93,8 @@ pub struct MusicSettings {
     pub max_length_secs: u32,
     /// DJ rolü (varsa yalnızca bu rol ve yöneticiler yönetir).
     pub dj_role: Option<u64>,
+    /// Sıradaki şarkı başlayınca kanala yeni "Şimdi çalıyor" kartı gönder (kapalıysa mevcut kart güncellenir).
+    pub track_notices: bool,
 }
 
 impl Default for MusicSettings {
@@ -105,6 +107,7 @@ impl Default for MusicSettings {
             default_volume: 60,
             max_length_secs: 0,
             dj_role: None,
+            track_notices: true,
         }
     }
 }
@@ -504,6 +507,7 @@ impl Music {
                         s.max_session_mins = cfg.max_session_mins;
                         s.default_volume = cfg.default_volume;
                         s.max_length_secs = cfg.max_length_secs;
+                        s.track_notices = cfg.track_notices;
                         if cfg.always_on { s.always_on = true; }
                         if cfg.autoplay { s.autoplay = true; }
                     })
@@ -2342,6 +2346,7 @@ mod live_tests {
             default_volume: 80,
             max_length_secs: 600,
             dj_role: Some(999988887777),
+            track_notices: false,
         };
         let json = serde_json::to_string(&custom)?;
         let parsed: MusicSettings = serde_json::from_str(&json)?;
@@ -2358,6 +2363,7 @@ mod live_tests {
         assert_eq!(parsed.default_volume, 60);
         assert!(!parsed.always_on);
         assert!(!parsed.autoplay);
+        assert!(parsed.track_notices);
 
         let old_bool_json = r#"{"always_on": true, "autoplay": false}"#;
         let parsed2: MusicSettings = serde_json::from_str(old_bool_json)?;

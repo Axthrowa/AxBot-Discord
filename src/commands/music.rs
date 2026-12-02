@@ -74,12 +74,11 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         }
     }
 
-    // yt-dlp arama/çözme birkaç saniye sürebilir; önce erteliyoruz.
-    ctx.defer().await?;
     let started = Instant::now();
     let http = Arc::clone(&ctx.serenity_context().http);
 
     if let Some((kind, id)) = crate::music::extra::spotify_link(&query) {
+        ctx.defer().await?;
         let (join_res, spotify_res) = tokio::join!(
             music.ensure_connected(&http, guild_id, user_channel),
             play_spotify(ctx, guild_id, user_channel, kind, &id, MAX_QUEUE - queued)
@@ -88,6 +87,7 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         return spotify_res;
     }
     if crate::music::is_playlist_url(&query) {
+        ctx.defer().await?;
         let (join_res, playlist_res) = tokio::join!(
             music.ensure_connected(&http, guild_id, user_channel),
             play_playlist(ctx, guild_id, user_channel, &query, MAX_QUEUE - queued)
@@ -98,10 +98,16 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
 
     // Şarkı adı / arama: ses kanalına katılımı ve şarkı çözümlemesini paralel başlat. Şarkı bulunur
     // bulunmaz adı gösterilir; bağlantı o sırada sürüyor olabilir.
+    // Şarkı hızlı bulunursa (önbellek, öneri listesi) "bulundu" mesajı ilk cevap olur; ayrıca ertelenmez.
     let resolve = async {
-        let resolved = music.resolve_with_cache(&query, ctx.author().id, guild_id).await;
+        let resolved = super::quick_or_defer(ctx, music.resolve_with_cache(&query, ctx.author().id, guild_id)).await;
         let handle = match &resolved {
-            Ok((_, info)) => ctx.say(format!("🎵 **{}** bulundu, hazırlanıyor…", info.title)).await.ok(),
+            Ok(Ok((_, info))) => ctx.say(format!("🎵 **{}** bulundu, hazırlanıyor…", info.title)).await.ok(),
+            // Hata hemen söylenir; ses kanalı bağlantısı beklenmez (ilk cevap 3 sn'yi geçmesin).
+            Ok(Err(message)) => {
+                let _ = ctx.say(message.as_str()).await;
+                None
+            }
             Err(_) => None,
         };
         (resolved, handle)
@@ -112,12 +118,9 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılım başlatılamadı");
     }
 
-    let (input, info) = match resolved_res {
+    let (input, info) = match resolved_res? {
         Ok(resolved) => resolved,
-        Err(message) => {
-            ctx.say(message).await?;
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
 
     let max_len = music.settings(guild_id).max_length_secs;

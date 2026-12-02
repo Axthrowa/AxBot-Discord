@@ -31,63 +31,64 @@ pub async fn profil(
         return reply_private(ctx, "Botların profili olmaz.").await;
     }
     let data = ctx.data();
-    ctx.defer().await?;
+    let message = super::quick_or_defer(ctx, async {
+        let rank = data.leveling.rank(&data.db, &data.redis, guild_id, user.id).await?;
+        let progress = formula::progress(rank.total_xp);
+        let account = economy::account(&data.db, guild_id, user.id).await?;
+        let rep = profile::reputation(&data.db, guild_id, user.id).await?;
+        let earned = crate::achievements::progress(data, guild_id, user.id).await.map(|(_, earned)| earned.len()).unwrap_or(0);
+        let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
+        let accent = personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]);
+        let joined = ctx.guild().and_then(|g| g.members.get(&user.id).and_then(|m| m.joined_at)).map(|t| t.unix_timestamp());
 
-    let rank = data.leveling.rank(&data.db, &data.redis, guild_id, user.id).await?;
-    let progress = formula::progress(rank.total_xp);
-    let account = economy::account(&data.db, guild_id, user.id).await?;
-    let rep = profile::reputation(&data.db, guild_id, user.id).await?;
-    let earned = crate::achievements::progress(data, guild_id, user.id).await.map(|(_, earned)| earned.len()).unwrap_or(0);
-    let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
-    let accent = personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]);
-    let joined = ctx.guild().and_then(|g| g.members.get(&user.id).and_then(|m| m.joined_at)).map(|t| t.unix_timestamp());
-
-    let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
-    let mut stats = format!(
-        "## 👤 {name}
+        let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
+        let mut stats = format!(
+            "## 👤 {name}
 **Seviye** {} · {} XP · **Sıra** {}
 **İtibar** ⭐ {rep} · **Başarım** 🏅 {earned}
 **Cüzdan** {} · **Banka** {}",
-        progress.level,
-        rank.total_xp,
-        rank.position.map_or_else(|| "—".to_owned(), |p| format!("#{p}")),
-        economy::cash(guild_id, account.wallet),
-        economy::cash(guild_id, account.bank),
-    );
-    if let Some(joined) = joined {
-        stats.push_str(&format!("
+            progress.level,
+            rank.total_xp,
+            rank.position.map_or_else(|| "—".to_owned(), |p| format!("#{p}")),
+            economy::cash(guild_id, account.wallet),
+            economy::cash(guild_id, account.bank),
+        );
+        if let Some(joined) = joined {
+            stats.push_str(&format!("
 **Sunucuya katılım** <t:{joined}:D>"));
-    }
-    let message = crate::ui::Message::new().accent(serenity::Colour::from_rgb(accent[0], accent[1], accent[2]));
-
-    // Seviye kartı profilin görseli olur; çizilemezse profil yine gösterilir.
-    let card = crate::cards::RankCard {
-        name,
-        level: progress.level,
-        rank: rank.position,
-        current: progress.current,
-        needed: progress.needed,
-        total: rank.total_xp,
-        accent,
-        font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
-    };
-    let backdrop = async {
-        match personal.background.as_deref() {
-            Some(url) => crate::cards::fetch_image(url).await,
-            None => None,
         }
-    };
-    let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(&user), backdrop);
-    let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
-    let drawn = tokio::task::spawn_blocking(move || crate::cards::render_rank(&card, avatar.as_ref(), backdrop.as_ref())).await;
-    let message = if let Ok(Ok(bytes)) = drawn {
-        message
-            .text(stats)
-            .gallery(["attachment://profil.jpg".to_owned()])
-            .file(CreateAttachment::bytes(bytes, "profil.jpg"))
-    } else {
-        message.section(stats, user.face())
-    };
+        let message = crate::ui::Message::new().accent(serenity::Colour::from_rgb(accent[0], accent[1], accent[2]));
+
+        // Seviye kartı profilin görseli olur; çizilemezse profil yine gösterilir.
+        let card = crate::cards::RankCard {
+            name,
+            level: progress.level,
+            rank: rank.position,
+            current: progress.current,
+            needed: progress.needed,
+            total: rank.total_xp,
+            accent,
+            font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
+        };
+        let backdrop = async {
+            match personal.background.as_deref() {
+                Some(url) => crate::cards::fetch_image(url).await,
+                None => None,
+            }
+        };
+        let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(&user), backdrop);
+        let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
+        let drawn = tokio::task::spawn_blocking(move || crate::cards::render_rank(&card, avatar.as_ref(), backdrop.as_ref())).await;
+        Ok::<_, Error>(if let Ok(Ok(bytes)) = drawn {
+            message
+                .text(stats)
+                .gallery(["attachment://profil.jpg".to_owned()])
+                .file(CreateAttachment::bytes(bytes, "profil.jpg"))
+        } else {
+            message.section(stats, user.face())
+        })
+    })
+    .await??;
     crate::ui::reply(ctx, &message).await?;
     Ok(())
 }
