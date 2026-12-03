@@ -36,6 +36,8 @@ mod catalog;
 mod feelm;
 mod games;
 mod gate;
+mod incidents;
+mod phishing;
 mod giveaway;
 mod greetings;
 mod guild_config;
@@ -510,6 +512,7 @@ async fn run() -> anyhow::Result<()> {
                     tracing::warn!(error = ?e, "Cevap bekleyen biletler yüklenemedi");
                 }
                 alerts::spawn(Arc::clone(&ctx.http), http_client.clone(), alert_owners);
+                phishing::spawn(db.clone(), http_client.clone());
                 let leveling = Arc::new(leveling::Leveling::new());
                 tokio::spawn({
                     let ctx = ctx.clone();

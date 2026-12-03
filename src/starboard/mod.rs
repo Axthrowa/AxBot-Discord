@@ -100,13 +100,12 @@ pub fn embed(message: &Message) -> CreateEmbed {
     if !content.is_empty() {
         embed = embed.description(content);
     }
-    let image = message
-        .attachments
-        .iter()
-        .find(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/")));
+    // Discord'un içerik taramasının işaretlediği ekler panoya taşınmaz.
+    let mut files = message.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags));
+    let image = files.clone().find(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/")));
     if let Some(image) = image {
         embed = embed.image(&image.url);
-    } else if let Some(file) = message.attachments.first() {
+    } else if let Some(file) = files.next() {
         embed = embed.field("Ek", format!("[{}]({})", file.filename, file.url), false);
     }
     embed

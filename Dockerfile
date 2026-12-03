@@ -45,6 +45,8 @@ RUN set -eux; \
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+# serenity'nin yamalı kopyası (Cargo.toml [patch.crates-io]).
+COPY vendor ./vendor
 COPY assets ./assets
 # sqlx::migrate! migration'ları derleme anında binary'ye gömer.
 COPY migrations ./migrations
