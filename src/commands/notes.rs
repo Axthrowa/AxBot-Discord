@@ -1,4 +1,4 @@
-//! `/üye-notu`: yalnızca yetkililerin gördüğü, üyeye bildirilmeyen moderatör notları.
+//! `/üye`: üye kaydı (`registration.rs`) ve yalnızca yetkililerin gördüğü, üyeye bildirilmeyen moderatör notları.
 
 use poise::serenity_prelude::{self as serenity, CreateEmbed};
 use poise::CreateReply;
@@ -10,23 +10,30 @@ use crate::error::Error;
 
 pub const MAX_NOTES_PER_USER: i64 = 50;
 
-/// Üyeler hakkında yetkili notları (üye görmez, ceza değildir).
+/// Üye kaydı ve yetkili notları.
 #[poise::command(
     slash_command,
     guild_only,
-    rename = "üye-notu",
-    subcommands("not_ekle", "not_liste", "not_sil"),
+    rename = "üye",
+    subcommands(
+        "super::registration::kaydet",
+        "super::registration::kayit_bilgi",
+        "super::registration::kayit_sayisi",
+        "super::registration::kayitsiz",
+        "not_ekle",
+        "not_liste",
+        "not_sil"
+    ),
     subcommand_required,
-    default_member_permissions = "MODERATE_MEMBERS",
-    required_permissions = "MODERATE_MEMBERS",
+    default_member_permissions = "MANAGE_NICKNAMES",
     category = "Moderasyon"
 )]
-pub async fn uye_notu(_ctx: Context<'_>) -> Result<(), Error> {
+pub async fn uye(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
 /// Bir üyeye not ekler.
-#[poise::command(slash_command, guild_only, rename = "ekle")]
+#[poise::command(slash_command, guild_only, rename = "not-ekle", required_permissions = "MODERATE_MEMBERS")]
 async fn not_ekle(
     ctx: Context<'_>,
     #[rename = "kullanıcı"]
@@ -57,7 +64,7 @@ async fn not_ekle(
 }
 
 /// Bir üyenin notlarını gösterir.
-#[poise::command(slash_command, guild_only, rename = "liste")]
+#[poise::command(slash_command, guild_only, rename = "not-liste", required_permissions = "MODERATE_MEMBERS")]
 async fn not_liste(
     ctx: Context<'_>,
     #[rename = "kullanıcı"]
@@ -88,8 +95,8 @@ async fn not_liste(
 }
 
 /// Bir notu siler.
-#[poise::command(slash_command, guild_only, rename = "sil")]
-async fn not_sil(ctx: Context<'_>, #[description = "Notun numarası (/üye-notu liste)"] #[min = 1] numara: i64) -> Result<(), Error> {
+#[poise::command(slash_command, guild_only, rename = "not-sil", required_permissions = "MODERATE_MEMBERS")]
+async fn not_sil(ctx: Context<'_>, #[description = "Notun numarası (/üye not-liste)"] #[min = 1] numara: i64) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };

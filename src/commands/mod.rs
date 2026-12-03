@@ -29,6 +29,7 @@ mod planning;
 mod profile;
 mod rp;
 mod record;
+mod registration;
 mod recommend;
 mod roles;
 mod search;
@@ -40,6 +41,7 @@ mod streams;
 mod tools;
 mod tickets;
 mod utility;
+mod voice_tools;
 
 use anyhow::Context as _;
 use poise::serenity_prelude as serenity;
@@ -80,7 +82,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         ai::yaz(),
         extra::hayal_et(),
         extra::kartim(),
-        notes::uye_notu(),
+        notes::uye(),
         planning::etkinlik(),
         planning::yedek(),
         context::cevir_mesaj(),
