@@ -420,8 +420,8 @@ pub async fn emoji(_ctx: Context<'_>) -> Result<(), Error> {
     slash_command,
     guild_only,
     rename = "ekle",
-    required_permissions = "MANAGE_GUILD_EXPRESSIONS",
-    required_bot_permissions = "MANAGE_GUILD_EXPRESSIONS"
+    required_permissions = "CREATE_GUILD_EXPRESSIONS",
+    required_bot_permissions = "CREATE_GUILD_EXPRESSIONS"
 )]
 async fn emoji_ekle(
     ctx: Context<'_>,

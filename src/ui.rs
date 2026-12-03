@@ -180,13 +180,13 @@ mod tests {
         let container = &body["components"][0];
         assert_eq!(container["type"], 17);
         assert_eq!(container["accent_color"], 0x5865F2);
-        let kinds: Vec<u64> = container["components"].as_array().unwrap().iter().map(|c| c["type"].as_u64().unwrap()).collect();
-        assert_eq!(kinds, vec![9, 14, 12, 1]);
+        let kinds: Vec<Option<u64>> = container["components"].as_array().into_iter().flatten().map(|c| c["type"].as_u64()).collect();
+        assert_eq!(kinds, vec![Some(9), Some(14), Some(12), Some(1)]);
     }
 
     /// serenity V2 bileşenli mesajı hata vermeden çözmeli (düğme tıklamaları buna bağlı).
     #[test]
-    fn patched_serenity_reads_v2_messages() {
+    fn patched_serenity_reads_v2_messages() -> Result<(), serde_json::Error> {
         let raw = json!({
             "id": "1", "channel_id": "2", "type": 0, "content": "", "timestamp": "2026-11-23T00:00:00+00:00",
             "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [], "attachments": [],
@@ -197,8 +197,9 @@ mod tests {
                 { "type": 1, "components": [{ "type": 2, "style": 1, "custom_id": "x", "label": "Tamam" }] },
             ],
         });
-        let message: serenity::Message = serde_json::from_value(raw).expect("V2 mesajı çözülemedi");
+        let message: serenity::Message = serde_json::from_value(raw)?;
         assert_eq!(message.components.len(), 1);
         assert_eq!(message.components[0].components.len(), 1);
+        Ok(())
     }
 }

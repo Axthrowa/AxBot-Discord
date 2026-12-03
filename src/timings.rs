@@ -91,24 +91,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percentiles_use_nearest_rank() {
+    fn percentiles_use_nearest_rank() -> Result<(), &'static str> {
         let samples: VecDeque<u32> = (1..=100).collect();
-        let s = summarize("x", &samples).expect("örnek var");
+        let s = summarize("x", &samples).ok_or("örnek yok")?;
         assert_eq!((s.count, s.p50, s.p95, s.max), (100, 50, 95, 100));
         let one: VecDeque<u32> = [7].into_iter().collect();
-        let s = summarize("y", &one).expect("örnek var");
+        let s = summarize("y", &one).ok_or("örnek yok")?;
         assert_eq!((s.p50, s.p95, s.max), (7, 7, 7));
         assert!(summarize("z", &VecDeque::new()).is_none());
+        Ok(())
     }
 
     #[test]
-    fn keeps_only_recent_samples() {
+    fn keeps_only_recent_samples() -> Result<(), &'static str> {
         for ms in 0..(KEEP as u32 + 10) {
             record("test-tut", ms);
         }
-        let samples = SAMPLES.get("test-tut").expect("kayıt var");
+        let samples = SAMPLES.get("test-tut").ok_or("kayıt yok")?;
         assert_eq!(samples.len(), KEEP);
         assert_eq!(samples.front().copied(), Some(10));
+        Ok(())
     }
 
     #[test]

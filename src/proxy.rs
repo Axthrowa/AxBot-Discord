@@ -237,17 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn dice_are_rolled_within_bounds() {
+    fn dice_are_rolled_within_bounds() -> Result<(), &'static str> {
         for _ in 0..200 {
-            let (rolls, total) = roll("2d6+3").unwrap();
+            let (rolls, total) = roll("2d6+3").ok_or("2d6+3 atılamadı")?;
             assert_eq!(rolls.len(), 2);
             assert!((5..=15).contains(&total));
             assert!(rolls.iter().all(|r| (1..=6).contains(r)));
         }
-        assert_eq!(roll("d20").unwrap().0.len(), 1);
-        assert!(roll("1d20-2").unwrap().1 >= -1);
+        assert_eq!(roll("d20").ok_or("d20 atılamadı")?.0.len(), 1);
+        assert!(roll("1d20-2").ok_or("1d20-2 atılamadı")?.1 >= -1);
         assert!(roll("0d6").is_none() && roll("21d6").is_none() && roll("2d1").is_none() && roll("abc").is_none() && roll("2d6+5000").is_none());
-        assert!(roll_text("2d6 + 1").unwrap().starts_with("🎲 2d6+1: "));
+        assert!(roll_text("2d6 + 1").is_some_and(|t| t.starts_with("🎲 2d6+1: ")));
+        Ok(())
     }
 
     #[test]

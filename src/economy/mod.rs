@@ -167,7 +167,8 @@ pub fn parse_amount(input: &str, available: i64) -> Result<i64, String> {
             };
             let value: f64 = number.parse().map_err(|_| invalid())?;
             let value = (value * multiplier).floor();
-            if !value.is_finite() || value < 0.0 || value > 1e15 {
+            // NaN ve sonsuz da aralık dışında kalır.
+            if !(0.0..=1e15).contains(&value) {
                 return Err("Bu miktar geçerli değil.".to_owned());
             }
             value as i64

@@ -336,4 +336,18 @@ mod tests {
         assert!(Script::new(&[], &[], &pick).render(&deep).len() <= 1);
         assert_eq!(render("{eğer", &[]), "{eğer");
     }
+
+    /// README "Şablon dili" örnekleri: belge kodla birlikte doğru kalsın.
+    #[test]
+    fn readme_examples() {
+        let pick = |_: usize| 0;
+        let vars = [("kullanıcı", "<@1>".to_owned())];
+        let mut script = Script::new(&vars, &[], &pick);
+        script.counters.insert("karşılama".to_owned(), 41);
+        assert_eq!(script.render("Hoş geldin {kullanıcı}! Bugün {sayaç:karşılama}. gelen sensin."), "Hoş geldin <@1>! Bugün 42. gelen sensin.");
+        let greet = "{eğer:{1}==|Bir isim yaz: !selam <isim>|Selam {1}, {rastgele:nasılsın?|naber?|hoş geldin!}}";
+        assert_eq!(render(greet, &[]), "Bir isim yaz: !selam <isim>");
+        assert_eq!(render(greet, &["Ayşe"]), "Selam Ayşe, naber?");
+        assert_eq!(render("Zar: {sayı:1-6} · {eğer:{sayı:1-100}>90|🎉 Şanslı gün!|Bir dahaki sefere.}", &[]), "Zar: 2 · Bir dahaki sefere.");
+    }
 }

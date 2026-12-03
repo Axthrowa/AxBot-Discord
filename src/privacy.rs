@@ -44,6 +44,8 @@ const USER_SQL: &[&str] = &[
     "DELETE FROM member_daily_stats WHERE user_id = $1",
     "DELETE FROM member_voice_stats WHERE user_id = $1",
     "DELETE FROM verify_marks WHERE user_id = $1",
+    // Şablon sunucunun yapısıdır, sunucuya kalır; yalnızca oluşturanın kimliği silinir.
+    "UPDATE server_templates SET creator_id = NULL WHERE creator_id = $1",
 ];
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
@@ -93,6 +95,8 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM verify_marks WHERE guild_id = $1",
     "DELETE FROM ticket_settings WHERE guild_id = $1",
     "DELETE FROM tickets WHERE guild_id = $1",
+    "DELETE FROM ticket_panels WHERE guild_id = $1",
+    "DELETE FROM server_templates WHERE guild_id = $1",
     "DELETE FROM warn_punishments WHERE guild_id = $1",
     "DELETE FROM xp_exclusions WHERE guild_id = $1",
     "DELETE FROM youtube_subscriptions WHERE guild_id = $1",

@@ -440,7 +440,7 @@ pub async fn create(
             Ok(created) => event.discord_event = Some(created.get()),
             Err(e) => {
                 warn!(guild = %guild_id, error = %e, "Discord etkinliği oluşturulamadı");
-                note = Some("Discord etkinlik listesine eklenemedi; botun 'Etkinlikleri Yönet' izni olmalı.".to_owned());
+                note = Some("Discord etkinlik listesine eklenemedi; botun 'Etkinlik Oluştur' izni olmalı.".to_owned());
             }
         }
     }

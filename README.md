@@ -26,12 +26,12 @@ MEE6, Carl-bot ve Ticket Tool'un temel özelliklerini tek, hafif bir Rust botund
 | YouTube | `/youtube ekle · sil · liste` | Yeni video duyurusu; API anahtarı gerekmez (RSS, 5 dk) |
 | Sosyal akışlar | `/akış ekle · sil · liste` | Reddit (subreddit), Bluesky (kullanıcı), RSS/Atom ve podcast paylaşımlarını duyurur; hesap ya da anahtar gerekmez, 5 dk'da bir. Özel metin (`{başlık} {bağlantı} {kaynak}`), rol etiketi. X / Instagram / TikTok açık akış sunmaz: `.env`'e `RSS_BRIDGE_URL` (RSSHub uyumlu köprü) yazılırsa kullanıcı adıyla eklenir |
 | Arama | `/ara youtube · twitch · anime · manga · pokemon · sözlük · imgur · kripto · gaz` | YouTube (yt-dlp), Twitch (anahtar gerekir), Kitsu, PokéAPI, Urban Dictionary, Imgur (`IMGUR_CLIENT_ID` gerekir) |
-| Emoji | `/emoji ekle · büyüt · sil` | Başka sunucunun emojisini ya da bir resim bağlantısını sunucuya ekler (botta 'İfadeleri Yönet' gerekir) |
+| Emoji | `/emoji ekle · büyüt · sil` | Başka sunucunun emojisini ya da bir resim bağlantısını sunucuya ekler (botta 'İfade Oluştur' izni gerekir; silmek için 'İfadeleri Yönet') |
 | Ekonomi | `/ekonomi bakiye · günlük · çalış · yatır · çek · gönder · soy · zenginler` | Sunucuya özel para (🪙), cüzdan + banka, günlük seri bonusu; `/ekonomi çalış tür:` ile balık tutma ve madencilik (20 dakikada bir, nadir buluntular); `/ekonomi soy` üye seçilmeden çalıştırılırsa herkesin butonla katıldığı banka soygunu başlar. Panelden sunucuya özel para birimi adı/simgesi ve günlük banka faizi (binde, üye başına üst sınır) |
 | Şans oyunları | `/ekonomi yazı-tura · slot · blackjack` | Blackjack butonlarla oynanır |
 | Sahte borsa | `/ekonomi borsa fiyatlar · al · sat · portföy` | 6 hayali şirketin hissesi sunucu parasıyla alınıp satılır; fiyatlar saatte bir değişir |
 | Mağaza | `/ekonomi mağaza · satın-al · envanter`, `/mağaza-yönet`, `/ekonomi-yönet` | Satılık roller ve ürünler; yönetici para ver/al/sıfırla |
-| Doğrulama | `/doğrulama kur · kapat` | Butonla rol alma; isteğe bağlı toplama sorusu ya da resimli kod (captcha). Cevap Redis'te 5 dk |
+| Doğrulama | `/doğrulama kur · kapat` | Butonla rol alma; isteğe bağlı toplama sorusu ya da resimli kod (captcha). Cevap Redis'te 5 dk. **Web doğrulama** (panelden): Doğrula butonu kişiye özel, 10 dk geçerli bir web bağlantısı verir; tarayıcı çerezinin ve IP'nin sunucuya özel tuzlu özeti 30 gün tutulur, aynı iz başka hesapta görülürse olay kanalına **olası alt hesap** uyarısı gider (rol yine verilir, karar yetkilinin). IP'nin nereden okunacağı `TRUSTED_PROXY` ile seçilir |
 | Oyunlar | `/oyun xox · dört-bağla · adam-asmaca · bilgi-yarışması · müzik-yarışması` | Botla veya üyeyle; kazanana 🪙 ödül; adam asmaca ve bilgi yarışması kanaldaki herkese açık |
 | Eğlence | `/eğlence 8top · zar · seç · doğruluk-cesaret · anket` | Anket Discord'un yerleşik anketiyle |
 | Duyuru | `/duyuru gönder · düzenle` | Embed oluşturucu: metin açılan pencereye yazılır (çok satırlı), renk, görsel, rol etiketi |
@@ -42,7 +42,7 @@ MEE6, Carl-bot ve Ticket Tool'un temel özelliklerini tek, hafif bir Rust botund
 | Gömülü mesajlar | (panelden) | Başlık, metin, renk, resimler ve alt yazıyla gömülü mesaj gönderme, sonradan düzenleme ve silme |
 | Otomasyon | (panelden) | "Şu olunca şunu yap": mesaj, üye girişi/çıkışı, rol, tepki ve alt başlık olaylarına mesaj, özel mesaj, rol, tepki, alt başlık ya da silme ile karşılık |
 | Başarımlar | `/seviye başarımlar` | Mesaj, tepki, ses dakikası ve alt başlık sayısına göre rozetler; 16 hazır + özel başarımlar, ödül rolü ve XP |
-| Etkinlik planlama | `/etkinlik oluştur · liste · iptal` | Tarihli etkinlik mesajı, Katılıyorum / Belki / Katılmıyorum butonları, başlamadan 15 dk önce katılacaklara hatırlatma; aynı etkinlik Discord'un kendi **Etkinlikler** listesine de eklenir (iptalde silinir) |
+| Etkinlik planlama | `/etkinlik oluştur · liste · iptal` | Tarihli etkinlik mesajı, Katılıyorum / Belki / Katılmıyorum butonları, başlamadan 15 dk önce katılacaklara hatırlatma; aynı etkinlik Discord'un kendi **Etkinlikler** listesine de eklenir (iptalde silinir). Tekrarlanan etkinlik (her gün / her hafta…, yaz saatinde de aynı yerel saat), kontenjan, `/etkinlik zaman-bul` (ortak saat oylaması) ve `/etkinlik takvim`: Google / Apple Takvim'e eklenebilen gizli iCal (`.ics`) bağlantısı |
 | Sunucu yedeği | `/yedek al · liste · yükle · sil` | Rol ve kanal yapısını kaydeder; geri yükleme yalnızca EKSİK rolleri ve kanalları oluşturur, hiçbir şeyi silmez (mesajlar ve kanala özel izinler yedeklenmez). Panelden zamanlanmış otomatik yedek (1/3/7/30 günde bir, son 3 saklanır) ve eklenti ayarlarını JSON olarak dışa / içe aktarma |
 | ModMail | (panelden) | Üye bota özelden yazar; mesaj yetkili kanalında o üyeye ait alt başlığa düşer, yetkililer oradan cevaplar (`.` ile başlayan mesaj iç not, `!kapat` konuşmayı bitirir) |
 | Yıkım koruması | (panelden) | Kısa sürede çok kanal / rol silen ya da açan, üye yasaklayan / atan yetkilinin yetkili rollerini alır (ya da atar / yasaklar); kimin yaptığı denetim kaydından okunur. Ek kalkanlar: güvenilmeyen birinin açtığı webhook silinir, eklediği bot atılır, bir role verdiği yönetici yetkisi ya da üyeye verdiği yetkili rol geri alınır |
@@ -61,7 +61,7 @@ MEE6, Carl-bot ve Ticket Tool'un temel özelliklerini tek, hafif bir Rust botund
 | Sağlık ve bildirim | (panelden) · `GET /saglik` | Sağlık kontrolü sayfası silinmiş kanal / rol, eksik izin ve eksik anahtarları listeler; silinen rol / kanal temel ayarlardan kendiliğinden temizlenir. Kritik hatalar `ALERT_WEBHOOK_URL` webhook'una (yoksa bot sahibine özelden) gelir; `/saglik` dış izleyiciler içindir |
 | Topluluk araçları | `/afk` · `/itiraf` · (panelden) | AFK bildirimi; sabit (yapışkan) mesajlar; sayma oyunu (rekor tutulur); kelime zinciri; adsız itiraflar (isteğe bağlı yetkili kaydı); kalıcı roller (30 gün içinde dönen üyeye eski rolleri); ses kanalında dakika başına XP |
 | Çeviri ve yardım | `/çevir` · `/yardım` | Yapay zekâ ile çeviri; komutların kategorilere göre listesi |
-| Hayvan yakalama | `/hayvan koleksiyon · sıralama · liste · kanal` | Seçilen kanalda 10-20 mesajda bir hayvan belirir; ilk basan yakalar (18 tür, 4 nadirlik) |
+| Hayvan yakalama | `/hayvan koleksiyon · sıralama · liste · kanal` | Seçilen kanalda 10-20 mesajda bir hayvan belirir; ilk basan yakalar (18 tür, 4 nadirlik, mevsimlik türler). `/hayvan takas` (takas ya da hediye), `/hayvan düello` (bahisli meydan okuma), `/hayvan sat · pazar` (sunucu pazarında ekonomi parasıyla alım satım) |
 | Başvurular | `/başvuru form-ekle · panel · form-sil · form-liste · itiraz-kanalı` | En fazla 5 soruluk form, yetkili kanalında Kabul/Ret (+sebep), sonuç DM'i; yasak DM'inde itiraz butonu, kabulde yasak kalkar |
 | Yapay zekâ | `/ai kanal-ekle · kanal-sil · karakter · durum · sıfırla` · `/yaz` | NVIDIA NIM veya Gemini (iki anahtar da tanımlıysa biri yanıt vermeyince diğerine geçilir); güncel bilgi için web araması (yerel SearXNG). Sunucu kişiliği, kanal başına karakter (8 hazır + 15 özel); `/yaz` tek seferlik metin yazdırır |
 | Gizlilik ve veri | `/bilgi gizlilik · verilerimi-sil · sunucu-verisini-sil` | Gizlilik metni (`/gizlilik`, İngilizcesi `/privacy` web sayfası); üye kendi verisini, sunucu sahibi sunucunun bütün verisini siler (bot sunucudan çıkar). Bot sunucudan çıkarılınca veriler 30 gün sonra kendiliğinden silinir. Komut adları Discord'u İngilizce kullananlara İngilizce görünür |
@@ -70,8 +70,41 @@ MEE6, Carl-bot ve Ticket Tool'un temel özelliklerini tek, hafif bir Rust botund
 | Kişisel rütbe kartı | `/kartım ayarla · sıfırla` | Üye kendi `/seviye göster` kartının vurgu rengini, arka plan resmini ve yazı tipini seçer; yöneticiler başkasınınkini sıfırlayabilir |
 | Bot profili | (panelden) | Botun sunucuya özel takma adı, avatarı, afişi ve hakkında yazısı; durum ve etkinlik yazısı (bot sahibi, Sistem sayfası) |
 | Yayın | `/yayın ekle · sil · liste` | Twitch / Kick canlı yayın duyurusu |
-| Müzik | `/çal`, `/müzik geç · durdur · duraklat · devam · şimdi · sıra · ses · döngü · karıştır · ayrıl` | YouTube araması/bağlantısı, Spotify (şarkı/albüm/liste → YouTube'da aranır), SoundCloud; bağlantılar güvenlik için yalnızca bilinen müzik/video sitelerinden (YouTube, Spotify, SoundCloud, Bandcamp, Twitch, Vimeo…) kabul edilir; çalma listeleri (100 şarkıya kadar); 5 dk boşta kalınca veya kanal boşalınca ayrılır |
+| Müzik | `/çal`, `/müzik geç · durdur · duraklat · devam · şimdi · sıra · ses · döngü · karıştır · ayrıl` | YouTube araması/bağlantısı, Spotify (şarkı/albüm/liste → YouTube'da aranır), SoundCloud; bağlantılar güvenlik için yalnızca bilinen müzik/video sitelerinden (YouTube, Spotify, SoundCloud, Bandcamp, Twitch, Vimeo…) kabul edilir; çalma listeleri (100 şarkıya kadar); 5 dk boşta kalınca veya kanal boşalınca ayrılır. `MUSIC_HELPER_TOKEN` doluysa **yardımcı müzik botu**: ana bot bir ses kanalında çalarken başka kanaldan gelen `/çal` isteğini ikinci bot karşılar |
+| Saat dilimi | `/saat-dilimi` | Üyenin kendi saat dilimi (varsayılan Türkiye); etkinlik saatleri buna göre okunur ve gösterilir. DM'de ve hesaba kurulu uygulamada da çalışır |
+| Giriş kapısı ve panik modu | (panelden, Koruma) | Profil fotoğrafı olmayan hesapları ve yasaklı isim desenlerine (`*` joker, en fazla 25) uyanları kapıda atar. **Panik modu**: baskın algılanınca ya da yıkım koruması tetiklenince sunucuyu kilitler, baskın modunu açar, son 10 dk'da giren 7 günden yeni hesapları tarayıp yetkililere bildirir. `/koruma baskın-bitir` ile biter |
+| Ses kaydı | `/kayıt başlat · durdur` | Ses kanalını kaydeder; yalnızca **Kayda katıl** butonuna basanların sesi yazılır. Her konuşmacı ayrı dosya + herkesin karışık kaydı (48 kHz Opus). En fazla 6 saat; dosyalar 7 gün sonra silinir, panelden indirilir |
+| Müzik istatistiği | `/fm bağla · kopar · kim-dinliyor · taçlar · haftalık` | AxBot'ta dinlenen şarkıların istatistiği: sanatçıyı en çok kim dinliyor, sanatçı taçları, haftalık özet. `/fm bağla` ile ListenBrainz hesabına da yazılır (scrobble) |
+| Rol yapma (RP) | `/rp oluştur · sil · liste` | Üye karakter açar; `önek:metin` diye yazdığı mesaj silinip webhook ile karakterin adı ve avatarıyla yeniden gönderilir. Metindeki `[[2d6+3]]` zar ifadeleri atılıp sonucu yazılır. Karakterler bellekte; mesaj başına veritabanına gidilmez |
+| Hub panelleri | `/ekonomi panel` · `/oyun panel` | Düğmeli kutu: her düğme aynı gruptaki bir alt komutu seçeneksiz çalıştırır (yalnızca paneli açan kullanır). Müzikte bu iş `/müzik şimdi` kartında |
+| Modül aç/kapa | (panelden) | Panelde kapatılan modülün komutları o sunucuya kaydedilmez (üye görmez) ve eski istemciden gelse de çalışmaz. Varsayılan hepsi açık; çekirdek komutlar (ping, yardım, mod…) kapanmaz |
 | Müzik+ | `/müzik 7-24 · otomatik · radyo · sözler · sar · sil · taşı · dj-rol · liste-kaydet · liste-çal · listelerim · liste-sil · söyle · filtre · efekt` | 7/24 modu, benzer şarkılarla otomatik çalma (YouTube Mix), 7 canlı radyo, lrclib şarkı sözleri; DJ rolü (kontrol komutlarını role kısıtlar); kişiye özel kayıtlı çalma listeleri (10 liste, 50'şer şarkı); `/müzik söyle` yazdığını ses kanalında sesli okur (200 karakter); `/müzik filtre` bass boost / nightcore / vaporwave / 8D (sıradaki şarkıdan itibaren); `/müzik efekt` sunucunun ve Discord'un ses panosu seslerini müziğin üstüne çalar |
+
+## Şablon dili
+
+Özel komut, otomatik cevap ve otomasyon metinleri aynı şablon dilini kullanır (`src/script.rs`). Sözdizimi `{ad}`
+ya da `{ad:argüman}`; iç içe yazılabilir, bilinmeyen `{…}` olduğu gibi kalır.
+
+| Yazım | Ne yapar |
+|---|---|
+| `{kullanıcı}` `{isim}` `{kanal}` `{sunucu}`… | Değişkenler (hangi değişkenin olduğu özelliğe göre değişir) |
+| `{1}`…`{9}`, `{argümanlar}` | Komuta yazılan argümanlar |
+| `{rastgele:a\|b\|c}` · `{sayı:1-100}` | Rastgele seçim · rastgele sayı |
+| `{küçük:…}` · `{büyük:…}` | Küçük / büyük harf |
+| `{ata:ad=değer}` · `{$ad}` | Yalnızca bu çalışmada geçerli değişken |
+| `{sayaç:ad}` · `{sayaç-oku:ad}` · `{sayaç-sıfırla:ad}` | Sunucuda kalıcı sayaç: bir artırıp göster · göster · sıfırla |
+| `{eğer:SOL==SAĞ\|doğruysa\|yanlışsa}` | Koşul; `==` `!=` `>` `<` `>=` `<=` ya da `~` (içinde geçer). İki taraf sayıysa sayı olarak karşılaştırılır |
+
+Örnekler:
+
+```
+Hoş geldin {kullanıcı}! Bugün {sayaç:karşılama}. gelen sensin.
+{eğer:{1}==|Bir isim yaz: !selam <isim>|Selam {1}, {rastgele:nasılsın?|naber?|hoş geldin!}}
+Zar: {sayı:1-6} · {eğer:{sayı:1-100}>90|🎉 Şanslı gün!|Bir dahaki sefere.}
+```
+
+Güvenlik: üyenin yazdığı metin (argümanlar, mesaj) hiçbir zaman şablon olarak yeniden işlenmez; işlem sayısı,
+iç içe derinlik, çıktı uzunluğu ve sayaç sayısı sınırlıdır.
 
 ## Çalıştırma
 
@@ -115,7 +148,9 @@ bağlantı verir; oturum Redis'te 7 gün tutulur, formlar CSRF korumalıdır. `.
 sahip/takım) durum kartlarını, canlı logları ve yeniden başlatmayı görür; diğerleri sadece 'Sunucuyu Yönet'
 izni olan sunucuları. Sunucuda (Docker) `tunnel` servisi (cloudflared hızlı tünel, hesapsız) dışarıya
 `https://….trycloudflare.com` adresi verir; bot adresi `TUNNEL_METRICS_URL/quicktunnel`'dan öğrenir.
-Sabit adres istenirse `WEB_PUBLIC_URL`.
+Sabit adres istenirse `WEB_PUBLIC_URL`. Panel arayüzü Pico CSS ile yazılmıştır (`src/panel/pico.min.css`, dış kaynak yüklenmez).
+
+Web doğrulamada ziyaretçi IP'si `TRUSTED_PROXY` ayarına göre okunur: `cloudflare` yalnızca tünelden (yerel/özel ağdan) gelen bağlantıdaki `cf-connecting-ip` başlığına güvenir; `none` bağlantının kendi adresini kullanır ve yerel/özel adresleri iz saymaz. `x-forwarded-for` hiç okunmaz (istemci kendisi yazabilir).
 
 ## 7/24 sunucuda çalıştırma
 
@@ -151,6 +186,9 @@ YouTube veri merkezi IP'lerini sık engeller: sunucuda YouTube müziği çalış
 | `DATABASE_MAX_CONNECTIONS` | | Veritabanı bağlantı sınırı (varsayılan 5) |
 | `MUSIC_RAM_CACHE_MB` | | Müzik RAM önbelleği (varsayılan 32 MB, en fazla 1024; `0` kapatır) |
 | `TWITCH_CLIENT_ID/SECRET`, `KICK_CLIENT_ID/SECRET` | | Yayın duyuruları |
+| `MUSIC_HELPER_TOKEN` | | İkinci (yardımcı) müzik botunun token'ı (Developer Portal'da ayrı uygulama) |
+| `WEB_BIND`, `WEB_PUBLIC_URL` | | Web sunucusunun dinlediği adres (varsayılan `127.0.0.1:8080`) ve sabit dış adresi |
+| `TRUSTED_PROXY` | | Web doğrulamada IP kaynağı: `cloudflare` \| `none`. Boşsa tünel (`TUNNEL_METRICS_URL`) varsa `cloudflare`, yoksa `none` |
 | `RUST_LOG` | | Log seviyesi, örn. `info,serenity=warn,sqlx=warn` |
 | `LOG_DIR` | | Log dosyalarının klasörü (varsayılan `logs`); boşsa sadece konsola yazılır |
 
