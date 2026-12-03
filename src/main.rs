@@ -556,6 +556,7 @@ async fn run() -> anyhow::Result<()> {
                         scheduler: Arc::clone(&scheduler),
                         music: music.clone(),
                         event_bus: event_bus.clone(),
+                        trusted_proxy: web_config.trusted_proxy,
                     },
                 );
                 if let Some(metrics) = &web_config.tunnel_metrics {

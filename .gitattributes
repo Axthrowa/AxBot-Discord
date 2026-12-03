@@ -2,3 +2,8 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.sql text eol=lf
+# Bu üç migrasyon veritabanlarına CRLF satır sonuyla uygulandı; sqlx dosyanın baytlarının özetini saklar ve
+# açılışta karşılaştırır. Satır sonu değişirse mevcut veritabanında bot açılmaz. Olduğu gibi bırak.
+migrations/20261125000001_animal_market.sql -text
+migrations/20261125000002_music_listens.sql -text
+migrations/20261125000003_listenbrainz.sql -text

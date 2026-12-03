@@ -314,30 +314,31 @@ mod tests {
     }
 
     #[test]
-    fn draft_becomes_an_automation() {
+    fn draft_becomes_an_automation() -> Result<(), Box<dyn std::error::Error>> {
         let draft: AutomationDraft = serde_json::from_str(
             r##"{"name": "Katılana rol", "trigger": "member_join", "add_roles": ["üye"], "message": "Hoş geldin {kullanıcı}", "message_channel": "#Hoş Geldin"}"##,
-        )
-        .unwrap();
-        let a = to_automation(draft, &roles(), &channels()).unwrap();
+        )?;
+        let a = to_automation(draft, &roles(), &channels())?;
         assert_eq!(a.trigger, Trigger::MemberJoin);
         assert_eq!(a.add_roles, vec![1]);
         assert_eq!(a.message_channel, Some(10));
         assert!(a.enabled && a.webhook_url.is_none());
         let text = describe(&a, &roles(), &channels());
         assert!(text.contains("@Üye") && text.contains("#hoş-geldin"), "{text}");
+        Ok(())
     }
 
     #[test]
-    fn made_up_names_and_empty_rules_are_refused() {
-        let bad: AutomationDraft = serde_json::from_str(r#"{"trigger": "member_join", "add_roles": ["Kral"]}"#).unwrap();
-        assert!(to_automation(bad, &roles(), &channels()).unwrap_err().contains("Kral"));
-        let empty: AutomationDraft = serde_json::from_str(r#"{"trigger": "member_join"}"#).unwrap();
+    fn made_up_names_and_empty_rules_are_refused() -> Result<(), serde_json::Error> {
+        let bad: AutomationDraft = serde_json::from_str(r#"{"trigger": "member_join", "add_roles": ["Kral"]}"#)?;
+        assert!(to_automation(bad, &roles(), &channels()).err().is_some_and(|e| e.contains("Kral")));
+        let empty: AutomationDraft = serde_json::from_str(r#"{"trigger": "member_join"}"#)?;
         assert!(to_automation(empty, &roles(), &channels()).is_err());
-        let refused: AutomationDraft = serde_json::from_str(r#"{"error": "Yasaklama desteklenmiyor"}"#).unwrap();
-        assert_eq!(to_automation(refused, &roles(), &channels()).unwrap_err(), "Yasaklama desteklenmiyor");
-        let unknown: AutomationDraft = serde_json::from_str(r#"{"trigger": "uzay", "dm": "x"}"#).unwrap();
+        let refused: AutomationDraft = serde_json::from_str(r#"{"error": "Yasaklama desteklenmiyor"}"#)?;
+        assert_eq!(to_automation(refused, &roles(), &channels()).err().as_deref(), Some("Yasaklama desteklenmiyor"));
+        let unknown: AutomationDraft = serde_json::from_str(r#"{"trigger": "uzay", "dm": "x"}"#)?;
         assert!(to_automation(unknown, &roles(), &channels()).is_err());
+        Ok(())
     }
 
     #[test]
