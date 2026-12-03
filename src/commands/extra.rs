@@ -136,13 +136,13 @@ impl FontChoice {
 }
 
 /// Rütbe kartını özelleştir; profilini gör, itibar ver.
-#[poise::command(slash_command, guild_only, rename = "kartım", subcommands("kart_ayarla", "kart_sifirla", "profil", "rep"), subcommand_required, category = "Seviye")]
+#[poise::command(slash_command, rename = "kartım", subcommands("kart_ayarla", "kart_sifirla", "profil", "rep"), subcommand_required, category = "Seviye", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
 pub async fn kartim(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
 /// Rütbe kartının rengini, arka plan resmini ya da yazı tipini değiştirir.
-#[poise::command(slash_command, guild_only, rename = "ayarla", user_cooldown = 10)]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "ayarla", user_cooldown = 10)]
 async fn kart_ayarla(
     ctx: Context<'_>,
     #[description = "Vurgu rengi (#RRGGBB, ör. #FF8800)"]
@@ -187,7 +187,7 @@ async fn kart_ayarla(
 }
 
 /// Rütbe kartını varsayılana döndürür (yöneticiler başkasınınkini de sıfırlayabilir).
-#[poise::command(slash_command, guild_only, rename = "sıfırla")]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "sıfırla")]
 async fn kart_sifirla(
     ctx: Context<'_>,
     #[description = "Kartı sıfırlanacak üye (yalnızca yöneticiler; boşsa sen)"]

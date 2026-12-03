@@ -16,7 +16,7 @@ use crate::leveling::formula;
 use crate::profile::{self, RepOutcome};
 
 /// Bir üyenin profilini gösterir: seviye kartı, bakiye, itibar ve başarımlar.
-#[poise::command(slash_command, guild_only, rename = "profil", user_cooldown = 5)]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "profil", user_cooldown = 5)]
 pub async fn profil(
     ctx: Context<'_>,
     #[rename = "kullanıcı"]
@@ -94,7 +94,7 @@ pub async fn profil(
 }
 
 /// Bir üyeye itibar puanı verir (günde bir kez).
-#[poise::command(slash_command, guild_only, rename = "rep")]
+#[poise::command(slash_command, check = "super::in_bot_guild", rename = "rep")]
 pub async fn rep(
     ctx: Context<'_>,
     #[rename = "kullanıcı"]
