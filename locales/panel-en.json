@@ -1622,5 +1622,22 @@
  "🧹 Temizle{}": "🧹 Clear{}",
  "🩺 Sağlık kontrolü": "🩺 Health check",
  "Şu akışlar son 15 dakikadır okunamıyor: {}.": "These feeds couldn't be read for the last 15 minutes: {}.",
- "Kaynağın hâlâ herkese açık olduğunu kontrol et. X / Instagram / TikTok ise RSS köprüsü (RSSHub) çalışıyor mu ve oturum bilgisi güncel mi, bot sahibine sor.": "Check that the source is still public. For X / Instagram / TikTok, ask the bot owner whether the RSS bridge (RSSHub) is running and its login details are current."
+ "Kaynağın hâlâ herkese açık olduğunu kontrol et. X / Instagram / TikTok ise RSS köprüsü (RSSHub) çalışıyor mu ve oturum bilgisi güncel mi, bot sahibine sor.": "Check that the source is still public. For X / Instagram / TikTok, ask the bot owner whether the RSS bridge (RSSHub) is running and its login details are current.",
+ "Dolandırıcı bağlantılar": "Scam links",
+ "Bilinen oltalama (sahte Nitro, Steam vb.) sitelerinin bağlantıları; alt alan adları dahil. Tetikleyen üye ayrıca süreli susturulur.": "Links to known phishing sites (fake Nitro, Steam, etc.), subdomains included. The member who posts one is also timed out.",
+ "İşaretli medya": "Flagged media",
+ "Discord'un içerik taramasının açık, şiddet ya da kendine zarar içerikli diye işaretlediği resim ve videolar. Yaş sınırlı kanallarda çalışmaz.": "Images and videos that Discord's content scan flagged as explicit, gore or self-harm. Does not apply in age-restricted channels.",
+ "Dolandırıcılık ve işaretli medya": "Scams and flagged media",
+ "Dolandırıcı bağlantı: susturma süresi (dakika)": "Scam link: timeout length (minutes)",
+ "Bağlantıyı paylaşan hesap çoğunlukla ele geçirilmiştir; susturmak yayılmayı durdurur. 0 = susturma.": "The account that posts the link is usually compromised; a timeout stops it spreading. 0 = no timeout.",
+ "Kendine zarar içerikli medya paylaşan üyeye destek mesajı gönder": "Send a support message to members who share self-harm media",
+ "Kendine zarar içerikli medyada üye hiçbir zaman uyarılmaz; olay kayıt kanalına yetkililer için sessiz bir not düşülür (üye başına saatte bir).": "Members are never warned for self-harm media; a quiet note for staff is posted to the event log channel (once per member per hour).",
+ "Dolandırıcı bağlantı kuralı açık ama oltalama listesi bir gündür güncellenemedi (ya da hiç indirilemedi); yeni siteler yakalanmayabilir.": "The scam link rule is on but the phishing list has not updated for a day (or was never downloaded); new sites may be missed.",
+ "Botun GitHub'a (raw.githubusercontent.com) erişebildiğini kontrol et. Liste 6 saatte bir yeniden denenir.": "Check that the bot can reach GitHub (raw.githubusercontent.com). The list is retried every 6 hours.",
+ "Panikte sunucu davetlerini de durdur": "Also pause server invites during panic",
+ "Discord tarafında baskın modu süresince kimse davetle katılamaz. Baskın bitince ya da kilit açılınca davetler geri açılır.": "On Discord's side, nobody can join through an invite while raid mode lasts. Invites reopen when the raid ends or the lock is lifted.",
+ "Panikte üyeler arası özel mesajları da durdur": "Also pause DMs between members during panic",
+ "Arkadaş olmayan üyeler bu sunucu üzerinden birbirine DM atamaz (DM spam baskınlarına karşı).": "Members who are not friends cannot DM each other through this server (against DM spam raids).",
+ "Discord'un kendi baskın / DM spam tespitinde panik modunu başlat": "Start panic mode when Discord itself detects a raid / DM spam",
+ "Kapalıyken de Discord'un tespiti olay kayıt kanalına bildirilir.": "Even when off, Discord's detection is reported to the event log channel."
 }

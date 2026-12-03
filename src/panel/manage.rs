@@ -720,6 +720,24 @@ pub static GATE: Schema = Schema {
             kind: Kind::Bool,
         },
         Field {
+            key: "pause_invites",
+            label: "Panikte sunucu davetlerini de durdur",
+            hint: "Discord tarafında baskın modu süresince kimse davetle katılamaz. Baskın bitince ya da kilit açılınca davetler geri açılır.",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "pause_dms",
+            label: "Panikte üyeler arası özel mesajları da durdur",
+            hint: "Arkadaş olmayan üyeler bu sunucu üzerinden birbirine DM atamaz (DM spam baskınlarına karşı).",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "panic_on_discord_alert",
+            label: "Discord'un kendi baskın / DM spam tespitinde panik modunu başlat",
+            hint: "Kapalıyken de Discord'un tespiti olay kayıt kanalına bildirilir.",
+            kind: Kind::Bool,
+        },
+        Field {
             key: "patterns",
             label: "Yasaklı isim desenleri",
             hint: "",

@@ -50,6 +50,8 @@ pub enum Violation {
     Spoilers,
     Mentions,
     Zalgo,
+    Phishing,
+    FlaggedMedia,
 }
 
 impl Violation {
@@ -66,6 +68,8 @@ impl Violation {
             Self::Spoilers => "aşırı spoiler",
             Self::Mentions => "aşırı bahsetme",
             Self::Zalgo => "zalgo",
+            Self::Phishing => "dolandırıcı bağlantı",
+            Self::FlaggedMedia => "işaretli medya",
         }
     }
 
@@ -82,6 +86,8 @@ impl Violation {
             Self::Spoilers => "tek mesajda bu kadar çok spoiler kullanma.",
             Self::Mentions => "tek mesajda bu kadar çok kişiyi etiketleme.",
             Self::Zalgo => "lütfen bozuk (zalgo) yazı kullanma.",
+            Self::Phishing => "bu bağlantı bilinen bir dolandırıcılık sitesine gidiyor. Hesabın ele geçirildiyse hemen şifreni değiştir.",
+            Self::FlaggedMedia => "bu içerik bu kanalda paylaşılamaz.",
         }
     }
 

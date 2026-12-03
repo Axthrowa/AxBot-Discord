@@ -13,7 +13,7 @@ const SCAN_SECS: i64 = 10 * 60;
 /// Panik taramasında "yeni hesap" sayılan yaş.
 const NEW_ACCOUNT_DAYS: i64 = 7;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GateSettings {
     pub enabled: bool,
@@ -22,6 +22,18 @@ pub struct GateSettings {
     pub patterns: Vec<NamePattern>,
     /// Baskın algılanınca ya da yıkım koruması tetiklenince sunucu kilitlenir.
     pub panic: bool,
+    /// Panikte sunucu davetleri de Discord tarafında durdurulur (baskın modu süresince).
+    pub pause_invites: bool,
+    /// Panikte üyeler arası özel mesajlar da durdurulur.
+    pub pause_dms: bool,
+    /// Discord'un kendi baskın / DM spam tespiti gelince panik modu başlar.
+    pub panic_on_discord_alert: bool,
+}
+
+impl Default for GateSettings {
+    fn default() -> Self {
+        Self { enabled: false, no_avatar: false, patterns: Vec::new(), panic: false, pause_invites: true, pause_dms: false, panic_on_discord_alert: false }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +100,7 @@ pub async fn panic(ctx: &serenity::Context, data: &Data, guild_id: GuildId, why:
     if let Err(e) = crate::members::start_raid_mode(&data.redis, guild_id).await {
         warn!(guild = %guild_id, error = %e, "Panik modu: baskın modu açılamadı");
     }
+    let paused = pause_discord(ctx, guild_id, &settings).await;
 
     let now = serenity::Timestamp::now().unix_timestamp();
     let recent: Vec<(serenity::UserId, bool)> = ctx.cache.guild(guild_id).map_or_else(Vec::new, |g| {
@@ -114,12 +127,34 @@ pub async fn panic(ctx: &serenity::Context, data: &Data, guild_id: GuildId, why:
         guild_id,
         "🚨 Panik modu",
         format!(
-            "Sebep: {why}. {locked}; {} dakika boyunca {NEW_ACCOUNT_DAYS} günden yeni hesaplar atılacak.\n{scan}\n\
+            "Sebep: {why}. {locked}; {} dakika boyunca {NEW_ACCOUNT_DAYS} günden yeni hesaplar atılacak.{paused}\n{scan}\n\
              Açmak için: `/koruma kilit durum:Kilidi aç` ve `/koruma baskın-bitir`",
             crate::members::RAID_MODE_SECS / 60
         ),
     )
     .await;
+}
+
+/// Ayara göre davetleri / özel mesajları Discord tarafında baskın modu süresince durdurur; duyuru için kısa metin döner.
+async fn pause_discord(ctx: &serenity::Context, guild_id: GuildId, settings: &GateSettings) -> String {
+    use crate::incidents::Change;
+    if !settings.pause_invites && !settings.pause_dms {
+        return String::new();
+    }
+    let secs = i64::try_from(crate::members::RAID_MODE_SECS).unwrap_or(crate::incidents::MAX_SECS);
+    let pick = |on: bool| if on { Change::PauseFor(secs) } else { Change::Keep };
+    let what = match (settings.pause_invites, settings.pause_dms) {
+        (true, true) => "Davetler ve üyeler arası özel mesajlar",
+        (true, false) => "Davetler",
+        _ => "Üyeler arası özel mesajlar",
+    };
+    match crate::incidents::apply(ctx, guild_id, pick(settings.pause_invites), pick(settings.pause_dms)).await {
+        Ok(()) => format!("\n{what} Discord tarafında aynı süre durduruldu."),
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Panik modu: davet / DM durdurulamadı");
+            format!("\n⚠️ {what} durdurulamadı (botun 'Sunucuyu Yönet' izni olmalı).")
+        }
+    }
 }
 
 #[cfg(test)]
