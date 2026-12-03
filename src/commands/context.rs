@@ -187,7 +187,7 @@ struct NoteModal {
     note: String,
 }
 
-/// Üyeye yetkili notu ekler (`/üye-notu ekle` ile aynı).
+/// Üyeye yetkili notu ekler (`/üye not-ekle` ile aynı).
 #[poise::command(context_menu_command = "Not ekle", guild_only, required_permissions = "MODERATE_MEMBERS", default_member_permissions = "MODERATE_MEMBERS")]
 pub async fn not_ekle_menu(ctx: AppContext<'_>, user: serenity::User) -> Result<(), Error> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -200,7 +200,7 @@ pub async fn not_ekle_menu(ctx: AppContext<'_>, user: serenity::User) -> Result<
     let (guild, target) = (snowflake(guild_id.get())?, snowflake(user.id.get())?);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mod_notes WHERE guild_id = $1 AND user_id = $2").bind(guild).bind(target).fetch_one(db).await?;
     let text = if count >= super::notes::MAX_NOTES_PER_USER {
-        "Bu üyenin not sınırı dolmuş; `/üye-notu sil` ile eskilerden kaldır.".to_owned()
+        "Bu üyenin not sınırı dolmuş; `/üye not-sil` ile eskilerden kaldır.".to_owned()
     } else {
         let id: i64 = sqlx::query_scalar("INSERT INTO mod_notes (guild_id, user_id, author_id, note) VALUES ($1, $2, $3, $4) RETURNING id")
             .bind(guild)
