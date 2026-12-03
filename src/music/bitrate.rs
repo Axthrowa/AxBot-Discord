@@ -111,6 +111,8 @@ impl Shared {
     /// `restore_bitrate` gibi, ama Discord isteği arka planda (ayrılma / ses olayı beklemesin).
     /// Kayıt hemen silinir: hemen yeniden katılan bot kanalı yeniden yükseltir.
     pub(crate) fn restore_bitrate_later(&self, guild_id: GuildId) {
+        // Bütün ayrılma yolları buradan geçer; ses kanalı durumu da silinir.
+        self.clear_status(guild_id);
         if let Some((_, boost)) = self.boosted.remove(&guild_id) {
             tokio::spawn(undo(boost, guild_id, self.redis.clone()));
         }

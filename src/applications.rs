@@ -337,6 +337,13 @@ async fn open_form(ctx: &serenity::Context, data: &Data, interaction: &Component
         }
     }
     let questions = questions_of(&form);
+    if questions.len() <= modals::MAX_FIELDS {
+        // Form 2.0: bütün sorular tek pencerede (metin, seçenek / onay grubu, dosya yükleme).
+        let custom_id = format!("{PREFIX}form:{}", form.id);
+        modals::open(&ctx.http, interaction.id, &interaction.token, &custom_id, &form.name, form_components(&questions)).await?;
+        return Ok(());
+    }
+    // Beşten çok soru: eski akış (metin modalı → seçim menüleri → dosyalar DM ile).
     let fields: Vec<CreateActionRow> = questions
         .iter()
         .enumerate()
@@ -354,7 +361,7 @@ async fn open_form(ctx: &serenity::Context, data: &Data, interaction: &Component
             return Ok(());
         }
         let Some(guild_id) = interaction.guild_id else { return Ok(()) };
-        let text = finalize(ctx, data, guild_id, &interaction.user, &form, vec![None; questions.len()]).await?;
+        let text = finalize(ctx, data, guild_id, &interaction.user, &form, vec![None; questions.len()], None).await?;
         return ephemeral(ctx, interaction, &text).await;
     }
     let title: String = form.name.chars().take(45).collect();
@@ -392,7 +399,7 @@ async fn send_draft(ctx: &serenity::Context, data: &Data, interaction: &Componen
     }
     let mut conn = data.redis.clone();
     let _: Result<(), _> = redis::cmd("DEL").arg(draft_key(form_id, interaction.user.id)).query_async::<()>(&mut conn).await;
-    let text = finalize(ctx, data, guild_id, &interaction.user, &form, answers).await?;
+    let text = finalize(ctx, data, guild_id, &interaction.user, &form, answers, None).await?;
     let done = CreateInteractionResponseMessage::new().content(text).components(Vec::new());
     interaction.create_response(ctx, CreateInteractionResponse::UpdateMessage(done)).await?;
     Ok(())
@@ -404,6 +411,7 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
     };
     match kind {
         "submit" => submit(ctx, data, modal, id).await,
+        "form" => submit_form(ctx, data, modal, id).await,
         "reason" => {
             let reason = modals::values(modal).into_iter().next().filter(|r| !r.trim().is_empty());
             review_from_modal(ctx, &data.db, modal, id, reason).await
@@ -426,7 +434,7 @@ async fn submit(ctx: &serenity::Context, data: &Data, modal: &ModalInteraction, 
         modal.create_response(ctx, CreateInteractionResponse::Message(menu_message(&form))).await?;
         return Ok(());
     }
-    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers).await?;
+    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, None).await?;
     modal_reply(ctx, modal, &text).await
 }
 
@@ -445,7 +453,16 @@ fn file_key(user: UserId) -> String {
 }
 
 /// Başvuruyu kaydeder ve yetkili kanalına gönderir; başvurana gösterilecek metni döner.
-async fn finalize(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: &serenity::User, form: &Form, answers: Vec<Option<String>>) -> anyhow::Result<String> {
+/// `uploaded`: Form 2.0 ile yüklenen dosyalar (soru, dosyalar); `None` ise dosya soruları DM ile istenir.
+async fn finalize(
+    ctx: &serenity::Context,
+    data: &Data,
+    guild_id: GuildId,
+    user: &serenity::User,
+    form: &Form,
+    answers: Vec<Option<String>>,
+    uploaded: Option<Vec<(String, Vec<modals::Upload>)>>,
+) -> anyhow::Result<String> {
     let db = &data.db;
     let Some(channel) = form.review_channel() else {
         return Ok("Başvuru kanalı ayarlı değil.".to_owned());
@@ -459,7 +476,7 @@ async fn finalize(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user:
         .iter()
         .zip(answers.into_iter().chain(std::iter::repeat(None)))
         .map(|(q, a)| match q {
-            Question::File(_) => "📎 DM ile bekleniyor".to_owned(),
+            Question::File(_) if uploaded.is_none() => "📎 DM ile bekleniyor".to_owned(),
             _ => a.unwrap_or_default(),
         })
         .collect();
@@ -502,7 +519,9 @@ async fn finalize(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user:
     };
     info!(guild = %guild_id, form = %form.name, application = id, "Başvuru alındı");
     let mut text = format!("✅ **{}** başvurun alındı! Sonuç sana DM ile bildirilecek.", form.name);
-    if let Some(first) = files.first() {
+    if let Some(uploaded) = uploaded {
+        tokio::spawn(forward_uploads(ctx.http.clone(), channel, message.id, id, user.id, uploaded));
+    } else if let Some(first) = files.first() {
         let wait = FileWait { app: id, channel: channel.get(), message: message.id.get(), guild: guild_id.get(), pending: files.clone() };
         let mut conn = data.redis.clone();
         let _: () = redis::cmd("SET").arg(file_key(user.id)).arg(serde_json::to_string(&wait)?).arg("EX").arg(FILE_SECS).query_async(&mut conn).await?;
@@ -514,6 +533,110 @@ async fn finalize(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user:
         });
     }
     Ok(text)
+}
+
+/// Form 2.0 penceresinin bileşenleri (soru sırasıyla, en fazla 5).
+fn form_components(questions: &[Question]) -> Vec<serde_json::Value> {
+    questions
+        .iter()
+        .enumerate()
+        .map(|(i, question)| {
+            let id = format!("q{i}");
+            match question {
+                Question::Text(t) => modals::label(t, modals::paragraph(&id, ANSWER_MAX)),
+                Question::Choice { title, options, multi: false } => modals::label(title, modals::single_choice(&id, options)),
+                Question::Choice { title, options, multi: true } => modals::label(title, modals::multi_choice(&id, options, 1)),
+                Question::Confirm(t) => modals::label(t, modals::multi_choice(&id, &[CONFIRMED.to_owned()], 1)),
+                Question::File(t) => modals::label(t, modals::file_upload(&id, MAX_FILES)),
+            }
+        })
+        .collect()
+}
+
+const CONFIRMED: &str = "✅ Onaylıyorum";
+
+/// Seçenek grubunun / menünün sıra numaralarını seçenek metnine çevirir.
+fn picked(options: &[String], answer: &modals::Answer) -> Option<String> {
+    let indices: Vec<&str> = match answer {
+        modals::Answer::Text(t) => vec![t.as_str()],
+        modals::Answer::Many(v) => v.iter().map(String::as_str).collect(),
+        modals::Answer::Flag(_) => Vec::new(),
+    };
+    let chosen: Vec<&str> = indices.iter().filter_map(|i| i.parse::<usize>().ok()).filter_map(|i| options.get(i)).map(String::as_str).collect();
+    (!chosen.is_empty()).then(|| chosen.join(", "))
+}
+
+/// Form 2.0 cevabı: bütün sorular tek pencereden gelir.
+async fn submit_form(ctx: &serenity::Context, data: &Data, modal: &ModalInteraction, form_id: i64) -> anyhow::Result<()> {
+    let (Some(guild_id), Some(form)) = (modal.guild_id, form_by_id(&data.db, form_id).await?) else {
+        return modal_reply(ctx, modal, "Bu başvuru formu artık yok.").await;
+    };
+    let got = modals::answers(&modal.data.raw_components);
+    let mut answers = Vec::new();
+    let mut uploaded = Vec::new();
+    for (i, question) in questions_of(&form).iter().enumerate() {
+        let answer = got.get(&format!("q{i}"));
+        let text = match (question, answer) {
+            (Question::Text(_), Some(modals::Answer::Text(t))) => Some(t.trim().to_owned()),
+            (Question::Choice { options, .. }, Some(a)) => picked(options, a),
+            (Question::Confirm(_), Some(a)) => picked(&[CONFIRMED.to_owned()], a),
+            (Question::File(t), Some(modals::Answer::Many(ids))) => {
+                let files = modals::uploads(modal.data.resolved.as_ref(), ids);
+                let names = files.iter().map(|f| f.filename.as_str()).collect::<Vec<_>>().join(", ");
+                uploaded.push((t.clone(), files));
+                Some(names)
+            }
+            _ => None,
+        };
+        let Some(text) = text.filter(|t| !t.is_empty()) else {
+            // Form güncellendiyse eski pencere uyuşmayabilir.
+            return modal_reply(ctx, modal, &format!("❌ **{}** cevapsız kaldı; **Başvur** butonuna tekrar bas.", question.title())).await;
+        };
+        answers.push(Some(text));
+    }
+    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, Some(uploaded)).await?;
+    modal_reply(ctx, modal, &text).await
+}
+
+/// Formla yüklenen dosyaları başvuru mesajına cevap olarak yetkili kanalına iletir; büyükler bağlantı olur.
+async fn forward_uploads(
+    http: std::sync::Arc<serenity::Http>,
+    channel: ChannelId,
+    message: MessageId,
+    app: i64,
+    user: UserId,
+    uploaded: Vec<(String, Vec<modals::Upload>)>,
+) {
+    for (question, files) in uploaded {
+        let mut attachments = Vec::new();
+        let mut links = Vec::new();
+        for file in files.into_iter().take(MAX_FILES) {
+            if file.size <= u64::from(FILE_MAX_BYTES) {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), CreateAttachment::url(&http, &file.url)).await {
+                    Ok(Ok(attachment)) => {
+                        attachments.push(attachment);
+                        continue;
+                    }
+                    Ok(Err(e)) => warn!(application = app, error = %e, "Başvuru dosyası indirilemedi"),
+                    Err(_) => warn!(application = app, "Başvuru dosyası indirme zaman aşımı"),
+                }
+            }
+            links.push(format!("[{}](<{}>)", file.filename.replace(['[', ']'], ""), file.url));
+        }
+        let mut content = format!("📎 Başvuru #{app} — **{question}** ({})", user.mention());
+        if !links.is_empty() {
+            content.push_str("\nBüyük ya da indirilemeyen dosyalar (bağlantı bir süre sonra geçersiz olur): ");
+            content.push_str(&links.join(", "));
+        }
+        let post = CreateMessage::new()
+            .content(content.chars().take(2000).collect::<String>())
+            .allowed_mentions(CreateAllowedMentions::new())
+            .reference_message((channel, message))
+            .files(attachments);
+        if let Err(e) = channel.send_message(&http, post).await {
+            warn!(application = app, error = %e, "Başvuru dosyası yetkili kanalına gönderilemedi");
+        }
+    }
 }
 
 fn file_prompt(form: &str, question: &str) -> String {

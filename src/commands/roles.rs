@@ -30,7 +30,8 @@ const MAX_PENDING: i64 = 500;
         "sureli_ver",
         "sureli_al",
         "sureliler",
-        "toplu"
+        "toplu",
+        "etiket_durumu"
     ),
     subcommand_required,
     category = "Topluluk"
@@ -125,6 +126,25 @@ async fn sureli_al(
     }
     ctx.http().remove_member_role(guild, üye.user.id, rol.id, Some("Süreli rol erken geri alındı")).await?;
     reply_private(ctx, format!("✅ {} üyesinden {} rolü alındı.", üye.user.id.mention(), rol.id.mention())).await
+}
+
+/// Sunucu etiketini taşıyan üye sayısı ve etiket rolü.
+#[poise::command(slash_command, guild_only, rename = "etiket-durumu")]
+async fn etiket_durumu(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = guild_id(ctx)?;
+    let settings = ctx.data().settings.get::<crate::servertag::ServerTagSettings>(&ctx.data().db, guild_id).await?;
+    let role = settings.role.map(serenity::RoleId::new);
+    let (wearing, with_role) = crate::servertag::counts(ctx.serenity_context(), guild_id, role);
+    let mut text = format!("🏷️ Sunucu etiketini taşıdığı bilinen üye: **{wearing}**");
+    match role.filter(|_| settings.enabled) {
+        Some(role) => text.push_str(&format!("
+{} rolündeki üye: **{with_role}**", role.mention())),
+        None => text.push_str("
+Etiket rolü kapalı (panel → Sunucu etiketi)."),
+    }
+    text.push_str("
+-# Etiket bilgisi üye mesaj yazınca (ya da açıksa saatlik taramada) güncellenir.");
+    reply_private(ctx, text).await
 }
 
 /// Bekleyen süreli rolleri listeler.

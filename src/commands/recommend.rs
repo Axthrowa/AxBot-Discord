@@ -23,7 +23,7 @@ static RECENT_PICKS: LazyLock<DashMap<ChannelId, VecDeque<String>>> = LazyLock::
 const UNREACHABLE: &str = "❌ Öneri kaynağına şu an ulaşılamıyor. Biraz sonra tekrar dene.";
 
 /// Film, dizi ya da oyun önerisi.
-#[poise::command(slash_command, guild_only, rename = "tavsiye", subcommands("film", "dizi", "oyun", "ara"), subcommand_required, category = "Eğlence")]
+#[poise::command(slash_command, rename = "tavsiye", subcommands("film", "dizi", "oyun", "ara"), subcommand_required, category = "Eğlence", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
 pub async fn tavsiye(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
@@ -51,7 +51,7 @@ async fn game_genres(_ctx: Context<'_>, partial: &str) -> Vec<serenity::Autocomp
 }
 
 /// Film önerir (feelm.org / TMDB).
-#[poise::command(slash_command, guild_only, user_cooldown = 3)]
+#[poise::command(slash_command, user_cooldown = 3)]
 async fn film(
     ctx: Context<'_>,
     #[rename = "tür"]
@@ -73,7 +73,7 @@ async fn film(
 }
 
 /// Dizi önerir (feelm.org / TMDB).
-#[poise::command(slash_command, guild_only, user_cooldown = 3)]
+#[poise::command(slash_command, user_cooldown = 3)]
 async fn dizi(
     ctx: Context<'_>,
     #[rename = "tür"]
@@ -95,7 +95,7 @@ async fn dizi(
 }
 
 /// Oyun önerir (feelm.org / RAWG).
-#[poise::command(slash_command, guild_only, user_cooldown = 3)]
+#[poise::command(slash_command, user_cooldown = 3)]
 async fn oyun(
     ctx: Context<'_>,
     #[rename = "tür"]
@@ -117,7 +117,7 @@ async fn oyun(
 }
 
 /// Film, dizi ya da oyun arar.
-#[poise::command(slash_command, guild_only, user_cooldown = 3)]
+#[poise::command(slash_command, user_cooldown = 3)]
 async fn ara(
     ctx: Context<'_>,
     #[description = "Ad (ör. Batman, The Witcher)"]

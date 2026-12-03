@@ -120,6 +120,25 @@ pub const MODULES: &[Module] = &[
         schema: None,
     },
     Module {
+        slug: "sunucu-etiketi",
+        icon: "🏷️",
+        name: "Sunucu etiketi",
+        about: "Sunucunun etiketini (Server Tag) profilinde taşıyan üyeye rol verir, çıkarınca alır; isteğe bağlı teşekkür mesajı.",
+        group: "karsilama",
+        commands: &[],
+        schema: Some(&crate::panel::community::SERVER_TAG),
+    },
+    Module {
+        slug: "uye-kayit",
+        icon: "📝",
+        name: "Üye kaydı",
+        about: "Yeni üye kayıtsız rolüyle girer; yetkili isim, yaş ve kayıt rolüyle kaydeder. İstersen üye butonla kendi kaydolur.",
+        group: "karsilama",
+        // `/üye` notları da taşıdığı için modül kapanınca komut kalır; kayıt alt komutları "kapalı" der.
+        commands: &[],
+        schema: Some(&crate::panel::community::REGISTRATION),
+    },
+    Module {
         slug: "tepki-rol",
         icon: "🎭",
         name: "Rol menüleri",

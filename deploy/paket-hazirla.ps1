@@ -1,4 +1,4 @@
-﻿# Arkadaşının sunucusuna yüklenecek tek dosyalık paketi hazırlar: dist\AxBot-sunucu.tar.gz
+# Arkadaşının sunucusuna yüklenecek tek dosyalık paketi hazırlar: dist\AxBot-sunucu.tar.gz
 #
 # İçinde: hazır derlenmiş bot imajı (x86_64), veritabanı yedeği, ayarlar (.env), kaynak kod
 # (ARM sunucularda orada derlemek için) ve kurulum betiği kur.sh + BENIOKU.txt.
@@ -49,7 +49,7 @@ if (-not $VeriYok) {
 }
 
 Step 'Dosyalar kopyalanıyor'
-foreach ($item in @('.env', '.dockerignore', 'docker-compose.yml', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'src', 'assets', 'migrations', 'searxng')) {
+foreach ($item in @('.env', '.dockerignore', 'docker-compose.yml', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'src', 'vendor', 'assets', 'migrations', 'searxng')) {
     Copy-Item -Recurse -Force (Join-Path $root $item) $pkg
 }
 New-Item -ItemType Directory -Force (Join-Path $pkg 'deploy') | Out-Null

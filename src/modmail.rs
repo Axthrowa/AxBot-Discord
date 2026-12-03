@@ -122,7 +122,8 @@ async fn target_guild(ctx: &serenity::Context, data: &Data, user: UserId) -> Opt
 }
 
 fn attachment_urls(msg: &Message) -> Vec<String> {
-    msg.attachments.iter().map(|a| a.url.clone()).collect()
+    // İşaretli medya yetkililere aktarılmaz.
+    msg.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags)).map(|a| a.url.clone()).collect()
 }
 
 /// Bota özelden gelen mesaj.

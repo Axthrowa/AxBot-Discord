@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 pub use config::AutoModSettings;
 use filter::{BasePatterns, GuildFilter, Violation};
-use rules::{Media, ModSettings, RestrictKind, Rule, RuleAction, RulePatterns};
+use rules::{scan, Media, ModSettings, RestrictKind, Rule, RuleAction, RulePatterns};
 
 use crate::data::Data;
 use crate::modlog::AutoModLog;
@@ -169,14 +169,118 @@ pub async fn inspect(ctx: &serenity::Context, data: &Data, msg: Candidate<'_>) -
             return enforce_restricted(ctx, data, &msg, kind, &settings).await;
         }
     }
+    // İşaretli medya yalnızca ekten oluşabilir; bu yüzden boş içerik kontrolünden önce.
+    if msg.media.scan & scan::ANY != 0 {
+        if let Some(deleted) = flagged_media(ctx, data, &msg, legacy, &settings).await? {
+            return Ok(deleted);
+        }
+    }
     if msg.content.is_empty() {
         return Ok(false);
     }
 
     match find_violation(data, &msg, &filter, &settings).await {
-        Some((violation, action)) => enforce(ctx, data, &msg, violation, action).await,
-        None => Ok(false),
+        Some((violation, action)) => enforce(ctx, data, &msg, violation, action, &settings).await,
+        None => {
+            // Kısaltılmış bağlantılar açılmaz (nereye gittiği bilinmez); yalnızca dikkat notu.
+            let phishing_on = settings.action(Rule::Phishing, legacy) != RuleAction::Off;
+            if phishing_on && !msg.is_edit && automod.rules.hosts(msg.content).any(|h| crate::phishing::is_shortener(&h)) {
+                notice(ctx, msg.channel_id, format!("🔗 {}, kısaltılmış bağlantının nereye gittiği görünmüyor; tıklamadan önce dikkatli olun.", msg.author.id.mention())).await;
+            }
+            Ok(false)
+        }
     }
+}
+
+/// Discord'un içerik taramasının işaretlediği medya. Kendine zarar içeriği asla cezalandırılmaz:
+/// yetkililere sessiz bir uyarı gider, ayar açıksa üyeye destek DM'i. Açık / şiddet içerikli medya
+/// yaş sınırlı kanallar dışında kuralın eylemiyle işlenir. `None` = diğer kurallara devam.
+async fn flagged_media(
+    ctx: &serenity::Context,
+    data: &Data,
+    msg: &Candidate<'_>,
+    legacy: &AutoModSettings,
+    settings: &ModSettings,
+) -> anyhow::Result<Option<bool>> {
+    let mut action = settings.action(Rule::FlaggedMedia, legacy);
+    if action == RuleAction::Off {
+        return Ok(None);
+    }
+    if msg.media.scan & scan::SELF_HARM != 0 {
+        support_self_harm(ctx, data, msg, settings).await;
+        // Zor durumdaki üye uyarılmaz; en fazla mesaj kaldırılır.
+        action = if action.deletes() { RuleAction::Delete } else { RuleAction::Off };
+    }
+    let harmful = msg.media.scan & (scan::EXPLICIT | scan::GORE) != 0;
+    if !harmful || action == RuleAction::Off || is_nsfw_channel(ctx, msg.guild_id, msg.channel_id) {
+        return Ok(None);
+    }
+    enforce(ctx, data, msg, Violation::FlaggedMedia, action, settings).await.map(Some)
+}
+
+/// Kendine zarar içerikli medya: üye başına saatte bir yetkili uyarısı ve isteğe bağlı destek DM'i.
+async fn support_self_harm(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings) {
+    let mut conn = data.redis.clone();
+    let first: redis::RedisResult<Option<String>> = redis::cmd("SET")
+        .arg(format!("automod:selfharm:{}:{}", msg.guild_id, msg.author.id))
+        .arg(1)
+        .arg("NX")
+        .arg("EX")
+        .arg(3600)
+        .query_async(&mut conn)
+        .await;
+    // Redis yoksa uyarı yine gönderilir; tekrar riski kaçırma riskinden iyidir.
+    if matches!(first, Ok(None)) {
+        return;
+    }
+    info!(guild = %msg.guild_id, user = %msg.author.id, "Kendine zarar içerikli medya işaretlendi; yetkililere haber verildi");
+    let link = msg.message_id.link(msg.channel_id, Some(msg.guild_id));
+    crate::eventlog::alert(
+        ctx,
+        data,
+        msg.guild_id,
+        "💛 Bir üyenin desteğe ihtiyacı olabilir",
+        format!(
+            "{} {} kanalında Discord'un **kendine zarar** içerikli diye işaretlediği bir medya paylaştı. \
+             Üye cezalandırılmadı. Bir yetkilinin nazikçe ulaşması iyi olabilir.\n[Mesaja git]({link})",
+            msg.author.id.mention(),
+            msg.channel_id.mention(),
+        ),
+    )
+    .await;
+    if settings.self_harm_dm {
+        let guild = ctx.cache.guild(msg.guild_id).map(|g| g.name.clone()).unwrap_or_default();
+        if let Err(e) = msg.author.direct_message(ctx, serenity::CreateMessage::new().content(self_harm_dm_text(&guild))).await {
+            debug!(user = %msg.author.id, error = %e, "Destek DM'i gönderilemedi");
+        }
+    }
+}
+
+/// Üyeye gönderilen destek mesajı; suçlayıcı değil, cevap beklemez.
+fn self_harm_dm_text(guild: &str) -> String {
+    format!(
+        "💛 Merhaba. **{guild}** sunucusunda paylaştığın bir içerik zor bir dönemden geçiyor olabileceğini düşündürdü. \
+         Yalnız değilsin; konuşmak istersen sunucunun yetkilileri yanında.\n\n\
+         Kendini tehlikede hissedersen hemen **112**'yi ara (Türkiye dışındaysan bulunduğun ülkenin acil numarasını). \
+         Bu mesaja cevap vermen gerekmiyor."
+    )
+}
+
+/// Kanal (ya da başlığın üst kanalı) yaş sınırlı mı? Yalnızca önbellekten.
+fn is_nsfw_channel(ctx: &serenity::Context, guild_id: GuildId, channel_id: ChannelId) -> bool {
+    let Some(guild) = ctx.cache.guild(guild_id) else {
+        return false;
+    };
+    if let Some(channel) = guild.channels.get(&channel_id) {
+        return channel.nsfw;
+    }
+    guild
+        .threads
+        .iter()
+        .find(|t| t.id == channel_id)
+        .and_then(|t| t.parent_id)
+        .and_then(|parent| guild.channels.get(&parent))
+        .is_some_and(|c| c.nsfw)
 }
 
 /// İlk tetiklenen kuralı ve o kuralın eylemini döner. Sıra: en ciddi ve en ucuz denetimler önce;
@@ -192,6 +296,12 @@ async fn find_violation(
     let content = msg.content;
     let action = |rule: Rule| Some(settings.action(rule, legacy)).filter(|a| *a != RuleAction::Off);
 
+    if let Some(a) = action(Rule::Phishing) {
+        let mut hosts = automod.rules.hosts(content);
+        if hosts.any(|h| !rules::is_allowed(&h, &settings.allowed_domains) && crate::phishing::is_phishing(&h)) {
+            return Some((Violation::Phishing, a));
+        }
+    }
     if let Some(a) = action(Rule::Invites) {
         if automod.base.has_invite(content) {
             return Some((Violation::Invite, a));
@@ -393,6 +503,7 @@ async fn enforce(
     msg: &Candidate<'_>,
     violation: Violation,
     action: RuleAction,
+    settings: &ModSettings,
 ) -> anyhow::Result<bool> {
     let deleted = action.deletes() && delete(ctx, data, msg).await;
     if action.deletes() && !deleted {
@@ -431,6 +542,10 @@ async fn enforce(
 
     notice(ctx, msg.channel_id, format!("⚠️ {}, {}", msg.author.id.mention(), violation.notice())).await;
 
+    if violation == Violation::Phishing && settings.phishing_timeout_mins > 0 {
+        timeout_phisher(ctx, msg, settings.phishing_timeout_mins).await;
+    }
+
     if action.warns() {
         let reason = format!("Otomatik moderasyon: {}", violation.reason());
         match crate::moderation::auto::warn_by_bot(ctx, data, msg.guild_id, msg.author, &reason).await {
@@ -446,4 +561,19 @@ async fn enforce(
     }
 
     Ok(deleted)
+}
+
+/// Dolandırıcı bağlantı paylaşan (çoğunlukla ele geçirilmiş) hesabı susturur; yayılmayı durdurur.
+async fn timeout_phisher(ctx: &serenity::Context, msg: &Candidate<'_>, minutes: u32) {
+    // Discord en fazla 28 gün susturmaya izin verir.
+    let secs = i64::from(minutes.min(28 * 24 * 60)) * 60;
+    let Ok(until) = serenity::Timestamp::from_unix_timestamp(serenity::Timestamp::now().unix_timestamp() + secs) else {
+        return;
+    };
+    let edit = serenity::EditMember::new()
+        .disable_communication_until_datetime(until)
+        .audit_log_reason("Otomatik moderasyon: dolandırıcı bağlantı");
+    if let Err(e) = msg.guild_id.edit_member(ctx, msg.author.id, edit).await {
+        warn!(guild = %msg.guild_id, user = %msg.author.id, error = %e, "Dolandırıcı bağlantı paylaşan üye susturulamadı (botun 'Üyelere Zaman Aşımı Uygula' izni var mı?)");
+    }
 }

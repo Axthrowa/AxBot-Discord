@@ -58,6 +58,9 @@ impl EventHandler for TrackNotifier {
                         crate::listens::on_track_start(Weak::clone(&self.music), id, info);
                     }
                     let guild_id = music.tracks.get(&id).map(|t| t.guild_id);
+                    if let Some((guild, title)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone())) {
+                        Shared::show_status(&music, &self.http, guild, &title);
+                    }
                     if let Some(info) = info.filter(|i| music.settings.get(&i.guild_id).is_none_or(|s| s.track_notices)) {
                         // Kart çizimi kuyruk kilidi ister; olay görevinde değil, ayrı görevde yapılır.
                         tokio::spawn(Shared::post_card(Arc::clone(&music), Arc::clone(&self.http), info.guild_id));
@@ -80,6 +83,7 @@ impl EventHandler for TrackNotifier {
                     music.autoplayed.remove(&id);
                     let forget = music.forget_end.remove(&id).is_some();
                     if let Some((_, info)) = music.tracks.remove(&id) {
+                        Shared::clear_status_if_idle(&music, info.guild_id);
                         music.position_offsets.remove(&info.guild_id);
                         if !forget {
                             music.remember_played(info.clone());

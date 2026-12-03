@@ -57,11 +57,25 @@ pub enum Rule {
     Mentions,
     Zalgo,
     Spam,
+    Phishing,
+    FlaggedMedia,
 }
 
 impl Rule {
     /// `(kural, form anahtarı, ad, açıklama)` — paneldeki sırayla.
-    pub const ALL: [(Self, &'static str, &'static str, &'static str); 10] = [
+    pub const ALL: [(Self, &'static str, &'static str, &'static str); 12] = [
+        (
+            Self::Phishing,
+            "phishing",
+            "Dolandırıcı bağlantılar",
+            "Bilinen oltalama (sahte Nitro, Steam vb.) sitelerinin bağlantıları; alt alan adları dahil. Tetikleyen üye ayrıca süreli susturulur.",
+        ),
+        (
+            Self::FlaggedMedia,
+            "flagged_media",
+            "İşaretli medya",
+            "Discord'un içerik taramasının açık, şiddet ya da kendine zarar içerikli diye işaretlediği resim ve videolar. Yaş sınırlı kanallarda çalışmaz.",
+        ),
         (Self::BadWords, "bad_words", "Yasaklı kelimeler", "Küfür ve hakaret listesi ile sunucunun eklediği kelimeler."),
         (Self::Repeated, "repeated", "Tekrarlanan yazı", "Aynı mesajın kısa sürede art arda gönderilmesi."),
         (Self::Invites, "invites", "Sunucu davetleri", "Başka Discord sunucularına davet bağlantıları."),
@@ -93,6 +107,8 @@ pub struct RuleActions {
     pub mentions: RuleAction,
     pub zalgo: RuleAction,
     pub spam: RuleAction,
+    pub phishing: RuleAction,
+    pub flagged_media: RuleAction,
 }
 
 impl RuleActions {
@@ -108,6 +124,8 @@ impl RuleActions {
             Rule::Mentions => self.mentions,
             Rule::Zalgo => self.zalgo,
             Rule::Spam => self.spam,
+            Rule::Phishing => self.phishing,
+            Rule::FlaggedMedia => self.flagged_media,
         }
     }
 
@@ -123,6 +141,8 @@ impl RuleActions {
             Rule::Mentions => &mut self.mentions,
             Rule::Zalgo => &mut self.zalgo,
             Rule::Spam => &mut self.spam,
+            Rule::Phishing => &mut self.phishing,
+            Rule::FlaggedMedia => &mut self.flagged_media,
         };
         *slot = action;
     }
@@ -267,6 +287,10 @@ pub struct ModSettings {
     pub quarantine_role: Option<u64>,
     /// Sebep kısayolları (kısa ad, tam metin): moderasyon komutunda sebep yalnızca kısa adsa tam metin yazılır.
     pub reason_shortcuts: Vec<(String, String)>,
+    /// Dolandırıcı bağlantı paylaşan üyenin susturulma süresi (dakika, 0 = susturma yok).
+    pub phishing_timeout_mins: u32,
+    /// Kendine zarar içerikli işaretli medyada üyeye destek kaynaklarını içeren nazik bir DM gönder.
+    pub self_harm_dm: bool,
 }
 
 impl Default for ModSettings {
@@ -290,6 +314,8 @@ impl Default for ModSettings {
             nick_replacement: "Üye".to_owned(),
             quarantine_role: None,
             reason_shortcuts: Vec::new(),
+            phishing_timeout_mins: 60,
+            self_harm_dm: false,
         }
     }
 }
@@ -355,13 +381,17 @@ impl RulePatterns {
         self.mention.find_iter(content).count()
     }
 
+    /// Metindeki bağlantıların alan adları (küçük harf; port, `www.` ve sondaki nokta atılmış).
+    pub fn hosts<'a>(&'a self, content: &'a str) -> impl Iterator<Item = String> + 'a {
+        self.link_host.captures_iter(content).map(|capture| {
+            let host = capture.get(1).map_or("", |m| m.as_str()).to_lowercase();
+            host.split(':').next().unwrap_or_default().trim_start_matches("www.").trim_end_matches('.').to_owned()
+        })
+    }
+
     /// İzin verilmeyen bir bağlantı varsa `true`.
     pub fn has_blocked_link(&self, content: &str, allowed_domains: &[String]) -> bool {
-        self.link_host.captures_iter(content).any(|capture| {
-            let host = capture.get(1).map_or("", |m| m.as_str()).to_lowercase();
-            let host = host.split(':').next().unwrap_or_default().trim_start_matches("www.").trim_end_matches('.').to_owned();
-            !allowed_domains.iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
-        })
+        self.hosts(content).any(|host| !is_allowed(&host, allowed_domains))
     }
 
     pub fn has_image_link(&self, content: &str) -> bool {
@@ -373,11 +403,32 @@ impl RulePatterns {
     }
 }
 
-/// Mesajın eklerinden çıkarılan özet (kısıtlı kanal denetimi için).
+/// Alan adı izinli listede mi (alt alan adları dahil)?
+pub fn is_allowed(host: &str, allowed_domains: &[String]) -> bool {
+    allowed_domains.iter().any(|domain| host == domain || host.strip_suffix(domain.as_str()).is_some_and(|rest| rest.ends_with('.')))
+}
+
+/// Discord'un içerik taraması bayrakları (ek ve gömülü içeriklerin `flags` alanı).
+pub mod scan {
+    pub const EXPLICIT: u64 = 1 << 4;
+    pub const GORE: u64 = 1 << 6;
+    pub const SELF_HARM: u64 = 1 << 7;
+    /// Bu kural için anlamlı bayraklar.
+    pub const ANY: u64 = EXPLICIT | GORE | SELF_HARM;
+
+    /// Discord bu eki / gömülü içeriği işaretlemiş mi? İşaretli medya hiçbir yere kopyalanmaz.
+    pub fn flagged(flags: u64) -> bool {
+        flags & ANY != 0
+    }
+}
+
+/// Mesajın eklerinden çıkarılan özet (kısıtlı kanal ve işaretli medya denetimi için).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Media {
     pub images: usize,
     pub videos: usize,
+    /// Eklerin ve gömülü içeriklerin içerik taraması bayraklarının birleşimi (`scan::*`).
+    pub scan: u64,
 }
 
 impl Media {
@@ -507,6 +558,8 @@ mod tests {
         assert!(patterns.has_blocked_link("https://youtube.com.kotusite.com", &allowed));
         assert!(patterns.has_blocked_link("https://fakeyoutube.com", &allowed));
         assert!(!patterns.has_blocked_link("bağlantı yok", &allowed));
+        let hosts: Vec<String> = patterns.hosts("https://WWW.Free-Nitro.gift:443/x ve www.a.b.scam.com.").collect();
+        assert_eq!(hosts, vec!["free-nitro.gift".to_owned(), "a.b.scam.com".to_owned()]);
         Ok(())
     }
 
@@ -551,6 +604,10 @@ mod tests {
         assert_eq!(settings.emoji_limit, 9);
         assert_eq!(settings.actions.caps, RuleAction::DeleteWarn);
         assert_eq!(settings.caps_percent, 70);
+        // G1 alanları eski kayıtlarda kapalı / varsayılan gelir.
+        assert_eq!((settings.actions.phishing, settings.actions.flagged_media), (RuleAction::Off, RuleAction::Off));
+        assert_eq!((settings.phishing_timeout_mins, settings.self_harm_dm), (60, false));
+        assert!(scan::flagged(scan::GORE) && !scan::flagged(1 << 2));
         assert!(settings.log.logs("message_delete") && settings.restricted_reply);
         assert_eq!(RuleAction::from_code(RuleAction::Warn.code()), Some(RuleAction::Warn));
         // Olay grubu kanalı: grubu seçilmiş olay oraya, diğerleri genel kanala (None).

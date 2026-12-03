@@ -509,7 +509,7 @@ const FORM_NAME_MAX: usize = 45;
 const QUESTION_MAX: usize = 600;
 const FORM_HINT: &str = "Her satıra bir soru (en fazla 10). Öneksiz satır yazılı cevaptır (en fazla 5, her biri 45 karakter). \
      <code>[seç] Soru | A | B</code> tek seçim, <code>[çoklu] Soru | A | B</code> çoklu seçim, <code>[onay] Metin</code> onay kutusu \
-     (seçim ve onay toplam en fazla 4), <code>[dosya] Soru</code> dosya (en fazla 3; başvurudan sonra DM'den istenir).";
+     (seçim ve onay toplam en fazla 4), <code>[dosya] Soru</code> dosya (en fazla 3). <b>En fazla 5 soruluk form tek pencerede açılır</b> \n     (seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.";
 
 pub async fn application_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let forms = applications::forms(&state.db, guild_id).await?;
@@ -717,6 +717,24 @@ pub static GATE: Schema = Schema {
             key: "panic",
             label: "Panik modu: baskın algılanınca ya da yıkım koruması tetiklenince sunucuyu kilitle",
             hint: "Bütün kanallarda yazma kapanır, 10 dakika boyunca 7 günden yeni hesaplar atılır ve son 10 dakikada girenlerin listesi olay kayıt                    kanalına yazılır. Baskın eşiği “Giriş koruması” sayfasından ayarlanır.",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "pause_invites",
+            label: "Panikte sunucu davetlerini de durdur",
+            hint: "Discord tarafında baskın modu süresince kimse davetle katılamaz. Baskın bitince ya da kilit açılınca davetler geri açılır.",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "pause_dms",
+            label: "Panikte üyeler arası özel mesajları da durdur",
+            hint: "Arkadaş olmayan üyeler bu sunucu üzerinden birbirine DM atamaz (DM spam baskınlarına karşı).",
+            kind: Kind::Bool,
+        },
+        Field {
+            key: "panic_on_discord_alert",
+            label: "Discord'un kendi baskın / DM spam tespitinde panik modunu başlat",
+            hint: "Kapalıyken de Discord'un tespiti olay kayıt kanalına bildirilir.",
             kind: Kind::Bool,
         },
         Field {
