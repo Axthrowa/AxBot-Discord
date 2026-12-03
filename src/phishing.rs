@@ -211,6 +211,10 @@ mod tests {
     async fn live_phishing_list() -> anyhow::Result<()> {
         let set = fetch(&reqwest::Client::new()).await?;
         assert!(set.len() > 1_000, "liste beklenenden küçük: {}", set.len());
+        // Yaklaşık bellek (G4): metin baytları + tablo yuvası başına işaretçi (16) ve denetim baytı.
+        let bytes = set.iter().map(|d| d.len()).sum::<usize>() + set.capacity() * 17;
+        eprintln!("oltalama listesi: {} alan adı, ~{:.1} MB", set.len(), bytes as f64 / 1_048_576.0);
+        assert!(bytes < 16 * 1_048_576, "liste bellekte çok yer tutuyor: {bytes} bayt");
         Ok(())
     }
 
