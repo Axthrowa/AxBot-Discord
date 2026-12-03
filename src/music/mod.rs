@@ -47,6 +47,7 @@ use crate::guild_config::to_id;
 
 mod bitrate;
 pub use self::bitrate::restore_leftovers;
+mod status;
 
 use self::events::{IdleLeaver, TrackNotice, TrackNotifier};
 pub use self::events::track_line;
@@ -95,6 +96,8 @@ pub struct MusicSettings {
     pub dj_role: Option<u64>,
     /// Sıradaki şarkı başlayınca kanala yeni "Şimdi çalıyor" kartı gönder (kapalıysa mevcut kart güncellenir).
     pub track_notices: bool,
+    /// Çalan şarkıyı ses kanalının durumuna yaz.
+    pub voice_status: bool,
 }
 
 impl Default for MusicSettings {
@@ -108,6 +111,7 @@ impl Default for MusicSettings {
             max_length_secs: 0,
             dj_role: None,
             track_notices: true,
+            voice_status: true,
         }
     }
 }
@@ -166,6 +170,8 @@ pub struct Shared {
     pub(crate) suppressed_ends: Arc<dashmap::DashSet<Uuid>>,
     /// seek_to ile atlanan saniye ofseti (kart ve panel senkronizasyonu).
     pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
+    /// Durumu yazılan ses kanalı: (kanal, yazılan metin, istemci); ayrılınca silinir.
+    voice_status: DashMap<GuildId, (ChannelId, String, Arc<serenity::Http>)>,
     /// Bit hızı yükseltilen ses kanalı (ayrılınca eski değerine döner).
     boosted: DashMap<GuildId, bitrate::Boost>,
     /// Bit hızı yükseltmesi sürmekte olan sunucular (aynı anda iki katılım çağrısı iki kez yükseltmesin).
@@ -368,6 +374,7 @@ impl Music {
             filters: Arc::new(DashMap::new()),
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
+            voice_status: DashMap::new(),
             boosted: DashMap::new(),
             boosting: dashmap::DashSet::new(),
             played: DashMap::new(),
@@ -403,6 +410,7 @@ impl Music {
             filters: Arc::new(DashMap::new()),
             suppressed_ends: Arc::new(dashmap::DashSet::new()),
             position_offsets: Arc::new(DashMap::new()),
+            voice_status: DashMap::new(),
             boosted: DashMap::new(),
             boosting: dashmap::DashSet::new(),
             played: DashMap::new(),
@@ -512,6 +520,7 @@ impl Music {
                         s.default_volume = cfg.default_volume;
                         s.max_length_secs = cfg.max_length_secs;
                         s.track_notices = cfg.track_notices;
+                        s.voice_status = cfg.voice_status;
                         if cfg.always_on { s.always_on = true; }
                         if cfg.autoplay { s.autoplay = true; }
                     })
@@ -2351,6 +2360,7 @@ mod live_tests {
             max_length_secs: 600,
             dj_role: Some(999988887777),
             track_notices: false,
+            voice_status: false,
         };
         let json = serde_json::to_string(&custom)?;
         let parsed: MusicSettings = serde_json::from_str(&json)?;
@@ -2367,7 +2377,7 @@ mod live_tests {
         assert_eq!(parsed.default_volume, 60);
         assert!(!parsed.always_on);
         assert!(!parsed.autoplay);
-        assert!(parsed.track_notices);
+        assert!(parsed.track_notices && parsed.voice_status);
 
         let old_bool_json = r#"{"always_on": true, "autoplay": false}"#;
         let parsed2: MusicSettings = serde_json::from_str(old_bool_json)?;

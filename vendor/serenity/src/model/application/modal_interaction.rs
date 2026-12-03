@@ -218,10 +218,46 @@ impl Serialize for ModalInteraction {
 /// [Discord docs](https://discord.com/developers/docs/interactions/receiving-and-responding#interaction-object-interaction-data-structure).
 #[cfg_attr(feature = "typesize", derive(typesize::derive::TypeSize))]
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(from = "RawModalInteractionData")] // AxBot yaması
 #[non_exhaustive]
 pub struct ModalInteractionData {
     /// The custom id of the modal
     pub custom_id: String,
     /// The components.
+    ///
+    /// AxBot yaması: yalnızca eski tip (Action Row) satırlar; Label'lı yeni bileşenler `raw_components`'tedir.
     pub components: Vec<ActionRow>,
+    /// AxBot yaması: ham üst bileşenler (Label 18 içinde metin, seçim, dosya yükleme 19, seçenek / onay grupları 21-23).
+    #[serde(default)]
+    pub raw_components: Vec<serde_json::Value>,
+    /// AxBot yaması: `resolved` (dosya yüklemelerinin ek bilgileri `attachments` altında).
+    #[serde(default)]
+    pub resolved: Option<serde_json::Value>,
+}
+
+/// AxBot yaması: bilinmeyen bileşen türü (Label) bütün etkileşimi düşürmesin diye önce ham okunur.
+#[derive(Deserialize)]
+struct RawModalInteractionData {
+    custom_id: String,
+    #[serde(default)]
+    components: Vec<serde_json::Value>,
+    #[serde(default)]
+    resolved: Option<serde_json::Value>,
+}
+
+impl From<RawModalInteractionData> for ModalInteractionData {
+    fn from(raw: RawModalInteractionData) -> Self {
+        let components = raw
+            .components
+            .iter()
+            .filter(|c| c.get("type").and_then(serde_json::Value::as_u64) == Some(1))
+            .filter_map(|c| serde_json::from_value::<ActionRow>(c.clone()).ok())
+            .collect();
+        Self {
+            custom_id: raw.custom_id,
+            components,
+            raw_components: raw.components,
+            resolved: raw.resolved,
+        }
+    }
 }
