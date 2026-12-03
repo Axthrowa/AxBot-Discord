@@ -218,6 +218,15 @@ async fn other_problems(state: &WebState, guild_id: GuildId) -> Vec<Problem> {
     if !state.panel.members_intent {
         add("karsilama", "Server Members Intent kapalı: karşılama, otorol, giriş koruması ve üye kayıtları çalışmaz.", "Developer Portal → Bot → Server Members Intent'i aç, botu yeniden başlat.");
     }
+    if let Ok(s) = state.settings.get::<crate::automod::rules::ModSettings>(db, guild_id).await {
+        if s.actions.get(crate::automod::rules::Rule::Phishing) != crate::automod::rules::RuleAction::Off && crate::phishing::is_stale() {
+            add(
+                "moderasyon",
+                "Dolandırıcı bağlantı kuralı açık ama oltalama listesi bir gündür güncellenemedi (ya da hiç indirilemedi); yeni siteler yakalanmayabilir.",
+                "Botun GitHub'a (raw.githubusercontent.com) erişebildiğini kontrol et. Liste 6 saatte bir yeniden denenir.",
+            );
+        }
+    }
     if let Ok(s) = state.settings.get::<crate::antinuke::AntiNukeSettings>(db, guild_id).await {
         if s.enabled && state.configs.get(db, guild_id).await.is_ok_and(|cfg| cfg.event_log_channel.is_none()) {
             add("yikim-korumasi", "Yıkım koruması açık ama olay kayıt kanalı yok; tetiklenince uyarı yazılacak yer bulunamaz.", "“Olay kayıtları” sayfasından bir kayıt kanalı seç.");

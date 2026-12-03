@@ -58,6 +58,8 @@ pub struct Extra {
     pub forms: bool,
     pub boards: bool,
     pub gate: bool,
+    pub registration: bool,
+    pub server_tag: bool,
     pub music: bool,
     pub news: bool,
 }
@@ -94,6 +96,8 @@ impl Extra {
             forms: crate::applications::forms(db, guild_id).await.is_ok_and(|f| !f.is_empty()),
             boards: settings.get::<crate::starboard::StarboardSettings>(db, guild_id).await.is_ok_and(|s| !s.boards.is_empty()),
             gate: settings.get::<crate::gate::GateSettings>(db, guild_id).await.is_ok_and(|s| s.enabled),
+            registration: settings.get::<crate::registration::RegistrationSettings>(db, guild_id).await.is_ok_and(|s| s.enabled),
+            server_tag: settings.get::<crate::servertag::ServerTagSettings>(db, guild_id).await.is_ok_and(|s| s.enabled),
             music: {
                 let music = state.music.settings(guild_id);
                 music.always_on || music.autoplay || settings.get::<crate::music::playlists::MusicExtras>(db, guild_id).await.is_ok_and(|m| m.dj_role.is_some())
@@ -131,6 +135,8 @@ pub(super) fn is_enabled(slug: &str, cfg: &GuildConfig, extra: Extra) -> bool {
         "basvurular" => extra.forms,
         "ek-starboard" => extra.boards,
         "giris-kapisi" => extra.gate,
+        "uye-kayit" => extra.registration,
+        "sunucu-etiketi" => extra.server_tag,
         "muzik" => extra.music,
         "gecici-odalar" => cfg.tempvoice_hub.is_some(),
         "karsilama" => cfg.welcome_channel.is_some() || cfg.goodbye_channel.is_some() || cfg.autorole.is_some(),
@@ -1000,7 +1006,7 @@ mod tests {
             assert!(seen.insert(plugin.slug));
             assert!(!is_enabled(plugin.slug, &cfg, Extra::default()));
             // Bu eklentilerin formu kendi modülünde (veritabanı okur).
-            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma", "ses-kaydi"];
+            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma", "ses-kaydi", "uye-kayit", "sunucu-etiketi"];
             if !own_module.contains(&plugin.slug) {
                 assert!(!form_fields(plugin.slug, &cfg, &options).is_empty(), "form yok: {}", plugin.slug);
             }

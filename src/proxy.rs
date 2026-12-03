@@ -190,7 +190,8 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
         }
     };
     let mut content = replace_dice(text);
-    for file in &msg.attachments {
+    // İşaretli medya karakter adına yeniden paylaşılmaz.
+    for file in msg.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags)) {
         content.push('\n');
         content.push_str(&file.url);
     }
