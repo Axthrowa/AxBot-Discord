@@ -281,39 +281,55 @@
   show(start > 0 ? start : 0, false);
 })();
 
-/* Mesaj oluşturucu: değişken düğmeleri imlecin olduğu yere ekler; sağdaki önizleme son seçilen
-   kutuyu örnek değerlerle (panele giren üye, sunucu adı) ve Discord biçimlemesiyle gösterir. */
+/* Mesaj oluşturucu: değişken düğmeleri imlecin olduğu yere ekler; sağdaki önizleme son seçilen kutuyu
+   botun gerçekte göndereceği biçimde (düz metin / embed / DM, butonlar) örnek değerlerle çizer (AxDiscord).
+   Biçim metin kutusunun `data-pv-*` özniteliklerinden okunur (bkz. plugins.rs `Preview`). */
 (function () {
   var box = document.getElementById("onizleme");
-  if (!box) return;
+  if (!box || typeof AxDiscord === "undefined") return;
   var en = document.documentElement.lang === "en";
   var out = box.querySelector("[data-prev]"), note = box.querySelector("[data-prev-note]");
   var current = document.querySelector("textarea[data-msg]");
   var user = box.dataset.user || "", guild = box.dataset.guild || "", members = box.dataset.members || "0";
+  var bot = box.dataset.bot || "AxBot";
+  var ctx = { en: en, user: user };
+  // {kullanıcı}, {kanal}, {rol} çizici tarafından hap olarak gösterilir; burada yalnız düz değerler.
   var sample = {
     "{isim}": user, "{sunucu}": guild, "{üye}": members, "{üye_sayısı}": members, "{seviye}": "5", "{yaş}": "20", "{sayı}": "3",
-    "{kanal}": "#" + (en ? "general" : "genel"), "{rol}": "@" + (en ? "Member" : "Üye"), "{mesaj}": en ? "hello" : "merhaba",
+    "{mesaj}": en ? "hello" : "merhaba", "{kimlik}": "123456789012345678",
     "{argümanlar}": en ? "hello world" : "merhaba dünya", "{başlık}": en ? "Sample headline" : "Örnek başlık",
     "{bağlantı}": "https://example.com/haber", "{kaynak}": "RSS"
   };
   // Yalnızca karşılama / veda metinleri `|` ile birden çok metne bölünür (bkz. greetings).
   var SPLIT = ["welcome_message", "goodbye_message"];
-  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
-  function md(s) {
-    s = esc(s).split("{kullanıcı}").join("<span class=\"dmention\">@" + esc(user) + "</span>");
-    Object.keys(sample).forEach(function (k) { s = s.split(k).join(esc(sample[k])); });
-    s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/__(.+?)__/g, "<u>$1</u>").replace(/\*(.+?)\*/g, "<i>$1</i>")
-      .replace(/~~(.+?)~~/g, "<s>$1</s>").replace(/`([^`]+)`/g, "<code>$1</code>");
-    return s.replace(/\n/g, "<br>");
+  function fill(s) {
+    Object.keys(sample).forEach(function (k) { s = s.split(k).join(sample[k]); });
+    return s;
   }
   function render() {
     if (!current) return;
+    var ds = current.dataset, kind = ds.pvKind || "text";
+    // `data-pv-when`: embed yalnızca o onay kutusu işaretliyse (ör. özel komutta "embed olarak gönder").
+    if (ds.pvWhen) {
+      var cb = current.form && current.form.elements[ds.pvWhen];
+      if (!cb || !cb.checked) kind = "text";
+    }
     var text = current.value, empty = !text.trim();
     if (empty) text = current.placeholder;
     var parts = SPLIT.indexOf(current.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
     var many = !empty && parts.length > 1;
-    out.innerHTML = md(many ? parts[0].trim() : text);
-    out.classList.toggle("dmuted", empty);
+    text = fill(many ? parts[0].trim() : text);
+    var model = { author: bot, dm: kind === "dm", muted: empty, ephemeral: ds.pvEphemeral === "1", components: AxDiscord.buttons(ds.pvButtons) };
+    if (kind === "embed") {
+      model.content = ds.pvMention === "1" ? "{kullanıcı}" : "";
+      model.embeds = [{
+        colour: ds.pvColour || box.dataset.colour, title: fill(ds.pvTitle || ""), description: text,
+        footer: fill(ds.pvFooter || ""), thumb: ds.pvAvatar === "1" ? user : "", image: ds.pvImage === "1"
+      }];
+    } else {
+      model.content = text;
+    }
+    AxDiscord.render(out, model, ctx);
     note.textContent = empty
       ? (en ? "Empty: a ready-made text is sent." : "Boş bırakılırsa hazır metin gönderilir.")
       : many ? (en ? "One of " + parts.length + " texts is picked at random; showing the first."
@@ -331,7 +347,10 @@
       });
     });
   });
-  // "Geri al" (form.reset) sonrası önizleme de dönsün.
+  // Biçimi değiştiren onay kutusu (data-pv-when) ve "Geri al" (form.reset) sonrası önizleme de dönsün.
+  document.addEventListener("change", function (e) {
+    if (current && e.target.name && e.target.name === current.dataset.pvWhen) render();
+  });
   document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
   render();
 })();

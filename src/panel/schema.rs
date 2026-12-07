@@ -8,7 +8,7 @@ use std::pin::Pin;
 use poise::serenity_prelude::{GuildId, RoleId};
 use serde_json::{json, Map, Value};
 
-use super::plugins::{checkbox, checklist, field, message_editor, radios, section, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, message_editor_as, radios, section, Input, Options, Preview, Tabs};
 use crate::settings::PluginConfig;
 use crate::web::{escape, WebState};
 
@@ -23,7 +23,7 @@ pub enum Kind {
     Bool,
     Number { min: u32, max: u32 },
     /// Mesaj kutusu (Discord önizlemeli). Boşsa `null` yazılır.
-    Text { max: usize, placeholder: &'static str },
+    Text { max: usize, placeholder: &'static str, preview: Preview },
     /// Yazı kanalı; boşsa `null` (kapalı).
     Channel,
     /// Tek rol; boşsa `null`. `give`: üyeye verilecek rol, yalnızca botun verebileceği ve yetki
@@ -106,7 +106,7 @@ fn control(f: &Field, name: &str, value: &Value, options: &Options) -> String {
             let n = value.as_u64().unwrap_or(u64::from(*min));
             field(f.label, &format!("<input type=\"number\" name=\"{name}\" value=\"{n}\" min=\"{min}\" max=\"{max}\">"), f.hint)
         }
-        Kind::Text { max, placeholder } => field(f.label, &message_editor(name, value.as_str(), placeholder, *max, &[]), f.hint),
+        Kind::Text { max, placeholder, preview } => field(f.label, &message_editor_as(*preview, name, value.as_str(), placeholder, *max, &[]), f.hint),
         Kind::Line { max, placeholder, .. } => field(
             f.label,
             &format!(
@@ -375,7 +375,7 @@ mod tests {
     const FIELDS: &[Field] = &[
         Field { key: "on", label: "Açık", hint: "", kind: Kind::Bool },
         Field { key: "n", label: "Sayı", hint: "", kind: Kind::Number { min: 1, max: 9 } },
-        Field { key: "t", label: "Metin", hint: "", kind: Kind::Text { max: 5, placeholder: "" } },
+        Field { key: "t", label: "Metin", hint: "", kind: Kind::Text { max: 5, placeholder: "", preview: Preview::Text } },
         Field { key: "ch", label: "Kanal", hint: "", kind: Kind::Channel },
         Field { key: "roles", label: "Roller", hint: "", kind: Kind::Roles },
         Field { key: "pick", label: "Seçim", hint: "", kind: Kind::Choice(choices) },

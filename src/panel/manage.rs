@@ -7,7 +7,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ChannelId, ChannelType, CreateAllowedMentions, CreateMessage, CreatePoll, CreatePollAnswer, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, field, message_editor, section, Input, Options, Tabs};
+use super::plugins::{checkbox, field, message_editor, section, Input, Options, Preview, Tabs};
 use crate::antinuke::{self, AntiNukeSettings, Punishment};
 use crate::guild_config::Setting;
 use crate::modmail::{self, ModmailSettings};
@@ -611,7 +611,7 @@ pub static MODMAIL: Schema = Schema {
             key: "greeting",
             label: "Üyeye ilk mesajında gönderilecek karşılama",
             hint: "",
-            kind: Kind::Text { max: modmail::MAX_GREETING, placeholder: "Boşsa hazır metin kullanılır" },
+            kind: Kind::Text { max: modmail::MAX_GREETING, placeholder: "Boşsa hazır metin kullanılır", preview: Preview::Dm },
         },
         Field {
             key: "",
