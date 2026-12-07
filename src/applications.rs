@@ -520,7 +520,7 @@ async fn finalize(
     info!(guild = %guild_id, form = %form.name, application = id, "Başvuru alındı");
     let mut text = format!("✅ **{}** başvurun alındı! Sonuç sana DM ile bildirilecek.", form.name);
     if let Some(uploaded) = uploaded {
-        tokio::spawn(forward_uploads(ctx.http.clone(), channel, message.id, id, user.id, uploaded));
+        tokio::spawn(forward_uploads(ctx.http.clone(), channel, message.id, format!("Başvuru #{id}"), user.id, uploaded));
     } else if let Some(first) = files.first() {
         let wait = FileWait { app: id, channel: channel.get(), message: message.id.get(), guild: guild_id.get(), pending: files.clone() };
         let mut conn = data.redis.clone();
@@ -535,8 +535,8 @@ async fn finalize(
     Ok(text)
 }
 
-/// Form 2.0 penceresinin bileşenleri (soru sırasıyla, en fazla 5).
-fn form_components(questions: &[Question]) -> Vec<serde_json::Value> {
+/// Form 2.0 penceresinin bileşenleri (soru sırasıyla, en fazla 5). Biletler de kullanır.
+pub fn form_components(questions: &[Question]) -> Vec<serde_json::Value> {
     questions
         .iter()
         .enumerate()
@@ -571,10 +571,25 @@ async fn submit_form(ctx: &serenity::Context, data: &Data, modal: &ModalInteract
     let (Some(guild_id), Some(form)) = (modal.guild_id, form_by_id(&data.db, form_id).await?) else {
         return modal_reply(ctx, modal, "Bu başvuru formu artık yok.").await;
     };
+    let (answers, uploaded) = match read_form(modal, &questions_of(&form)) {
+        Ok(read) => read,
+        // Form güncellendiyse eski pencere uyuşmayabilir.
+        Err(title) => return modal_reply(ctx, modal, &format!("❌ **{title}** cevapsız kaldı; **Başvur** butonuna tekrar bas.")).await,
+    };
+    let answers = answers.into_iter().map(Some).collect();
+    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, Some(uploaded)).await?;
+    modal_reply(ctx, modal, &text).await
+}
+
+/// Yüklenen dosyalar: (soru, dosyalar).
+pub type Uploaded = Vec<(String, Vec<modals::Upload>)>;
+
+/// Form 2.0 penceresinin cevaplarını soru sırasıyla okur. Cevapsız soru varsa başlığını döner.
+pub fn read_form(modal: &ModalInteraction, questions: &[Question]) -> Result<(Vec<String>, Uploaded), String> {
     let got = modals::answers(&modal.data.raw_components);
     let mut answers = Vec::new();
     let mut uploaded = Vec::new();
-    for (i, question) in questions_of(&form).iter().enumerate() {
+    for (i, question) in questions.iter().enumerate() {
         let answer = got.get(&format!("q{i}"));
         let text = match (question, answer) {
             (Question::Text(_), Some(modals::Answer::Text(t))) => Some(t.trim().to_owned()),
@@ -589,24 +604,16 @@ async fn submit_form(ctx: &serenity::Context, data: &Data, modal: &ModalInteract
             _ => None,
         };
         let Some(text) = text.filter(|t| !t.is_empty()) else {
-            // Form güncellendiyse eski pencere uyuşmayabilir.
-            return modal_reply(ctx, modal, &format!("❌ **{}** cevapsız kaldı; **Başvur** butonuna tekrar bas.", question.title())).await;
+            return Err(question.title().to_owned());
         };
-        answers.push(Some(text));
+        answers.push(text);
     }
-    let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, Some(uploaded)).await?;
-    modal_reply(ctx, modal, &text).await
+    Ok((answers, uploaded))
 }
 
-/// Formla yüklenen dosyaları başvuru mesajına cevap olarak yetkili kanalına iletir; büyükler bağlantı olur.
-async fn forward_uploads(
-    http: std::sync::Arc<serenity::Http>,
-    channel: ChannelId,
-    message: MessageId,
-    app: i64,
-    user: UserId,
-    uploaded: Vec<(String, Vec<modals::Upload>)>,
-) {
+/// Formla yüklenen dosyaları `message`'a cevap olarak kanala iletir; büyükler bağlantı olur.
+/// `header` mesajın başlığıdır ("Başvuru #3", "Bilet #0012").
+pub async fn forward_uploads(http: std::sync::Arc<serenity::Http>, channel: ChannelId, message: MessageId, header: String, user: UserId, uploaded: Uploaded) {
     for (question, files) in uploaded {
         let mut attachments = Vec::new();
         let mut links = Vec::new();
@@ -617,13 +624,13 @@ async fn forward_uploads(
                         attachments.push(attachment);
                         continue;
                     }
-                    Ok(Err(e)) => warn!(application = app, error = %e, "Başvuru dosyası indirilemedi"),
-                    Err(_) => warn!(application = app, "Başvuru dosyası indirme zaman aşımı"),
+                    Ok(Err(e)) => warn!(form = %header, error = %e, "Form dosyası indirilemedi"),
+                    Err(_) => warn!(form = %header, "Form dosyası indirme zaman aşımı"),
                 }
             }
             links.push(format!("[{}](<{}>)", file.filename.replace(['[', ']'], ""), file.url));
         }
-        let mut content = format!("📎 Başvuru #{app} — **{question}** ({})", user.mention());
+        let mut content = format!("📎 {header} — **{question}** ({})", user.mention());
         if !links.is_empty() {
             content.push_str("\nBüyük ya da indirilemeyen dosyalar (bağlantı bir süre sonra geçersiz olur): ");
             content.push_str(&links.join(", "));
@@ -634,7 +641,7 @@ async fn forward_uploads(
             .reference_message((channel, message))
             .files(attachments);
         if let Err(e) = channel.send_message(&http, post).await {
-            warn!(application = app, error = %e, "Başvuru dosyası yetkili kanalına gönderilemedi");
+            warn!(form = %header, error = %e, "Form dosyası kanala gönderilemedi");
         }
     }
 }

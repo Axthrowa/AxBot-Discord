@@ -711,6 +711,13 @@ fn parse_topics(raw: &str) -> Result<Vec<String>, &'static str> {
     Ok(topics)
 }
 
+/// Bilet açılış formu: her satır bir soru (başvurularla aynı sözdizimi), en fazla 5.
+fn parse_ticket_questions(raw: &str) -> Result<Vec<String>, &'static str> {
+    let questions: Vec<String> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    crate::tickets::validate_questions(&questions)?;
+    Ok(questions)
+}
+
 pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     use crate::tickets::{self, TicketExtras};
     let settings = tickets::load_settings(&state.db, guild_id).await?;
@@ -772,6 +779,13 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Konular (her satıra bir tane)",
             &big_textarea("topics", &extras.topics.join("\n"), 600, 5, "Genel destek\nŞikâyet\nOrtaklık"),
             "Konu yazarsan panelde buton yerine açılır menü çıkar; seçilen konu bilet kanalının adında ve ilk mesajında görünür. En fazla 10 konu.",
+        ) + &field(
+            "Açılış formu (her satıra bir soru)",
+            &big_textarea("questions", &extras.questions.join("
+"), 1500, 5, "Sorunu kısaca anlat
+[seç] Hangi platform? | PC | Mobil
+[dosya] Ekran görüntüsü"),
+            "Doluysa bilet açılmadan önce tek pencerelik form çıkar; cevaplar biletin ilk mesajına, dosyalar ona ek olarak düşer.              En fazla 5 soru. Öneksiz satır yazılı cevap (45 karakter), <code>[seç] Soru | A | B</code> tek seçim,              <code>[çoklu] Soru | A | B</code> çoklu seçim, <code>[onay] Metin</code> onay kutusu, <code>[dosya] Soru</code> dosya. Boş bırakırsan form yok.",
         ) + &field(
             "Bilet açılınca gösterilecek mesaj",
             &message_editor("intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
@@ -854,6 +868,7 @@ pub async fn ticket_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
         sla_warn_minutes: if input.raw("sla_warn_minutes").is_empty() { 0 } else { input.number("sla_warn_minutes", 0, 1440)? },
         html_transcript: input.checked("html_transcript"),
         triage: input.checked("triage"),
+        questions: parse_ticket_questions(input.raw("questions"))?,
     };
     let panel_channel = input.channel("panel_channel")?;
 
@@ -1198,6 +1213,24 @@ mod tests {
 
     fn form(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn ticket_questions_are_validated() {
+        assert_eq!(parse_ticket_questions(""), Ok(Vec::new()));
+        assert_eq!(
+            parse_ticket_questions(" Sorun ne? 
+
+[seç] Platform | PC | Mobil"),
+            Ok(vec!["Sorun ne?".to_owned(), "[seç] Platform | PC | Mobil".to_owned()])
+        );
+        assert_eq!(parse_ticket_questions("a
+b
+c
+d
+e
+f"), Err("limit"));
+        assert_eq!(parse_ticket_questions("[seç] Tek | A"), Err("secenek"));
     }
 
     #[test]
