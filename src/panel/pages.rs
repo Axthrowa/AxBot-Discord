@@ -223,9 +223,10 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         escape(&session.csrf),
         escape(&t_logout),
     );
+    let bell = super::notices::bell(state, session.user, guild.as_ref().map(|g| g.id)).await;
     let top = format!(
         "<header class=\"top\"><button type=\"button\" class=\"search\" data-palette>{}{}<kbd>Ctrl K</kbd></button>\
-         <span class=\"rfill\"></span><span class=\"dirty\" data-dirty hidden></span>{settings_menu}{profile}</header>",
+         <span class=\"rfill\"></span><span class=\"dirty\" data-dirty hidden></span>{bell}{settings_menu}{profile}</header>",
         ic("search"),
         escape(&tr("panel.search"))
     );

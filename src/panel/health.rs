@@ -357,6 +357,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     // Aynı sorun iki kaynaktan gelebilir (kurulum raporu + tarama).
     let mut seen = HashSet::new();
     problems.retain(|p| seen.insert(p.text.clone()));
+    super::notices::remember_health(&state, guild_id, problems.len()).await;
 
     let mut body = format!(
         "<p><a href=\"/panel/sunucu/{guild_id}\">← {}</a></p><h1>🩺 Sağlık kontrolü</h1>\
