@@ -43,8 +43,25 @@
     seen[href + label] = true;
     var group = a.closest(".area");
     var area = group && group.querySelector(".lt");
-    items.push({ href: href, label: label, hint: area ? area.textContent : "" });
+    items.push({ href: href, label: label, hint: area ? area.textContent : "", keys: a.getAttribute("data-k") || "" });
   });
+  // Bu sayfanın ayarları (alan ve bölüm adları): seçilince sekmesi açılır, alana gidilir.
+  var here = en ? "This page" : "Bu sayfa";
+  document.querySelectorAll("main label.field > span, main label.check, main .sect > h3").forEach(function (node) {
+    var label = node.textContent.trim().slice(0, 80);
+    var target = node.closest("label") || node.closest(".sect");
+    if (!label || !target || seen["#" + label]) return;
+    seen["#" + label] = true;
+    items.push({ el: target, label: label, hint: here, keys: "" });
+  });
+  function go(it) {
+    if (!it.el) { location.href = it.href; return; }
+    close();
+    it.el.dispatchEvent(new CustomEvent("ax:reveal", { bubbles: true }));
+    it.el.scrollIntoView({ block: "center" });
+    var control = it.el.querySelector("input:not([type=hidden]), select, textarea");
+    if (control) control.focus({ preventScroll: true });
+  }
 
   var overlay = document.createElement("div");
   overlay.className = "palette";
@@ -64,7 +81,7 @@
   }
   function render() {
     var q = fold(input.value.trim());
-    shown = items.filter(function (it) { return !q || fold(it.label + " " + it.hint).indexOf(q) >= 0; }).slice(0, 12);
+    shown = items.filter(function (it) { return !q || fold(it.label + " " + it.hint + " " + it.keys).indexOf(q) >= 0; }).slice(0, 12);
     cursor = Math.min(cursor, Math.max(shown.length - 1, 0));
     list.innerHTML = "";
     if (!shown.length) {
@@ -84,7 +101,7 @@
         small.textContent = it.hint;
         li.appendChild(small);
       }
-      li.addEventListener("mousedown", function (e) { e.preventDefault(); location.href = it.href; });
+      li.addEventListener("mousedown", function (e) { e.preventDefault(); go(it); });
       list.appendChild(li);
     });
   }
@@ -105,7 +122,7 @@
   input.addEventListener("keydown", function (e) {
     if (e.key === "ArrowDown") { e.preventDefault(); cursor = Math.min(cursor + 1, shown.length - 1); render(); }
     else if (e.key === "ArrowUp") { e.preventDefault(); cursor = Math.max(cursor - 1, 0); render(); }
-    else if (e.key === "Enter" && shown[cursor]) location.href = shown[cursor].href;
+    else if (e.key === "Enter" && shown[cursor]) { e.preventDefault(); go(shown[cursor]); }
   });
   overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(); });
   document.querySelectorAll("[data-palette]").forEach(function (b) { b.addEventListener("click", open); });
@@ -266,9 +283,12 @@
     });
   });
   // Geçersiz alan gizli sekmedeyse tarayıcı onu gösteremez ve form sessizce gönderilmez: o sekmeye geç.
-  document.addEventListener("invalid", function (e) {
-    panels.forEach(function (p, j) { if (p && p.hidden && p.contains(e.target)) show(j, false); });
-  }, true);
+  // Ctrl+K paleti de gizli sekmedeki bir ayara gidince (`ax:reveal`) aynısı.
+  ["invalid", "ax:reveal"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      panels.forEach(function (p, j) { if (p && p.hidden && p.contains(e.target)) show(j, false); });
+    }, true);
+  });
   // Geniş ekrana dönülünce önizleme sekmesi kaybolur: ilk sekmeye dön.
   window.addEventListener("resize", function () {
     if (prev && prev.classList.contains("on") && tabs[tabs.length - 1].offsetParent === null) show(0, false);
@@ -544,13 +564,48 @@
     box.append(ul);
     return box;
   };
-  function render(box, data) {
+  // Seçicilerdeki adlar: akıştaki <@&id> / <#id> hapları gerçek rol / kanal adıyla görünsün.
+  const names = pick => {
+    const map = {};
+    document.querySelectorAll("select[data-pick=" + pick + "] option").forEach(o => {
+      if (o.value) map[o.value] = o.textContent.replace(/^[@#]\s*/, "").trim();
+    });
+    return map;
+  };
+  // Simülatör akışı (G5.5): tetikleyen üye mesajı, ardından botun yapacakları mini Discord'da sırayla.
+  function timeline(data, trigger, content) {
+    const view = el("div");
+    view.className = "dview dsim";
+    if (typeof AxDiscord === "undefined") return view;
+    const ctx = { en, user: T("Test üyesi", "Test member"), roles: names("rol"), channels: names("kanal") };
+    const bot = (document.getElementById("onizleme") || {}).dataset?.bot || "AxBot";
+    const sys = (icon, text, muted) => AxDiscord.render(view, { system: text, icon, muted }, ctx, true);
+    if (content && /message/.test(trigger || "")) AxDiscord.render(view, { author: ctx.user, bot: false, content }, ctx, true);
+    else sys("⚡", T("Olay: ", "Event: ") + (trigger || "?"));
+    if (!data.matched) { sys("⏸", T("Koşullar eşleşmedi; bot hiçbir şey yapmaz.", "Conditions not matched; the bot does nothing."), true); return view; }
+    (data.planned_actions || []).forEach(a => {
+      switch (a.kind) {
+        case "message": AxDiscord.render(view, { author: bot, content: a.preview }, ctx, true); break;
+        case "dm": AxDiscord.render(view, { author: bot, dm: true, content: a.preview }, ctx, true); break;
+        case "add_roles": sys("➕", T("{kullanıcı} rol aldı: ", "{kullanıcı} got roles: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
+        case "remove_roles": sys("➖", T("{kullanıcı} rolü alındı: ", "{kullanıcı} lost roles: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
+        case "react": sys("😀", T("Mesaja tepki eklendi: ", "Reaction added: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
+        case "thread": sys("🧵", T("Alt başlık açıldı: ", "Thread created: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
+        case "delete": sys("🗑", T("Tetikleyen mesaj silindi.", "The triggering message was deleted.")); break;
+        case "webhook": sys("🔗", T("Webhook isteği gönderilir.", "A webhook request is sent.")); break;
+        default: sys("•", a.action_type + ": " + a.preview);
+      }
+    });
+    return view;
+  }
+  function render(box, data, trigger, content) {
     const wrap = el("div");
     wrap.style.cssText = "background:var(--sunken);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:.85em";
     const badge = data.matched
       ? el("b", T("● Koşullar eşleşti (eylemler çalıştırılır)", "● Conditions matched (actions would run)"), "var(--ok)")
       : el("b", T("○ Koşullar eşleşmedi (eylemler çalıştırılmaz)", "○ Conditions not matched (actions would not run)"), "var(--err)");
     const head = el("div"); head.style.marginBottom = "8px"; head.append(badge); wrap.append(head);
+    wrap.append(timeline(data, trigger, content));
     wrap.append(list(T("Koşul kontrolleri:", "Condition checks:"), (data.condition_results || []).map(c => {
       const li = el("li");
       li.append(el("span", c.passed ? "✓ " : "✗ ", c.passed ? "var(--ok)" : "var(--err)"), el("b", c.name + ": "), document.createTextNode(c.reason));
@@ -612,7 +667,7 @@
         }),
       });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      render(box, await r.json());
+      render(box, await r.json(), run.dataset.trigger, value("content").value);
     } catch (err) {
       box.replaceChildren(el("span", T("Simülasyon isteği başarısız: ", "Simulation request failed: ") + err.message, "var(--err)"));
     } finally {
