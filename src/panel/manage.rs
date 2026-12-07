@@ -7,7 +7,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ChannelId, ChannelType, CreateAllowedMentions, CreateMessage, CreatePoll, CreatePollAnswer, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, field, message_editor, section, Input, Options, Preview, Tabs};
+use super::plugins::{checkbox, field, form_preview, message_editor, section, Input, Options, Preview, Tabs};
 use crate::antinuke::{self, AntiNukeSettings, Punishment};
 use crate::guild_config::Setting;
 use crate::modmail::{self, ModmailSettings};
@@ -410,7 +410,8 @@ pub fn poll_fields(options: &Options) -> (String, bool) {
             + &field("Süre (saat)", &number_input("poll_hours", 24, 1, POLL_MAX_HOURS), "")
             + &checkbox("poll_multi", false, "Birden fazla seçenek işaretlenebilsin")
             + "<p class=\"note\">Anket, Discord'un kendi anket özelliğiyle gönderilir; sonuçlar mesajın üstünde görünür. \
-               Dakikalı ya da butonlu anket için: <code>/eğlence anket</code>.</p>",
+               Dakikalı ya da butonlu anket için: <code>/eğlence anket</code>.</p>"
+            + &form_preview("anket"),
     );
     (out, false)
 }
@@ -465,7 +466,8 @@ pub fn giveaway_fields(options: &Options) -> (String, bool) {
                 "Bu roldekilerin katılımı 2 kez sayılır (ör. takviyeciler).",
             )
             + "<p class=\"note\">Üyeler çekiliş mesajındaki butonla katılır; süre dolunca kazananlar kendiliğinden seçilir. \
-               Erken bitirmek ya da yeniden çekmek için: <code>/çekiliş bitir · yeniden-çek</code>.</p>",
+               Erken bitirmek ya da yeniden çekmek için: <code>/çekiliş bitir · yeniden-çek</code>.</p>"
+            + &form_preview("cekilis"),
     );
     (out, false)
 }
