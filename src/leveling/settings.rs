@@ -88,6 +88,8 @@ pub struct LevelSettings {
     pub voice_ignore_deafened: bool,
     /// AFK kanalında olanlar XP kazanamaz.
     pub voice_ignore_afk: bool,
+    /// Sıralama sayfasındaki "Sunucuya katıl" düğmesinin davet kodu (panelden seçilen kanala üretilir).
+    pub join_invite: Option<String>,
 }
 
 impl Default for LevelSettings {
@@ -111,6 +113,7 @@ impl Default for LevelSettings {
             voice_ignore_muted: true,
             voice_ignore_deafened: true,
             voice_ignore_afk: true,
+            join_invite: None,
         }
     }
 }
