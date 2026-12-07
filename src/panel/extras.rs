@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{self as serenity, ChannelId, CreateMessage, EditMessage, GuildId, MessageId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, message_editor, message_editor_as, section, Embed, Preview, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, form_preview, message_editor, message_editor_as, section, Embed, Preview, Input, Options, Tabs};
 use crate::customcmd::{self, Command, CustomCommandSettings};
 use crate::embeds::{self, EmbedSettings, SavedEmbed};
 use crate::reaction_roles::{self, Menu, Mode, Pair, ReactionRoleSettings};
@@ -132,7 +132,7 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
         "Yeni rol menüsü",
         field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
             + &field("Başlık", &text_input("title", "", "Rollerini seç", 100), "")
-            + &field("Açıklama", &message_editor_as(Preview::Embed(Embed::DEFAULT), "description", None, "İsteğe bağlı", 500, &[]), "")
+            + &field("Açıklama", &message_editor_as(Preview::Embed(Embed { title_from: "title", ..Embed::DEFAULT }), "description", None, "İsteğe bağlı", 500, &[]), "")
             + &field("Tür", &modes, "Emoji tepkileri: üyeler mesajın altındaki emojilere tıklar. Butonlar ve açılır menüde emoji isteğe bağlıdır.")
             + &field("Davranış", &behaviors, "Doğrulama: rol bırakılamaz. Ters: tepki verince rol alınır. Bağlayıcı: menüden bir kez tek rol seçilir. Geçici: rol aşağıdaki süre sonunda alınır.")
             + &field("Geçici rol süresi (dakika)", "<input type=\"number\" name=\"temp_minutes\" value=\"60\" min=\"1\" max=\"43200\">", "Yalnızca Geçici davranışta kullanılır (en fazla 30 gün).")
@@ -512,24 +512,6 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
     }
     fields_html.push_str("</div>");
 
-    let preview_html = format!(
-        "<div class=\"embed-preview-wrapper\" style=\"margin-top:20px;\">\
-         <h4>Canlı Önizleme (Discord Görünümü)</h4>\
-         <div id=\"embed-preview\" style=\"border-left: 4px solid {colour}; background: #2b2d31; padding: 14px 16px; border-radius: 4px; max-width: 520px; font-family: sans-serif;\">\
-           <div id=\"prev-author\" style=\"font-size:0.85em; font-weight:600; color:#dbdee1; margin-bottom:4px; display:{author_display};\">{}</div>\
-           <div id=\"prev-title\" style=\"font-weight:700; font-size:1.05em; color:var(--text-strong); margin-bottom:6px;\">{}</div>\
-           <div id=\"prev-desc\" style=\"font-size:0.9em; color:#dbdee1; line-height:1.4; white-space:pre-wrap;\">{}</div>\
-           <div id=\"prev-footer\" style=\"font-size:0.75em; color:#949ba4; margin-top:8px; display:{footer_display};\">{}</div>\
-         </div>\
-         </div>",
-        escape(shown.author.as_deref().unwrap_or_default()),
-        escape(if shown.title.is_empty() { "Gömülü Mesaj Başlığı" } else { &shown.title }),
-        escape(if shown.description.is_empty() { "Mesaj açıklaması burada görünecektir." } else { &shown.description }),
-        escape(shown.footer.as_deref().unwrap_or_default()),
-        author_display = if shown.author.as_deref().unwrap_or_default().is_empty() { "none" } else { "block" },
-        footer_display = if shown.footer.as_deref().unwrap_or_default().is_empty() { "none" } else { "block" }
-    );
-
     out.push_str(&section(
         if editing.is_some() { "Mesajı düzenle" } else { "Yeni gömülü mesaj" },
         target
@@ -543,7 +525,7 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
             + &fields_html
             + &field("Alt yazı (Footer)", &text_input("embed_footer", shown.footer.as_deref().unwrap_or_default(), "", 200), "")
             + &checkbox("embed_timestamp", shown.timestamp, "Şu anki zaman damgasını ekle (Timestamp)")
-            + &preview_html,
+            + &form_preview("gomulu"),
     ));
     Ok((out, !settings.embeds.is_empty()))
 }

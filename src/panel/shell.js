@@ -306,8 +306,70 @@
     Object.keys(sample).forEach(function (k) { s = s.split(k).join(sample[k]); });
     return s;
   }
+  // Formun tamamından kurulan önizlemeler (plugins.rs `form_preview`): model alanlardan okunur.
+  var marker = document.querySelector("[data-pv-form]"), formKind = marker && marker.dataset.pvForm;
+  var form = marker && marker.closest("form");
+  function val(name) {
+    var e = form && form.elements[name];
+    if (!e) return "";
+    return e.type === "checkbox" ? e.checked : String(e.value || "").trim();
+  }
+  // Seçilen <option>'ın görünen adı (rol adı gibi); boş seçimde "".
+  function label(name) {
+    var e = form && form.elements[name];
+    return e && e.value && e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].textContent.replace(/^@\s*/, "") : "";
+  }
+  var FORMS = {
+    anket: function () {
+      var answers = val("poll_answers").split("\n").map(function (a) { return a.trim(); }).filter(Boolean).slice(0, 10);
+      return { poll: { question: val("poll_question") || (en ? "Your question" : "Sorun"), answers: answers.length ? answers : ["…"], multi: val("poll_multi"), hours: val("poll_hours") || "24" } };
+    },
+    cekilis: function () {
+      var mult = { minutes: 60, hours: 3600, days: 86400 }[val("gw_unit")] || 3600;
+      var ends = Math.floor(Date.now() / 1000) + (parseInt(val("gw_every"), 10) || 0) * mult;
+      var req = [];
+      if (label("gw_role")) req.push("🎭 " + (en ? "Required role: @" : "Gereken rol: @") + label("gw_role"));
+      if (+val("gw_level") > 0) req.push("⭐ " + (en ? "Minimum level: **" : "En az seviye: **") + val("gw_level") + "**");
+      if (+val("gw_days") > 0) req.push("📅 " + (en ? "Account must be at least **" + val("gw_days") + "** days old" : "Hesap en az **" + val("gw_days") + "** günlük olmalı"));
+      if (label("gw_bonus")) req.push("🍀 @" + label("gw_bonus") + (en ? " members are **2x** luckier" : " rolündekiler **2 kat** şanslı"));
+      return {
+        embeds: [{
+          colour: "#f1c40f", title: "🎉 " + (val("gw_prize") || (en ? "Prize" : "Ödül")), footer: en ? "Giveaway #1" : "Çekiliş #1",
+          description: (en ? "Press **Join** to enter!" : "Katılmak için **Katıl** butonuna bas!") + "\n\n⏰ " + (en ? "Ends" : "Bitiş") + ": <t:" + ends + ":f>\n🏆 "
+            + (en ? "Winners" : "Kazanan sayısı") + ": **" + (val("gw_winners") || "1") + "**\n👤 " + (en ? "Host" : "Düzenleyen") + ": {kullanıcı}"
+            + (req.length ? "\n\n**" + (en ? "Requirements" : "Şartlar") + "**\n" + req.join("\n") : "")
+        }],
+        components: [{ label: "🎉 " + (en ? "Join" : "Katıl"), style: "success" }]
+      };
+    },
+    gomulu: function () {
+      var fields = [0, 1, 2].map(function (i) { return { name: val("embed_fn_" + i), value: val("embed_fv_" + i), inline: val("embed_fi_" + i) }; })
+        .filter(function (f) { return f.name && f.value; });
+      var title = val("embed_title"), desc = val("embed_description");
+      return {
+        muted: !title && !desc,
+        embeds: [{
+          colour: val("embed_colour"), author: val("embed_author"), title: title || (en ? "Embed title" : "Gömülü mesaj başlığı"),
+          description: desc || (en ? "The message text appears here." : "Mesaj metni burada görünür."), fields: fields,
+          image: !!val("embed_image"), thumb: val("embed_thumbnail") ? "🖼" : "",
+          footer: [val("embed_footer"), val("embed_timestamp") ? (en ? "Today" : "Bugün") : ""].filter(Boolean).join(" • ")
+        }]
+      };
+    }
+  };
+  function renderForm() {
+    var model = FORMS[formKind]();
+    model.author = bot;
+    AxDiscord.render(out, model, ctx);
+    note.textContent = "";
+  }
+  if (FORMS[formKind] && !current) {
+    form.addEventListener("input", renderForm);
+    form.addEventListener("change", renderForm);
+    form.addEventListener("reset", function () { setTimeout(renderForm, 0); });
+  }
   function render() {
-    if (!current) return;
+    if (!current) { if (FORMS[formKind]) renderForm(); return; }
     var ds = current.dataset, kind = ds.pvKind || "text";
     // `data-pv-when`: embed yalnızca o onay kutusu işaretliyse (ör. özel komutta "embed olarak gönder").
     if (ds.pvWhen) {
@@ -323,7 +385,8 @@
     if (kind === "embed") {
       model.content = ds.pvMention === "1" ? "{kullanıcı}" : "";
       model.embeds = [{
-        colour: ds.pvColour || box.dataset.colour, title: fill(ds.pvTitle || ""), description: text,
+        colour: ds.pvColour || box.dataset.colour, description: text,
+        title: fill(ds.pvTitleFrom ? String((current.form && current.form.elements[ds.pvTitleFrom] || {}).value || "") : ds.pvTitle || ""),
         footer: fill(ds.pvFooter || ""), thumb: ds.pvAvatar === "1" ? user : "", image: ds.pvImage === "1"
       }];
     } else {
@@ -348,8 +411,10 @@
     });
   });
   // Biçimi değiştiren onay kutusu (data-pv-when) ve "Geri al" (form.reset) sonrası önizleme de dönsün.
-  document.addEventListener("change", function (e) {
-    if (current && e.target.name && e.target.name === current.dataset.pvWhen) render();
+  ["change", "input"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (current && e.target.name && (e.target.name === current.dataset.pvWhen || e.target.name === current.dataset.pvTitleFrom)) render();
+    });
   });
   document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
   render();

@@ -214,6 +214,14 @@ var AxDiscord = (function () {
       if (em.thumb) box.appendChild(avatar(em.thumb, "dethumb"));
       body.appendChild(box);
     });
+    if (model.poll) {
+      var p = model.poll, pb = el("div", "dpoll");
+      var pq = el("div", "dpollq"); inlineDom(pq, inline(p.question || "", ctx)); pb.appendChild(pq);
+      pb.appendChild(el("div", "dpollh", p.multi ? (ctx.en ? "Select one or more answers" : "Bir ya da daha fazla cevap seç") : (ctx.en ? "Select one answer" : "Bir cevap seç")));
+      (p.answers || []).forEach(function (a) { pb.appendChild(el("div", "dpolla", a)); });
+      pb.appendChild(el("div", "dpollf", (ctx.en ? "0 votes · " + p.hours + "h left" : "0 oy · " + p.hours + " sa kaldı")));
+      body.appendChild(pb);
+    }
     if (model.components && model.components.length) {
       var row = el("div", "dcomps");
       model.components.forEach(function (b) { row.appendChild(el("span", "dbtn " + b.style, b.label + (b.style === "link" ? " ↗" : ""))); });

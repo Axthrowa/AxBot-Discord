@@ -421,10 +421,12 @@ pub struct Embed {
     pub buttons: &'static str,
     /// Embed yalnızca bu onay kutusu işaretliyse; değilse düz metin.
     pub when: &'static str,
+    /// Başlık formdaki bu alandan okunur (`title` yerine).
+    pub title_from: &'static str,
 }
 
 impl Embed {
-    pub const DEFAULT: Embed = Embed { title: "", colour: "", footer: "", mention: false, avatar: false, image: false, buttons: "", when: "" };
+    pub const DEFAULT: Embed = Embed { title: "", colour: "", footer: "", mention: false, avatar: false, image: false, buttons: "", when: "", title_from: "" };
 }
 
 impl Preview {
@@ -434,7 +436,7 @@ impl Preview {
             return if matches!(self, Preview::Dm) { " data-pv-kind=\"dm\"".to_owned() } else { String::new() };
         };
         let mut out = String::from(" data-pv-kind=\"embed\"");
-        for (key, value) in [("title", e.title), ("colour", e.colour), ("footer", e.footer), ("buttons", e.buttons), ("when", e.when)] {
+        for (key, value) in [("title", e.title), ("colour", e.colour), ("footer", e.footer), ("buttons", e.buttons), ("when", e.when), ("title-from", e.title_from)] {
             if !value.is_empty() {
                 out.push_str(&format!(" data-pv-{key}=\"{}\"", escape(value)));
             }
@@ -446,6 +448,12 @@ impl Preview {
         }
         out
     }
+}
+
+/// Formun tamamından kurulan önizleme (anket, çekiliş, gömülü mesaj): sayfa sağdaki önizlemeyi açar,
+/// shell.js modeli `kind`e göre form alanlarından kurar.
+pub fn form_preview(kind: &str) -> String {
+    format!("<span hidden data-pv-form=\"{}\"></span>", escape(kind))
 }
 
 /// Mesaj oluşturucu: metin kutusu + altında değişken düğmeleri. Sayfadaki Discord önizlemesi
@@ -670,7 +678,7 @@ pub async fn page(
         csrf = escape(&session.csrf),
     );
     // Mesaj oluşturucusu olan sayfada sağda canlı Discord önizlemesi (dar ekranda sekme olur).
-    let main = if form.contains("data-msg") {
+    let main = if form.contains("data-msg") || form.contains("data-pv-form") {
         format!("<div class=\"mgrid\"><div class=\"mform\">{form}</div>{}</div>", message_preview(&state, &session, &options.guild_name, guild_id).await)
     } else {
         form

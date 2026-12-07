@@ -717,40 +717,6 @@ const SCRIPT: &str = r#"(() => {
     };
   }
   connect();
-})();
-(() => {
-  const preview = document.getElementById('embed-preview');
-  if (!preview) return;
-  const inTitle = document.querySelector('input[name="embed_title"]');
-  const inDesc = document.querySelector('textarea[name="embed_description"]');
-  const inColour = document.querySelector('input[name="embed_colour"]');
-  const inAuthor = document.querySelector('input[name="embed_author"]');
-  const inFooter = document.querySelector('input[name="embed_footer"]');
-  const pTitle = document.getElementById('prev-title');
-  const pDesc = document.getElementById('prev-desc');
-  const pAuthor = document.getElementById('prev-author');
-  const pFooter = document.getElementById('prev-footer');
-
-  const en = document.documentElement.lang === 'en';
-  function update() {
-    if (inColour && preview) preview.style.borderLeftColor = inColour.value;
-    if (inTitle && pTitle) pTitle.textContent = inTitle.value || (en ? 'Embed title' : 'Gömülü Mesaj Başlığı');
-    if (inDesc && pDesc) pDesc.textContent = inDesc.value || (en ? 'The message description will appear here.' : 'Mesaj açıklaması burada görünecektir.');
-    if (inAuthor && pAuthor) {
-      pAuthor.textContent = inAuthor.value;
-      pAuthor.style.display = inAuthor.value ? 'block' : 'none';
-    }
-    if (inFooter && pFooter) {
-      pFooter.textContent = inFooter.value;
-      pFooter.style.display = inFooter.value ? 'block' : 'none';
-    }
-  }
-  ['input', 'change'].forEach(ev => {
-    document.addEventListener(ev, (e) => {
-      if (e.target && e.target.name && e.target.name.startsWith('embed_')) update();
-    });
-  });
-  update();
 })();"#;
 
 pub async fn shell_script() -> Response {
