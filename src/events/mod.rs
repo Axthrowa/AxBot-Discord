@@ -290,6 +290,8 @@ async fn handle_inner(
                 crate::tempvoice::handle_modal(ctx, data, modal).await?;
             } else if id.starts_with(applications::PREFIX) {
                 applications::handle_modal(ctx, data, modal).await?;
+            } else if id.starts_with(tickets::FORM_PREFIX) {
+                tickets::handle_modal(ctx, data, modal).await?;
             }
         }
         // Starboard: ⭐ ve ek panolar senkronize edilir.
