@@ -1710,5 +1710,10 @@
  "Oturum süresi doldu; sayfayı yenileyip tekrar dene.": "Your session expired; reload the page and try again.",
  "dosya (en fazla 3).": "file (at most 3).",
  "En fazla 5 soruluk form tek pencerede açılır": "A form with up to 5 questions opens in a single window",
- "(seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.": "(option / checkbox groups, file upload; files arrive in the staff channel as attachments); in longer forms choices come in a separate step and files are asked for by DM."
+ "(seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.": "(option / checkbox groups, file upload; files arrive in the staff channel as attachments); in longer forms choices come in a separate step and files are asked for by DM.",
+ "Açılış formu (her satıra bir soru)": "Opening form (one question per line)",
+ "Doluysa bilet açılmadan önce tek pencerelik form çıkar; cevaplar biletin ilk mesajına, dosyalar ona ek olarak düşer. En fazla 5 soru. Öneksiz satır yazılı cevap (45 karakter),": "If filled, a single-window form appears before the ticket opens; answers go to the ticket's first message and files are attached as a reply. At most 5 questions. A line without a prefix is a written answer (45 characters),",
+ "onay kutusu,": "checkbox,",
+ "dosya. Boş bırakırsan form yok.": "file. Leave empty for no form.",
+ "Sorunu kısaca anlat\n[seç] Hangi platform? | PC | Mobil\n[dosya] Ekran görüntüsü": "Briefly describe your problem\n[seç] Which platform? | PC | Mobile\n[dosya] Screenshot"
 }
