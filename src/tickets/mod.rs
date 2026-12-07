@@ -6,6 +6,8 @@
 //!   gönderilir, kanal silinir.
 //! - Üstlen butonu (`ticket:claim`) / `/bilet üstlen` → bileti bir yetkili sahiplenir.
 //! - `/bilet ekle` / `/bilet çıkar` → bilete başka üye eklenir veya çıkarılır.
+//! - Açılış formu doluysa buton / konu önce Form 2.0 penceresi açar (`ticket:form:<konu sırası | ->`);
+//!   cevaplar biletin ilk mesajına, yüklenen dosyalar ona cevap olarak düşer.
 
 pub mod html_transcript;
 pub mod transcript;
@@ -18,7 +20,7 @@ use poise::serenity_prelude::{
     CreateActionRow, CreateAttachment, CreateButton, CreateChannel, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateSelectMenu,
     CreateSelectMenuKind, CreateSelectMenuOption, EditChannel, EditInteractionResponse, GuildId, Mentionable,
-    PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId, UserId,
+    ModalInteraction, PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -34,6 +36,10 @@ pub const CLAIM_BUTTON: &str = "ticket:claim";
 pub const TOPIC_SELECT: &str = "ticket:topic";
 pub const REOPEN_BUTTON: &str = "ticket:reopen";
 pub const DELETE_BUTTON: &str = "ticket:delete";
+/// Açılış formu penceresi: `ticket:form:<konu sırası>` ya da konusuzsa `ticket:form:-`.
+pub const FORM_PREFIX: &str = "ticket:form:";
+/// Açılış formu tek pencereye sığmalı (eski çok adımlı akış biletlerde yok).
+pub const MAX_QUESTIONS: usize = crate::modals::MAX_FIELDS;
 /// Memnuniyet butonları: `ticket:rate:<sunucu>:<numara>:<puan>`.
 pub const RATE_PREFIX: &str = "ticket:rate:";
 pub const MAX_AUTO_CLOSE_HOURS: u32 = 720;
@@ -69,6 +75,8 @@ pub struct TicketExtras {
     pub html_transcript: bool,
     /// Yapay zekâ üyenin ilk mesajından önceliği (düşük → acil) tahmin eder; yüksek ve acil biletin adına işaret koyar.
     pub triage: bool,
+    /// Açılış formu: başvurularla aynı sözdizimi (`[seç]`, `[çoklu]`, `[onay]`, `[dosya]`), en fazla 5 soru. Boşsa form yok.
+    pub questions: Vec<String>,
 }
 
 fn default_html_transcript() -> bool {
@@ -89,6 +97,7 @@ impl Default for TicketExtras {
             sla_warn_minutes: 0,
             html_transcript: true,
             triage: false,
+            questions: Vec::new(),
         }
     }
 }
@@ -275,13 +284,13 @@ pub async fn handle_component(
         return rate(ctx, data, interaction, rest).await;
     }
     match interaction.data.custom_id.as_str() {
-        OPEN_BUTTON => open(ctx, data, interaction, None).await,
+        OPEN_BUTTON => start(ctx, data, interaction, None).await,
         TOPIC_SELECT => {
             let topic = match &interaction.data.kind {
                 ComponentInteractionDataKind::StringSelect { values } => values.first().cloned(),
                 _ => None,
             };
-            open(ctx, data, interaction, topic).await
+            start(ctx, data, interaction, topic).await
         }
         CLOSE_BUTTON => close(ctx, data, interaction).await,
         CLAIM_BUTTON => claim_button(ctx, data, interaction).await,
@@ -291,20 +300,90 @@ pub async fn handle_component(
     }
 }
 
-async fn open(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction, topic: Option<String>) -> anyhow::Result<()> {
+/// Açılış formunun soru metinleri boş değilse ve sığıyorsa doğrular (boş liste = form yok).
+pub fn validate_questions(questions: &[String]) -> Result<(), &'static str> {
+    if questions.is_empty() {
+        return Ok(());
+    }
+    if questions.len() > MAX_QUESTIONS {
+        return Err("limit");
+    }
+    crate::applications::validate_questions(questions)
+}
+
+/// Panel butonu / konu menüsü: form varsa önce pencereyi açar, yoksa bileti hemen açar.
+async fn start(ctx: &serenity::Context, data: &Data, interaction: &ComponentInteraction, topic: Option<String>) -> anyhow::Result<()> {
     let Some(guild_id) = interaction.guild_id else {
         return Ok(());
     };
-    let user = &interaction.user;
+    let extras = extras(data, guild_id).await;
+    if extras.questions.is_empty() {
+        // Kanal oluşturma 3 saniyeyi geçebilir; Discord'a hemen "düşünüyorum" yanıtı ver.
+        interaction.defer_ephemeral(ctx).await?;
+        let text = open(ctx, data, guild_id, &interaction.user, topic, None).await?;
+        interaction.edit_response(ctx, EditInteractionResponse::new().content(text)).await?;
+        return Ok(());
+    }
+    // shortcut: açık bilet sınırı form gönderilince denetlenir; sınırdaki üye formu boşuna doldurabilir.
+    let slot = topic
+        .as_ref()
+        .and_then(|t| extras.topics.iter().position(|known| known == t))
+        .map_or_else(|| "-".to_owned(), |i| i.to_string());
+    let questions: Vec<_> = extras.questions.iter().map(|q| crate::applications::Question::parse(q)).collect();
+    let title = topic.as_deref().map_or_else(|| "Destek talebi".to_owned(), |t| format!("Destek: {t}"));
+    crate::modals::open(
+        &ctx.http,
+        interaction.id,
+        &interaction.token,
+        &format!("{FORM_PREFIX}{slot}"),
+        &title.chars().take(45).collect::<String>(),
+        crate::applications::form_components(&questions),
+    )
+    .await
+}
 
-    // Kanal oluşturma 3 saniyeyi geçebilir; Discord'a hemen "düşünüyorum" yanıtı ver.
-    interaction.defer_ephemeral(ctx).await?;
-    let respond = |text: String| async move {
-        interaction
-            .edit_response(ctx, EditInteractionResponse::new().content(text))
-            .await
+/// Açılış formunun okunmuş cevapları.
+pub struct TicketForm {
+    /// (soru, cevap) soru sırasıyla.
+    pub answers: Vec<(String, String)>,
+    pub uploaded: crate::applications::Uploaded,
+}
+
+/// Açılış formu gönderildi: cevapları okur, bileti açar.
+pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInteraction) -> anyhow::Result<()> {
+    let Some(guild_id) = modal.guild_id else {
+        return Ok(());
     };
+    let Some(slot) = modal.data.custom_id.strip_prefix(FORM_PREFIX) else {
+        return Ok(());
+    };
+    let extras = extras(data, guild_id).await;
+    let topic = slot.parse::<usize>().ok().and_then(|i| extras.topics.get(i)).cloned();
+    let questions: Vec<_> = extras.questions.iter().map(|q| crate::applications::Question::parse(q)).collect();
+    let (answers, uploaded) = match crate::applications::read_form(modal, &questions) {
+        Ok(read) => read,
+        // Form panelden değiştiyse eski pencere uyuşmayabilir.
+        Err(title) => {
+            let text = format!("❌ **{title}** cevapsız kaldı; bilet butonuna tekrar bas.");
+            return crate::verification::modal_reply(ctx, modal, &text).await;
+        }
+    };
+    let answers = questions.iter().map(|q| q.title().to_owned()).zip(answers).collect();
+    modal.defer_ephemeral(ctx).await?;
+    let text = open(ctx, data, guild_id, &modal.user, topic, Some(TicketForm { answers, uploaded })).await?;
+    modal.edit_response(ctx, EditInteractionResponse::new().content(text)).await?;
+    Ok(())
+}
 
+/// Bileti açar ve üyeye gösterilecek cevabı döner (etkileşim önceden ertelenmiş olmalı).
+async fn open(
+    ctx: &serenity::Context,
+    data: &Data,
+    guild_id: GuildId,
+    user: &serenity::User,
+    topic: Option<String>,
+    form: Option<TicketForm>,
+) -> anyhow::Result<String> {
     // Çift tıklama koruması.
     let lock_key = format!("ticket:lock:{guild_id}:{}", user.id);
     let mut conn = data.redis.clone();
@@ -317,11 +396,10 @@ async fn open(ctx: &serenity::Context, data: &Data, interaction: &ComponentInter
         .query_async(&mut conn)
         .await?;
     if locked.is_none() {
-        respond("⏳ Biletin zaten oluşturuluyor, lütfen bekle.".to_owned()).await?;
-        return Ok(());
+        return Ok("⏳ Biletin zaten oluşturuluyor, lütfen bekle.".to_owned());
     }
 
-    let result = open_inner(ctx, data, guild_id, user, topic.as_deref()).await;
+    let result = open_inner(ctx, data, guild_id, user, topic.as_deref(), form).await;
     let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&lock_key).query_async(&mut conn).await;
 
     let text = match result {
@@ -337,8 +415,7 @@ async fn open(ctx: &serenity::Context, data: &Data, interaction: &ComponentInter
             "❌ Bilet açılamadı. Botun 'Kanalları Yönet' ve 'Rolleri Yönet' iznini kontrol edin.".to_owned()
         }
     };
-    respond(text).await?;
-    Ok(())
+    Ok(text)
 }
 
 enum OpenOutcome {
@@ -353,6 +430,7 @@ async fn open_inner(
     guild_id: GuildId,
     user: &serenity::User,
     topic: Option<&str>,
+    form: Option<TicketForm>,
 ) -> anyhow::Result<OpenOutcome> {
     let db = &data.db;
     let extras = extras(data, guild_id).await;
@@ -455,6 +533,10 @@ async fn open_inner(
     if let Some(topic) = topic {
         welcome = welcome.field("Konu", topic, false);
     }
+    let (answers, uploaded) = form.map_or_else(Default::default, |f| (f.answers, f.uploaded));
+    for (question, answer) in &answers {
+        welcome = welcome.field(question.chars().take(256).collect::<String>(), answer.chars().take(1024).collect::<String>(), false);
+    }
     let close_button = CreateButton::new(CLOSE_BUTTON)
         .label("Bileti Kapat")
         .emoji('🔒')
@@ -463,7 +545,7 @@ async fn open_inner(
         .label("Üstlen")
         .emoji('🙋')
         .style(ButtonStyle::Secondary);
-    channel
+    let message = channel
         .id
         .send_message(
             ctx,
@@ -473,6 +555,10 @@ async fn open_inner(
                 .components(vec![CreateActionRow::Buttons(vec![claim_button, close_button])]),
         )
         .await?;
+    if uploaded.iter().any(|(_, files)| !files.is_empty()) {
+        let header = format!("Bilet #{number:04}");
+        tokio::spawn(crate::applications::forward_uploads(ctx.http.clone(), channel.id, message.id, header, user.id, uploaded));
+    }
 
     if extras.triage || extras.faq.as_deref().is_some_and(|f| !f.trim().is_empty()) {
         crate::ai::assist::expect_question(channel.id, user.id);

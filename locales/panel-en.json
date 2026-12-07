@@ -358,7 +358,10 @@
  "Ek starboard'lar": "Extra starboards",
  "Ek ödül rolü": "Extra reward role",
  "Ek şans rolü": "Bonus chance role",
- "Eklenti ayarlarındaki {scanned} kanal / rol bağlantısı, botun izinleri ve gerekli anahtarlar tarandı.": "Checked {scanned} channel / role links in plugin settings, the bot's permissions and required keys.",
+ "Eklenti ayarlarındaki {scanned} kanal / rol bağlantısı, botun sunucu ve kanal izinleri ve gerekli anahtarlar tarandı.": "Checked {scanned} channel / role links in plugin settings, the bot's server and channel permissions and required keys.",
+ "#{} kanalında botun izni eksik ({}): {}.": "The bot is missing permissions in #{} ({}): {}.",
+ "Kanalı düzenle → İzinler: botun rolüne bu izinleri ver ya da bota engel koyan izin üzerine yazmasını kaldır. Yoksa bu kanala yazılanlar sessizce kaybolur.": "Edit channel → Permissions: give the bot's role these permissions or remove the overwrite that blocks the bot. Otherwise anything sent to this channel is silently lost.",
+ "Mod kayıt kanalı": "Mod log channel",
  "Eklenti ayarlarının ÜZERİNE yazar. Rol menüleri, gömülü mesajlar, etkinlikler ve bot profili taşınmaz. Başka sunucudan geliyorsa kanal ve rolleri sonra Sağlık kontrolü sayfasından düzelt.": "OVERWRITES plugin settings. Role menus, embed messages, events and the bot profile are not moved. If it comes from another server, fix channels and roles on the Health check page afterwards.",
  "Eklenti sayfasından yeni bir {kind} seç ya da ayarı kapat.": "Pick a new {kind} on the plugin page or turn the setting off.",
  "Ekonomi": "Economy",
@@ -1713,5 +1716,10 @@
  "(seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.": "(option / checkbox groups, file upload; files arrive in the staff channel as attachments); in longer forms choices come in a separate step and files are asked for by DM.",
  "Embed rengi": "Embed colour",
  "Varsayılan renk": "Default colour",
- "Özel komut ve bilet mesajları gibi kendi rengi olmayan embed'lerin sol şeridi. Paneldeki önizlemeler de bu rengi gösterir.": "The left stripe of embeds that have no colour of their own, such as custom command and ticket messages. Panel previews use this colour too."
+ "Özel komut ve bilet mesajları gibi kendi rengi olmayan embed'lerin sol şeridi. Paneldeki önizlemeler de bu rengi gösterir.": "The left stripe of embeds that have no colour of their own, such as custom command and ticket messages. Panel previews use this colour too.",
+ "Açılış formu (her satıra bir soru)": "Opening form (one question per line)",
+ "Doluysa bilet açılmadan önce tek pencerelik form çıkar; cevaplar biletin ilk mesajına, dosyalar ona ek olarak düşer. En fazla 5 soru. Öneksiz satır yazılı cevap (45 karakter),": "If filled, a single-window form appears before the ticket opens; answers go to the ticket's first message and files are attached as a reply. At most 5 questions. A line without a prefix is a written answer (45 characters),",
+ "onay kutusu,": "checkbox,",
+ "dosya. Boş bırakırsan form yok.": "file. Leave empty for no form.",
+ "Sorunu kısaca anlat\n[seç] Hangi platform? | PC | Mobil\n[dosya] Ekran görüntüsü": "Briefly describe your problem\n[seç] Which platform? | PC | Mobile\n[dosya] Screenshot"
 }
