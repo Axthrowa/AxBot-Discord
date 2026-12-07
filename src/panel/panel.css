@@ -524,3 +524,9 @@ ol.wz{list-style:none;padding:0;margin:8px 0 12px;display:grid;gap:4px}
 ol.wz li{opacity:.75}
 ol.wz li.ok{opacity:1}
 .wzbar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+
+/* Sıralama yönetici araçları */
+.lbanner{display:block;width:100%;max-height:240px;object-fit:cover;border-radius:12px;margin:0 0 14px}
+.ltool{border-top:1px solid var(--line,#2a2d31);padding:12px 0}
+.btn.danger{background:#da373c;color:#fff}
+.invite{max-width:520px;margin:40px auto}
