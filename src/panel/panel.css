@@ -518,3 +518,9 @@ button.sw:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
 .skip:focus { top: 8px; }
 main:focus { outline: none; }
 .draft { margin: 0 0 10px; font-size: 0.82rem; color: var(--warn); }
+
+/* Doğrulama sihirbazı */
+ol.wz{list-style:none;padding:0;margin:8px 0 12px;display:grid;gap:4px}
+ol.wz li{opacity:.75}
+ol.wz li.ok{opacity:1}
+.wzbar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
