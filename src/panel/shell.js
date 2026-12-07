@@ -181,6 +181,8 @@
     function update() {
       form._dirty = changed(start, snapshot(form));
       bar.classList.toggle("on", form._dirty > 0);
+      // Discord'a yayın yapan formlarda (gömülü mesaj, rol menüsü) "taslak" etiketi.
+      form.querySelectorAll("[data-draft]").forEach(function (d) { d.hidden = !form._dirty; });
       undo.hidden = !form._dirty;
       info.textContent = form._dirty ? label(form._dirty) : "";
       refresh();
@@ -388,17 +390,17 @@
     form.addEventListener("change", renderForm);
     form.addEventListener("reset", function () { setTimeout(renderForm, 0); });
   }
-  function render() {
-    if (!current) { if (FORMS[formKind]) renderForm(); return; }
-    var ds = current.dataset, kind = ds.pvKind || "text";
+  // Bir mesaj kutusunun önizleme modeli (botun gerçek gönderim biçimiyle).
+  function modelFor(ta) {
+    var ds = ta.dataset, kind = ds.pvKind || "text";
     // `data-pv-when`: embed yalnızca o onay kutusu işaretliyse (ör. özel komutta "embed olarak gönder").
     if (ds.pvWhen) {
-      var cb = current.form && current.form.elements[ds.pvWhen];
+      var cb = ta.form && ta.form.elements[ds.pvWhen];
       if (!cb || !cb.checked) kind = "text";
     }
-    var text = current.value, empty = !text.trim();
-    if (empty) text = current.placeholder;
-    var parts = SPLIT.indexOf(current.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
+    var text = ta.value, empty = !text.trim();
+    if (empty) text = ta.placeholder;
+    var parts = SPLIT.indexOf(ta.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
     var many = !empty && parts.length > 1;
     text = fill(many ? parts[0].trim() : text);
     var model = { author: bot, dm: kind === "dm", muted: empty, ephemeral: ds.pvEphemeral === "1", components: AxDiscord.buttons(ds.pvButtons) };
@@ -406,17 +408,68 @@
       model.content = ds.pvMention === "1" ? "{kullanıcı}" : "";
       model.embeds = [{
         colour: ds.pvColour || box.dataset.colour, description: text,
-        title: fill(ds.pvTitleFrom ? String((current.form && current.form.elements[ds.pvTitleFrom] || {}).value || "") : ds.pvTitle || ""),
+        title: fill(ds.pvTitleFrom ? String((ta.form && ta.form.elements[ds.pvTitleFrom] || {}).value || "") : ds.pvTitle || ""),
         footer: fill(ds.pvFooter || ""), thumb: ds.pvAvatar === "1" ? user : "", image: ds.pvImage === "1"
       }];
     } else {
       model.content = text;
     }
-    AxDiscord.render(out, model, ctx);
-    note.textContent = empty
+    return { model: model, empty: empty, many: many, count: parts.length };
+  }
+  function render() {
+    if (!current) { if (FORMS[formKind]) renderForm(); return; }
+    var r = modelFor(current);
+    AxDiscord.render(out, r.model, ctx);
+    note.textContent = r.empty
       ? (en ? "Empty: a ready-made text is sent." : "Boş bırakılırsa hazır metin gönderilir.")
-      : many ? (en ? "One of " + parts.length + " texts is picked at random; showing the first."
-                   : parts.length + " metinden biri rastgele seçilir; ilki gösteriliyor.") : "";
+      : r.many ? (en ? "One of " + r.count + " texts is picked at random; showing the first."
+                     : r.count + " metinden biri rastgele seçilir; ilki gösteriliyor.") : "";
+  }
+
+  /* "Dene" simülasyonu: modülün olayı (üye girişi, komut, seviye atlama…) ve ardından botun mesajları,
+     oynatıcıyla adım adım; zamanlayıcıda aradaki süre atlanır. Sunucuya istek atmaz. */
+  function field(name) { var e = document.querySelector("form [name=\"" + name + "\"]"); return e; }
+  function msg(name) { var ta = field(name); return ta && ta.matches("textarea[data-msg]") ? modelFor(ta).model : null; }
+  function said(text) { return { author: user || (en ? "Member" : "Üye"), bot: false, content: text }; }
+  function sys(icon, text) { return { system: text, icon: icon }; }
+  function checked(name) { var e = field(name); return !!(e && e.checked); }
+  function v(name) { var e = field(name); return e ? String(e.value || "").trim() : ""; }
+  var SIMS = {
+    karsilama: function () {
+      return [sys("📥", en ? "{kullanıcı} joined the server." : "{kullanıcı} sunucuya katıldı."), msg("welcome_message"),
+        checked("dm") ? msg("dm_message") : null, { skip: en ? "a few days" : "birkaç gün" },
+        sys("📤", en ? "{kullanıcı} left the server." : "{kullanıcı} sunucudan ayrıldı."), msg("goodbye_message")];
+    },
+    "ozel-komutlar": function () { return [said("!" + (v("cmd_name") || "komut") + (en ? " hello" : " merhaba")), msg("cmd_response")]; },
+    otocevap: function () { return [said(v("reply_trigger") || (en ? "hello" : "selam")), msg("reply_text")]; },
+    seviye: function () {
+      var m = msg("message"), dm = v("announce") === "dm";
+      if (m && dm) m.dm = true;
+      return [said(en ? "gg everyone!" : "herkese iyi oyunlar!"), sys("⭐", en ? "{kullanıcı} reached level 5." : "{kullanıcı} 5. seviyeye ulaştı."), m];
+    },
+    zamanlayici: function () {
+      var every = (v("timer_every") || "1") + " " + (v("timer_unit") === "minutes" ? (en ? "minutes" : "dakika") : (en ? "hours" : "saat"));
+      return [msg("timer_message"), { skip: every }, msg("timer_message"), { skip: every }, msg("timer_message")];
+    },
+    "dogum-gunu": function () {
+      return [sys("🎂", en ? "It's {kullanıcı}'s birthday today." : "Bugün {kullanıcı} kullanıcısının doğum günü."), msg("message")];
+    },
+    biletler: function () { return [sys("🎫", en ? "{kullanıcı} opened a ticket." : "{kullanıcı} bir bilet açtı."), msg("intro")]; },
+    topluluk: function () { return [sys("💎", en ? "{kullanıcı} boosted the server." : "{kullanıcı} sunucuya takviye yaptı."), msg("boost_message")]; }
+  };
+  var sim = SIMS[box.dataset.slug];
+  if (sim) {
+    var tryBtn = document.createElement("button");
+    tryBtn.type = "button";
+    tryBtn.className = "btn ghost dsimbtn";
+    tryBtn.textContent = en ? "▶ Try it" : "▶ Dene";
+    var stage = document.createElement("div");
+    stage.hidden = true;
+    tryBtn.addEventListener("click", function () {
+      stage.hidden = false;
+      AxDiscord.play(stage, sim().filter(Boolean), ctx);
+    });
+    box.append(tryBtn, stage);
   }
   document.querySelectorAll(".msged").forEach(function (ed) {
     var ta = ed.querySelector("textarea");
@@ -572,32 +625,72 @@
     });
     return map;
   };
-  // Simülatör akışı (G5.5): tetikleyen üye mesajı, ardından botun yapacakları mini Discord'da sırayla.
-  function timeline(data, trigger, content) {
-    const view = el("div");
-    view.className = "dview dsim";
-    if (typeof AxDiscord === "undefined") return view;
-    const ctx = { en, user: T("Test üyesi", "Test member"), roles: names("rol"), channels: names("kanal") };
-    const bot = (document.getElementById("onizleme") || {}).dataset?.bot || "AxBot";
-    const sys = (icon, text, muted) => AxDiscord.render(view, { system: text, icon, muted }, ctx, true);
-    if (content && /message/.test(trigger || "")) AxDiscord.render(view, { author: ctx.user, bot: false, content }, ctx, true);
-    else sys("⚡", T("Olay: ", "Event: ") + (trigger || "?"));
-    if (!data.matched) { sys("⏸", T("Koşullar eşleşmedi; bot hiçbir şey yapmaz.", "Conditions not matched; the bot does nothing."), true); return view; }
-    (data.planned_actions || []).forEach(a => {
+  const simCtx = () => ({ en, user: T("Test üyesi", "Test member"), roles: names("rol"), channels: names("kanal") });
+  const botName = () => (document.getElementById("onizleme") || { dataset: {} }).dataset.bot || "AxBot";
+  // Tetikleyici olayın akıştaki ilk adımı (automations::Trigger kodları).
+  const EVENTS = {
+    member_join: ["📥", T("{kullanıcı} sunucuya katıldı.", "{kullanıcı} joined the server.")],
+    member_leave: ["📤", T("{kullanıcı} sunucudan ayrıldı.", "{kullanıcı} left the server.")],
+    role_added: ["➕", T("{kullanıcı} bir rol aldı.", "{kullanıcı} got a role.")],
+    role_removed: ["➖", T("{kullanıcı} bir rolü kaybetti.", "{kullanıcı} lost a role.")],
+    reaction: ["😀", T("{kullanıcı} bir mesaja tepki verdi.", "{kullanıcı} reacted to a message.")],
+    thread_created: ["🧵", T("{kullanıcı} bir alt başlık açtı.", "{kullanıcı} created a thread.")],
+    stream_went_live: ["🔴", T("Yayın başladı.", "The stream went live.")],
+    stream_went_offline: ["⚫", T("Yayın bitti.", "The stream ended.")]
+  };
+  /* Otomasyon adımları: { trigger, content, emoji, matched, actions: [{ kind, preview }] } → oynatıcı adımları.
+     Sunucudaki deneme (dry-run) sonucu da hazır şablonların kayıtlı demosu da bunu kullanır. */
+  function automationSteps(spec) {
+    const steps = [], sys = (icon, text, muted) => steps.push({ system: text, icon, muted });
+    if (spec.trigger === "message") steps.push({ author: T("Test üyesi", "Test member"), bot: false, content: spec.content || T("merhaba", "hello") });
+    else {
+      const ev = EVENTS[spec.trigger] || ["⚡", T("Olay: ", "Event: ") + (spec.trigger || "?")];
+      sys(ev[0], ev[1] + (spec.trigger === "reaction" && spec.emoji ? " " + spec.emoji : ""));
+    }
+    if (spec.matched === false) { sys("⏸", T("Koşullar eşleşmedi; bot hiçbir şey yapmaz.", "Conditions not matched; the bot does nothing."), true); return steps; }
+    const rest = text => String(text || "").replace(/^[^:]*:\s*/, "");
+    (spec.actions || []).forEach(a => {
       switch (a.kind) {
-        case "message": AxDiscord.render(view, { author: bot, content: a.preview }, ctx, true); break;
-        case "dm": AxDiscord.render(view, { author: bot, dm: true, content: a.preview }, ctx, true); break;
-        case "add_roles": sys("➕", T("{kullanıcı} rol aldı: ", "{kullanıcı} got roles: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
-        case "remove_roles": sys("➖", T("{kullanıcı} rolü alındı: ", "{kullanıcı} lost roles: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
-        case "react": sys("😀", T("Mesaja tepki eklendi: ", "Reaction added: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
-        case "thread": sys("🧵", T("Alt başlık açıldı: ", "Thread created: ") + a.preview.replace(/^[^:]*:\s*/, "")); break;
+        case "message": steps.push({ author: botName(), content: a.preview }); break;
+        case "dm": steps.push({ author: botName(), dm: true, content: a.preview }); break;
+        case "add_roles": sys("➕", T("{kullanıcı} rol aldı: ", "{kullanıcı} got roles: ") + rest(a.preview)); break;
+        case "remove_roles": sys("➖", T("{kullanıcı} rolü alındı: ", "{kullanıcı} lost roles: ") + rest(a.preview)); break;
+        case "react": sys("😀", T("Mesaja tepki eklendi: ", "Reaction added: ") + rest(a.preview)); break;
+        case "thread": sys("🧵", T("Alt başlık açıldı: ", "Thread created: ") + rest(a.preview)); break;
         case "delete": sys("🗑", T("Tetikleyen mesaj silindi.", "The triggering message was deleted.")); break;
         case "webhook": sys("🔗", T("Webhook isteği gönderilir.", "A webhook request is sent.")); break;
-        default: sys("•", a.action_type + ": " + a.preview);
+        default: sys("•", (a.action_type || a.kind) + ": " + a.preview);
       }
     });
+    return steps;
+  }
+  // Simülatör akışı (G5.5): sunucunun deneme sonucu, oynatıcıyla adım adım.
+  function timeline(data, trigger, content) {
+    const view = el("div");
+    if (typeof AxDiscord === "undefined") return view;
+    AxDiscord.play(view, automationSteps({ trigger, content, matched: data.matched, actions: data.planned_actions }), simCtx());
     return view;
   }
+  // Hazır otomasyon şablonlarının kayıtlı demosu: şablon alanlarından (a_*) adımlar, sunucuya gitmeden.
+  document.querySelectorAll("[data-demo]").forEach(b => b.addEventListener("click", () => {
+    let f = {};
+    try { f = JSON.parse(b.dataset.demo); } catch (e) { return; }
+    const fill = s => String(s || "").split("{isim}").join(T("Test üyesi", "Test member")).split("{sunucu}").join(document.querySelector("#onizleme")?.dataset.guild || T("Sunucu", "Server"));
+    const actions = [];
+    if (f.a_message) actions.push({ kind: "message", preview: fill(f.a_message) });
+    if (f.a_dm) actions.push({ kind: "dm", preview: fill(f.a_dm) });
+    if (f.a_react) actions.push({ kind: "react", preview: ": " + f.a_react });
+    if (f.a_thread) actions.push({ kind: "thread", preview: ": " + fill(f.a_thread) });
+    const box = document.getElementById("demo-box");
+    if (!box || typeof AxDiscord === "undefined") return;
+    box.hidden = false;
+    const title = document.createElement("p");
+    title.className = "note";
+    title.textContent = T("Kayıtlı demo: ", "Recorded demo: ") + b.textContent.replace(/^▶\s*/, "");
+    const view = document.createElement("div");
+    box.replaceChildren(title, view);
+    AxDiscord.play(view, automationSteps({ trigger: f.a_trigger, content: f.a_keyword ? T("Bir sorum var", "I have a question") + " " + f.a_keyword : "", emoji: f.a_emoji, actions }), simCtx());
+  }));
   function render(box, data, trigger, content) {
     const wrap = el("div");
     wrap.style.cssText = "background:var(--sunken);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:.85em";

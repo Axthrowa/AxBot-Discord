@@ -679,7 +679,7 @@ pub async fn page(
     );
     // Mesaj oluşturucusu olan sayfada sağda canlı Discord önizlemesi (dar ekranda sekme olur).
     let main = if form.contains("data-msg") || form.contains("data-pv-form") {
-        format!("<div class=\"mgrid\"><div class=\"mform\">{form}</div>{}</div>", message_preview(&state, &session, &options.guild_name, guild_id).await)
+        format!("<div class=\"mgrid\"><div class=\"mform\">{form}</div>{}</div>", message_preview(&state, &session, &options.guild_name, guild_id, plugin.slug).await)
     } else {
         form
     };
@@ -756,24 +756,26 @@ fn picker_meta(state: &WebState, guild_id: GuildId, en: bool) -> String {
 }
 
 /// Sağ sütundaki Discord önizlemesi; içeriğini shell.js son seçilen mesaj kutusundan çizer.
-async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId) -> String {
+async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId, slug: &str) -> String {
     let user = state.cache.user(session.user).map_or_else(|| "Üye".to_owned(), |u| u.global_name.clone().unwrap_or_else(|| u.name.clone()));
     let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
     let colour = state.settings.get::<crate::presence::Brand>(&state.db, guild_id).await.map(|b| b.hex()).unwrap_or_default();
-    preview_aside(&user, guild_name, members, &state.cache.current_user().name, &colour)
+    preview_aside(&user, guild_name, members, &state.cache.current_user().name, &colour, slug)
 }
 
 /// Önizleme kutusunun kendisi; mesajı shell.js `AxDiscord` ile çizer (bileşen sayfası örnek verilerle kullanır).
 /// `colour`: sunucunun embed rengi (`#rrggbb`); kendi rengi olmayan embed önizlemeleri bunu kullanır.
-pub fn preview_aside(user: &str, guild_name: &str, members: u64, bot: &str, colour: &str) -> String {
+/// `slug`: modül; shell.js "Dene" simülasyonunun olay akışını buna göre kurar (karşılamada üye girişi gibi).
+pub fn preview_aside(user: &str, guild_name: &str, members: u64, bot: &str, colour: &str, slug: &str) -> String {
     format!(
         "<aside class=\"mprev\" id=\"onizleme\" aria-label=\"Discord önizlemesi\" data-user=\"{user}\" data-guild=\"{guild}\" \
-         data-members=\"{members}\" data-bot=\"{bot}\" data-colour=\"{colour}\">\
+         data-members=\"{members}\" data-bot=\"{bot}\" data-colour=\"{colour}\" data-slug=\"{slug}\">\
          <h3>Discord önizlemesi</h3><div class=\"dview\" data-prev></div><p class=\"note\" data-prev-note></p></aside>",
         user = escape(user),
         guild = escape(guild_name),
         bot = escape(bot),
         colour = escape(colour),
+        slug = escape(slug),
     )
 }
 
