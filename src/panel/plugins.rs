@@ -587,6 +587,13 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("automod") => "<div class=\"flash err\">❌ Discord AutoMod kurallarından biri uygulanamadı (ayrıntı Loglar sayfasında). Botun 'Sunucuyu Yönet' izni var mı? Sunucuda zaten Discord'un kendi hazır filtre ya da spam kuralı varsa önce onu kapat.</div>",
         Some("limit") => "<div class=\"flash err\">❌ Liste çok uzun; bazı öğeleri kaldır.</div>",
         Some("oturum") => "<div class=\"flash err\">❌ Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.</div>",
+        Some("sz_ok") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Doğrulama kuruldu; aşağıdaki adımlarda neyin yapıldığı görünüyor.</div>",
+        Some("sz_ok_arka") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Mevcut üyelere rol arka planda veriliyor; büyük sunucularda birkaç dakika sürebilir.</div>",
+        Some("sz_geri") => "<div class=\"flash ok\">↩️ Sihirbazın yaptıkları geri alındı: oluşturulan rol ve kanal silindi, izinler eski hâline getirildi.</div>",
+        Some("sz_kapat") => "<div class=\"flash ok\">✅ Doğrulama kapatıldı. Rol, kanal ve izinler olduğu gibi bırakıldı.</div>",
+        Some("sz_onay") => "<div class=\"flash err\">❌ Sihirbazı çalıştırmak için onay kutusunu işaretle.</div>",
+        Some("sz_kanal") => "<div class=\"flash err\">❌ Doğrulama mesajı için bir kanal seç ya da yeni kanal oluşturmayı işaretle.</div>",
+        Some("sz_izin") => "<div class=\"flash err\">❌ Discord izin vermedi. Botun rolü doğrulanmış rolünün üstünde olmalı; botta 'Rolleri Yönet' ve 'Kanalları Yönet' izni bulunmalı. Yarıda kalan adımlar kaydedildi; Geri al ile kaldırabilirsin.</div>",
         Some("hata") => "<div class=\"flash err\">❌ Kaydedilemedi; biraz sonra tekrar dene.</div>",
         _ => "",
     }

@@ -239,7 +239,7 @@ pub async fn verify_fields(state: &WebState, guild_id: GuildId, options: &Option
             + "<p class=\"note\">Web doğrulamada aynı tarayıcıdan ya da aynı IP'den başka bir hesap doğrulanırsa olay kayıt kanalına                “olası alt hesap” uyarısı gider (rol yine verilir). Çerez ve IP'nin yalnızca tuzlu özeti 30 gün tutulur. Panelin internetten                erişilebilir (https) bir adresi yoksa normal buton doğrulaması kullanılır.</p>"
             + "<p class=\"note\">Üyelerin basacağı <b>Doğrula</b> butonlu mesajı Discord'da <code>/doğrulama kur</code> ile gönderirsin; \
                buradaki ayarlar o mesaja anında yansır.</p>",
-    );
+    ) + &super::verify_wizard::section(state, guild_id, options, cfg.verify_role).await;
     Ok((out, cfg.verify_role.is_some()))
 }
 
