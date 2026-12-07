@@ -24,7 +24,8 @@ use crate::settings::PluginConfig;
 pub const PREFIX: &str = "rrm:";
 pub const SELECT_ID: &str = "rrm:select";
 pub const MAX_MENUS: usize = 20;
-pub const MAX_PAIRS: usize = 10;
+/// 12: burç menüsü sığsın (butonlar 5'li satırlara bölünür; tepki sınırı 20, açılır menü 25).
+pub const MAX_PAIRS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
