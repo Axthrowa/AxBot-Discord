@@ -241,6 +241,53 @@ var AxDiscord = (function () {
     target.appendChild(msg);
   }
 
-  return { parse: parse, inline: inline, buttons: buttons, render: render };
+  /* Simülatör oynatıcısı: adımlar sırayla eklenir. Adım bir mesaj modelidir (render) ya da
+     `{ skip: "2 saat" }` (zaman atlama: beklemeden sonraki adıma geçilir, gri satır olarak yazılır).
+     Denetimler: oynat / duraklat, tek adım, hız (1x, 2x, 4x), baştan. Döner: { stop }. */
+  function play(target, steps, ctx, opts) {
+    ctx = ctx || {};
+    opts = opts || {};
+    var en = ctx.en, i = 0, timer = null, speed = 1, BASE = opts.delay || 900;
+    while (target.firstChild) target.removeChild(target.firstChild);
+    var bar = el("div", "dplay");
+    var feed = el("div", "dview dsim");
+    function btn(text, label, fn) {
+      var b = el("button", "dpb", text);
+      b.type = "button";
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.addEventListener("click", fn);
+      bar.appendChild(b);
+      return b;
+    }
+    var toggle = btn("⏸", en ? "Pause" : "Duraklat", function () { timer ? pause() : run(); });
+    btn("⏭", en ? "Next step" : "Sonraki adım", function () { pause(); next(); });
+    var rate = btn("1x", en ? "Speed" : "Hız", function () { speed = speed === 4 ? 1 : speed * 2; rate.textContent = speed + "x"; });
+    btn("↺", en ? "Restart" : "Baştan", function () { pause(); i = 0; while (feed.firstChild) feed.removeChild(feed.firstChild); count(); run(); });
+    var pos = el("span", "dpos");
+    bar.appendChild(pos);
+    target.append(bar, feed);
+    function count() { pos.textContent = i + " / " + steps.length; }
+    function next() {
+      if (i >= steps.length) { pause(); return false; }
+      var s = steps[i++];
+      if (s.skip) render(feed, { system: (en ? "Time skipped: " : "Zaman atlandı: ") + s.skip, icon: "⏩", muted: true }, ctx, true);
+      else render(feed, s, ctx, true);
+      if (feed.lastChild && feed.lastChild.scrollIntoView && opts.follow) feed.lastChild.scrollIntoView({ block: "nearest" });
+      count();
+      return true;
+    }
+    function pause() { clearTimeout(timer); timer = null; toggle.textContent = "▶"; toggle.title = en ? "Play" : "Oynat"; }
+    function run() {
+      if (i >= steps.length) { i = 0; while (feed.firstChild) feed.removeChild(feed.firstChild); }
+      toggle.textContent = "⏸"; toggle.title = en ? "Pause" : "Duraklat";
+      (function tick() { timer = next() ? setTimeout(tick, BASE / speed) : null; if (!timer) pause(); })();
+    }
+    count();
+    if (opts.paused) pause(); else run();
+    return { stop: pause };
+  }
+
+  return { parse: parse, inline: inline, buttons: buttons, render: render, play: play };
 })();
 if (typeof module !== "undefined") module.exports = AxDiscord;

@@ -77,6 +77,20 @@ fn ids_to_delete(input: &Input<'_>, key: &str) -> Result<Vec<u64>, &'static str>
     input.all(key).into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect()
 }
 
+/// Discord'daki mesajın yayın zamanı (mesaj kimliğindeki zaman damgası, Türkiye saati): "3.12.2026 14:05".
+fn published(message_id: u64) -> String {
+    let ms = (message_id >> 22) + 1_420_070_400_000;
+    let at = i64::try_from(ms).ok().and_then(chrono::DateTime::from_timestamp_millis);
+    match (at, chrono::FixedOffset::east_opt(3 * 3600)) {
+        (Some(at), Some(tr)) => at.with_timezone(&tr).format("%-d.%m.%Y %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Yeni / düzenlenen yayın formunun başındaki taslak etiketi; shell.js form değişince gösterir.
+const DRAFT_BADGE: &str = "<p class=\"draft\" data-draft hidden><span class=\"badge b-off\">TASLAK</span> \
+                           Değişiklikler Kaydet'e basınca Discord'a gönderilir; o zamana dek yayınlanmadı.</p>";
+
 // ---------------------------------------------------------------- Rol menüleri
 
 pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
@@ -85,13 +99,14 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
     if settings.menus.is_empty() {
         list.push_str("<p class=\"note\">Henüz rol menüsü yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Tür</th><th>Rol</th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Tür</th><th>Rol</th><th>Yayın</th><th>Sil</th></tr>");
         for menu in &settings.menus {
             let behavior = if menu.behavior == reaction_roles::Behavior::Normal { String::new() } else { format!(" · {}", menu.behavior.label()) };
             let _ = write!(
                 list,
                 "<tr><td><a href=\"https://discord.com/channels/{guild_id}/{}/{}\" target=\"_blank\" rel=\"noopener\">{}</a></td>\
-                 <td>{}</td><td>{}{}{}</td><td>{}</td><td><input type=\"checkbox\" name=\"menu_del\" value=\"{}\"></td></tr>",
+                 <td>{}</td><td>{}{}{}</td><td>{}</td><td><span class=\"badge b-ok\">YAYINDA</span> <small>{}</small></td>\
+                 <td><input type=\"checkbox\" name=\"menu_del\" value=\"{}\"></td></tr>",
                 menu.channel_id,
                 menu.message_id,
                 escape(&menu.title),
@@ -100,6 +115,7 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
                 if menu.unique { " · tek seçim" } else { "" },
                 behavior,
                 menu.pairs.len(),
+                published(menu.message_id),
                 menu.message_id
             );
         }
@@ -130,7 +146,8 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
     rows.push_str("</table>");
     tabs.add("Yeni menü", &section(
         "Yeni rol menüsü",
-        field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
+        DRAFT_BADGE.to_owned()
+            + &field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
             + &field("Başlık", &text_input("title", "", "Rollerini seç", 100), "")
             + &field("Açıklama", &message_editor_as(Preview::Embed(Embed { title_from: "title", ..Embed::DEFAULT }), "description", None, "İsteğe bağlı", 500, &[]), "")
             + &field("Tür", &modes, "Emoji tepkileri: üyeler mesajın altındaki emojilere tıklar. Butonlar ve açılır menüde emoji isteğe bağlıdır.")
@@ -459,18 +476,20 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
     if settings.embeds.is_empty() {
         list.push_str("<p class=\"note\">Henüz gömülü mesaj yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th></th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Yayın</th><th></th><th>Sil</th></tr>");
         for embed in &settings.embeds {
             let title = if embed.title.is_empty() { preview(&embed.description, 60) } else { embed.title.clone() };
             let _ = write!(
                 list,
                 "<tr><td><a href=\"https://discord.com/channels/{guild_id}/{}/{}\" target=\"_blank\" rel=\"noopener\">{}</a></td><td>{}</td>\
+                 <td><span class=\"badge b-ok\">YAYINDA</span> <small>{}</small></td>\
                  <td><a href=\"/panel/sunucu/{guild_id}/eklenti/gomulu-mesaj?duzenle={}\">Düzenle</a></td>\
                  <td><input type=\"checkbox\" name=\"embed_del\" value=\"{}\"></td></tr>",
                 embed.channel_id,
                 embed.message_id,
                 escape(&title),
                 escape(&channel_name(options, embed.channel_id)),
+                published(embed.message_id),
                 embed.message_id,
                 embed.message_id
             );
@@ -514,7 +533,8 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
 
     out.push_str(&section(
         if editing.is_some() { "Mesajı düzenle" } else { "Yeni gömülü mesaj" },
-        target
+        DRAFT_BADGE.to_owned()
+            + &target
             + &field("Yazar (Author)", &text_input("embed_author", shown.author.as_deref().unwrap_or_default(), "Yazar adı veya başlığı", 256), "")
             + &field("Başlık (Title)", &text_input("embed_title", &shown.title, "Sunucu kuralları", 256), "")
             + &field("Başlık Bağlantısı (URL)", &text_input("embed_url", shown.url.as_deref().unwrap_or_default(), "https://...", 300), "")
@@ -1196,6 +1216,13 @@ pub async fn news_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_reads_snowflake_time_in_turkey() {
+        // Discord belgelerindeki örnek kimlik: 2016-04-30 11:18:25.796 UTC.
+        assert_eq!(published(175_928_847_299_117_063), "30.04.2016 14:18");
+    }
+
 
     fn options() -> Options {
         Options {

@@ -138,7 +138,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap) -> Html<Str
             tabs.add("Roller", &section("Rol", field("Rol", &options.role_select("ornek_rol", None), "")));
             tabs.render()
         },
-        preview = preview_aside("Ayşe", "Örnek", 128, "AxBot", "#7289da"),
+        preview = preview_aside("Ayşe", "Örnek", 128, "AxBot", "#7289da", "karsilama"),
     );
     let html = match super::auth::session(&state, &headers).await {
         Some(session) => layout(&state, &session, Nav::Look, None, Page { title: "Görünüm", body }).await,
