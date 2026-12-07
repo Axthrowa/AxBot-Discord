@@ -162,7 +162,7 @@ fn templates(intro: &str, items: &[Template], demo: bool) -> String {
         }
     }
     let demo_box = if demo { "<div id=\"demo-box\" class=\"demo-box\" hidden></div>" } else { "" };
-    section("Hazır şablonlar", format!("<p class=\"note\" style=\"margin:0 0 10px\">{intro}</p><div class=\"tpls\">{buttons}</div>{demo_box}"))
+    section("Hazır şablonlar", format!("<div class=\"note\" style=\"margin:0 0 10px\">{intro}</div><div class=\"tpls\">{buttons}</div>{demo_box}"))
 }
 
 const AUTOMATION_TEMPLATES: &[Template] = &[
@@ -172,6 +172,14 @@ const AUTOMATION_TEMPLATES: &[Template] = &[
     ("👍 Mesajlara otomatik tepki", &[("a_name", "Otomatik tepki"), ("a_trigger", "message"), ("a_react", "👍")]),
     ("🏅 Rol alana tebrik", &[("a_name", "Rol tebriği"), ("a_trigger", "role_added"), ("a_dm", "Tebrikler {isim}! {sunucu} sunucusunda yeni bir rol kazandın. 🎉")]),
     ("⭐ Tepkiye teşekkür", &[("a_name", "Tepki teşekkürü"), ("a_trigger", "reaction"), ("a_emoji", "⭐"), ("a_message", "{kullanıcı} bir mesajı yıldızladı! ⭐")]),
+    ("✉️ Katılana özel mesaj", &[("a_name", "Katılana DM"), ("a_trigger", "member_join"), ("a_dm", "{sunucu} sunucusuna hoş geldin {isim}! Kurallar kanalına göz atıp rollerini seçmeyi unutma.")]),
+    (
+        "🚫 Davet bağlantısını sil",
+        &[("a_name", "Davet engeli"), ("a_trigger", "message"), ("a_keyword", "discord.gg/"), ("a_delete", "1"), ("a_dm", "{isim}, bu sunucuda başka sunucuların davet bağlantısını paylaşmak yasak.")],
+    ),
+    ("💬 Yeni konuya selam", &[("a_name", "Konu karşılama"), ("a_trigger", "thread_created"), ("a_message", "Yeni konu açıldı, iyi sohbetler! 💬")]),
+    ("🔴 Yayın duyurusu", &[("a_name", "Yayın duyurusu"), ("a_trigger", "stream_went_live"), ("a_message", "Yayın başladı! 🔴 Kaçırma.")]),
+    ("👋 Rol bırakana veda", &[("a_name", "Rol bırakıldı"), ("a_trigger", "role_removed"), ("a_dm", "{isim}, {sunucu} sunucusunda bir rolün kaldırıldı. İstersen rol menüsünden tekrar alabilirsin.")]),
 ];
 
 const ROLE_MENU_TEMPLATES: &[Template] = &[
@@ -239,6 +247,83 @@ const ROLE_MENU_TEMPLATES: &[Template] = &[
             ("pair_label_3", "League of Legends"),
         ],
     ),
+    (
+        "🗺️ Bölgeler",
+        &[
+            ("title", "Hangi bölgedensin?"),
+            ("description", "Yaşadığın bölgeyi seç; yakınındaki üyelerle tanış. Tek bölge seçilebilir."),
+            ("mode", "dropdown"),
+            ("unique", "1"),
+            ("pair_emoji_0", "🌊"),
+            ("pair_label_0", "Marmara"),
+            ("pair_emoji_1", "🏛️"),
+            ("pair_label_1", "Ege"),
+            ("pair_emoji_2", "🌴"),
+            ("pair_label_2", "Akdeniz"),
+            ("pair_emoji_3", "🌾"),
+            ("pair_label_3", "İç Anadolu"),
+            ("pair_emoji_4", "🌲"),
+            ("pair_label_4", "Karadeniz"),
+            ("pair_emoji_5", "⛰️"),
+            ("pair_label_5", "Doğu Anadolu"),
+            ("pair_emoji_6", "☀️"),
+            ("pair_label_6", "Güneydoğu Anadolu"),
+            ("pair_emoji_7", "✈️"),
+            ("pair_label_7", "Yurt dışı"),
+        ],
+    ),
+    (
+        "♈ Burçlar",
+        &[
+            ("title", "Burcun ne?"),
+            ("description", "Burcunu seç; profilinde rolü görünsün. Tek burç seçilebilir."),
+            ("mode", "dropdown"),
+            ("unique", "1"),
+            ("pair_emoji_0", "♈"),
+            ("pair_label_0", "Koç"),
+            ("pair_emoji_1", "♉"),
+            ("pair_label_1", "Boğa"),
+            ("pair_emoji_2", "♊"),
+            ("pair_label_2", "İkizler"),
+            ("pair_emoji_3", "♋"),
+            ("pair_label_3", "Yengeç"),
+            ("pair_emoji_4", "♌"),
+            ("pair_label_4", "Aslan"),
+            ("pair_emoji_5", "♍"),
+            ("pair_label_5", "Başak"),
+            ("pair_emoji_6", "♎"),
+            ("pair_label_6", "Terazi"),
+            ("pair_emoji_7", "♏"),
+            ("pair_label_7", "Akrep"),
+            ("pair_emoji_8", "♐"),
+            ("pair_label_8", "Yay"),
+            ("pair_emoji_9", "♑"),
+            ("pair_label_9", "Oğlak"),
+            ("pair_emoji_10", "♒"),
+            ("pair_label_10", "Kova"),
+            ("pair_emoji_11", "♓"),
+            ("pair_label_11", "Balık"),
+        ],
+    ),
+    (
+        "🔓 Erişim",
+        &[
+            ("title", "Kanal erişimi"),
+            ("description", "Görmek istediğin kanal gruplarını aç; istemediklerini kapatıp sunucuyu sadeleştir."),
+            ("mode", "buttons"),
+            ("unique", "0"),
+            ("pair_emoji_0", "🎮"),
+            ("pair_label_0", "Oyun kanalları"),
+            ("pair_emoji_1", "🎵"),
+            ("pair_label_1", "Müzik kanalları"),
+            ("pair_emoji_2", "🎨"),
+            ("pair_label_2", "Sanat kanalları"),
+            ("pair_emoji_3", "💻"),
+            ("pair_label_3", "Yazılım kanalları"),
+            ("pair_emoji_4", "🔞"),
+            ("pair_label_4", "Serbest sohbet (+18)"),
+        ],
+    ),
 ];
 
 pub fn automation_templates() -> String {
@@ -251,7 +336,12 @@ pub fn automation_templates() -> String {
 
 pub fn role_menu_templates() -> String {
     templates(
-        "Bir şablona tıkla: aşağıdaki “yeni rol menüsü” formu dolar. Kanalı ve her satırın rolünü kendin seçip Kaydet'e bas; tıklamak hiçbir şeyi göndermez.",
+        "Bir şablona tıkla: aşağıdaki “yeni rol menüsü” formu dolar. Kanalı ve her satırın rolünü kendin seçip Kaydet'e bas; tıklamak hiçbir şeyi göndermez.\
+         <details><summary>Discord'da önce şunları ayarla</summary><ol>\
+         <li>Sunucu Ayarları → Roller'de şablondaki her seçenek için bir rol oluştur (ör. Marmara, Koç). Rollere yetki verme.</li>\
+         <li>Botun rolünü bu rollerin <b>üstüne</b> sürükle; bot yalnızca kendinden aşağıdaki rolleri verebilir.</li>\
+         <li>Erişim menüsünde: her kanal grubunu (kategori) @everyone için gizle, ilgili role “Kanalı Görüntüle” izni ver.</li>\
+         <li>Menünün gideceği kanalda botun 'Mesaj Gönder' ve 'Bağlantı Yerleştir' izni olsun.</li></ol></details>",
         ROLE_MENU_TEMPLATES,
         false,
     )

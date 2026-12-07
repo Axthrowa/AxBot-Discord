@@ -681,6 +681,7 @@
     if (f.a_dm) actions.push({ kind: "dm", preview: fill(f.a_dm) });
     if (f.a_react) actions.push({ kind: "react", preview: ": " + f.a_react });
     if (f.a_thread) actions.push({ kind: "thread", preview: ": " + fill(f.a_thread) });
+    if (f.a_delete === "1") actions.push({ kind: "delete", preview: "" });
     const box = document.getElementById("demo-box");
     if (!box || typeof AxDiscord === "undefined") return;
     box.hidden = false;
