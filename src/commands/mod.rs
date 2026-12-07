@@ -293,14 +293,20 @@ pub async fn register_guild(
     guild_id: serenity::GuildId,
     modules: &crate::modules::ModuleSettings,
 ) {
-    // Hesaba kurulabilen komutlar genel kaydedildiyse sunucu listesinden çıkarılır.
-    let filtered = user_install().then(guild_commands);
-    let commands = filtered.as_deref().unwrap_or(commands);
-    let builders = application_commands(commands.iter().filter(|c| modules.allows(&c.name)));
+    let builders = guild_builders(commands, modules);
     match guild_id.set_commands(http, builders).await {
         Ok(_) => info!(guild = %guild_id, "Komutlar bu sunucuya kaydedildi"),
         Err(e) => tracing::warn!(guild = %guild_id, error = %e, "Komutlar bu sunucuya kaydedilemedi"),
     }
+}
+
+/// Bir sunucuya kaydedilmesi gereken komutlar (kapalı modüller ve hesaba kurulan komutlar hariç).
+/// Panelin slash komut tanısı da bununla karşılaştırır.
+pub fn guild_builders(commands: &[poise::Command<Data, Error>], modules: &crate::modules::ModuleSettings) -> Vec<serenity::CreateCommand> {
+    // Hesaba kurulabilen komutlar genel kaydedildiyse sunucu listesinden çıkarılır.
+    let filtered = user_install().then(guild_commands);
+    let commands = filtered.as_deref().unwrap_or(commands);
+    application_commands(commands.iter().filter(|c| modules.allows(&c.name)))
 }
 
 /// `poise::builtins::create_application_commands` gibi, ama süzülmüş referanslarla: sağ tık komutları

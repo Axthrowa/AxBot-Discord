@@ -31,6 +31,7 @@ mod templates;
 mod translate;
 mod recordings;
 mod role_invite;
+mod slash;
 mod transcripts;
 pub mod transfer;
 mod wizard;
@@ -194,6 +195,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/siralama", get(levels::leaderboard))
         .route("/panel/sunucu/{guild}/kart-onizleme", get(welcome::card_preview))
         .route("/panel/sunucu/{guild}/davet-olustur", get(role_invite::page).post(role_invite::create))
+        .route("/panel/sunucu/{guild}/komutlar", get(slash::page).post(slash::resync))
         .route("/siralama/{guild}", get(levels::public_leaderboard))
         .route("/panel/loglar", get(pages::logs))
         .route("/panel/api/loglar", get(pages::logs_api))

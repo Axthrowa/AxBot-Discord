@@ -320,6 +320,13 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     };
 
     let mut problems = Vec::new();
+    if let Some(count) = super::slash::problem_count(&state, guild_id).await.filter(|n| *n > 0) {
+        problems.push(Problem {
+            slug: "ayarlar",
+            text: format!("Discord'daki slash komutlarından {count} tanesi olması gerekenden farklı ya da eksik / fazladan."),
+            fix: "Panel ayarları → Slash komut tanısı sayfasından yeniden eşitle.".to_owned(),
+        });
+    }
     match setup_report::build(&state.http, &state.cache, &state.db, &state.configs, guild_id).await {
         Ok(report) => {
             if !report.missing.is_empty() {
