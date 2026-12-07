@@ -133,10 +133,12 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let mut list = String::new();
     if let Some(guild) = &guild {
         let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
-        let row = |href: String, label: &str, on: bool, off: bool| {
+        // `keys`: Ctrl+K paletinin de aradığı görünmeyen anahtar kelimeler (modül açıklaması, komutlar).
+        let row = |href: String, label: &str, on: bool, off: bool, keys: &str| {
             format!(
-                "<a class=\"li{}\" href=\"{href}\">{}{}</a>",
+                "<a class=\"li{}\" href=\"{href}\"{}>{}{}</a>",
                 if on { " on" } else { "" },
+                if keys.is_empty() { String::new() } else { format!(" data-k=\"{}\"", escape(keys)) },
                 label,
                 if off { format!("<span class=\"dot off\" title=\"{}\"></span>", escape(&tr("panel.commands_off"))) } else { String::new() }
             )
@@ -160,7 +162,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         );
         for (path, icon, label) in general {
             let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
-            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false));
+            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false, ""));
         }
         list.push_str("</div>");
         for (key, _, name) in crate::modules::AREAS {
@@ -177,6 +179,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
                     &label,
                     guild.active == plugin.slug,
                     modules.is_disabled(plugin.slug),
+                    &format!("{} /{}", plugin.about, plugin.commands.join(" /")),
                 ));
             }
             list.push_str("</div>");

@@ -173,9 +173,18 @@ var AxDiscord = (function () {
 
   /* model: { author, bot, time, dm, ephemeral, muted, content, embeds: [{ colour, author, title, description,
      fields: [{ name, value, inline }], thumb, image, footer }], components: [{ label, style }] } */
-  function render(target, model, ctx) {
+  /* `append`: hedef temizlenmeden sona eklenir (simülatör akışı). `model.system`: Discord'un gri sistem satırı
+     ("rol verildi" gibi), `model.icon` başında. */
+  function render(target, model, ctx, append) {
     ctx = ctx || {};
-    while (target.firstChild) target.removeChild(target.firstChild);
+    if (!append) while (target.firstChild) target.removeChild(target.firstChild);
+    if (model.system) {
+      var sys = el("div", "dsys" + (model.muted ? " dmuted" : ""));
+      sys.appendChild(el("span", "dsysi", model.icon || "•"));
+      var st = el("span"); inlineDom(st, inline(model.system, ctx)); sys.appendChild(st);
+      target.appendChild(sys);
+      return;
+    }
     if (model.dm) {
       var head = el("div", "ddm");
       head.append(el("span", "ddmi", "✉"), document.createTextNode(ctx.en ? " Direct message from " + model.author : " " + model.author + " — özel mesaj"));
