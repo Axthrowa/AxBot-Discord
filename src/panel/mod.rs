@@ -31,6 +31,7 @@ mod templates;
 mod translate;
 mod recordings;
 mod board_admin;
+mod notices;
 mod role_invite;
 mod verify_wizard;
 mod slash;
@@ -217,6 +218,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/sablon-olustur", post(templates::create_template))
         .route("/panel/sunucu/{guild}/sablon-disa-aktar", get(templates::export_json))
         .route("/panel/sunucu/{guild}/saglik", get(health::page))
+        .route("/panel/bildirimler", get(notices::page))
         .route("/panel/sunucu/{guild}/kurulum", get(wizard::page))
         .route("/panel/sunucu/{guild}/ayarlar-disa-aktar", get(transfer::export))
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))

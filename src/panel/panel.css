@@ -530,3 +530,8 @@ ol.wz li.ok{opacity:1}
 .ltool{border-top:1px solid var(--line,#2a2d31);padding:12px 0}
 .btn.danger{background:#da373c;color:#fff}
 .invite{max-width:520px;margin:40px auto}
+
+/* Bildirim zili */
+.bell{position:relative;display:inline-flex;align-items:center;padding:6px 8px;border-radius:8px;color:inherit}
+.bell:hover{background:var(--hover,rgba(255,255,255,.06))}
+.bellnum{position:absolute;top:0;right:0;min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:#da373c;color:#fff;font-size:11px;line-height:16px;text-align:center}
