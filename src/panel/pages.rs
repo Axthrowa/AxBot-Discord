@@ -754,7 +754,7 @@ const SCRIPT: &str = r#"(() => {
 })();"#;
 
 pub async fn shell_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("shell.js")).into_response()
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], concat!(include_str!("discord.js"), "\n", include_str!("shell.js"))).into_response()
 }
 
 /// Pico CSS (v2.0.6, MIT): panelin temel öğe stilleri. Renkleri `tokens.css` panel temalarına bağlar.

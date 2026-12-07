@@ -392,15 +392,77 @@ pub fn textarea(name: &str, value: Option<&str>, placeholder: &str) -> String {
     )
 }
 
+/// Önizlemenin mesajı nasıl çizeceği: bot o metni gerçekte nasıl gönderiyorsa (çizici `discord.js`).
+#[derive(Clone, Copy, Default)]
+pub enum Preview {
+    /// Düz metin mesajı.
+    #[default]
+    Text,
+    /// Üyeye özel mesaj.
+    Dm,
+    /// Metin bir embed'in açıklamasıdır.
+    Embed(Embed),
+}
+
+/// Embed önizlemesinin metin dışındaki sabit parçaları (başlık ve alt yazıdaki değişkenler de örnekle dolar).
+#[derive(Clone, Copy, Default)]
+pub struct Embed {
+    pub title: &'static str,
+    /// `#rrggbb`; boşsa sunucunun embed rengi (Bot profili sayfası).
+    pub colour: &'static str,
+    pub footer: &'static str,
+    /// Embed'in üstünde üye etiketi.
+    pub mention: bool,
+    /// Sağda üyenin avatarı.
+    pub avatar: bool,
+    /// Altta görsel (GIF / resim) yeri.
+    pub image: bool,
+    /// Butonlar: `Etiket:stil|…` (stil: primary, secondary, success, danger, link).
+    pub buttons: &'static str,
+    /// Embed yalnızca bu onay kutusu işaretliyse; değilse düz metin.
+    pub when: &'static str,
+}
+
+impl Embed {
+    pub const DEFAULT: Embed = Embed { title: "", colour: "", footer: "", mention: false, avatar: false, image: false, buttons: "", when: "" };
+}
+
+impl Preview {
+    /// Metin kutusuna eklenen `data-pv-*` öznitelikleri.
+    fn attrs(&self) -> String {
+        let Preview::Embed(e) = self else {
+            return if matches!(self, Preview::Dm) { " data-pv-kind=\"dm\"".to_owned() } else { String::new() };
+        };
+        let mut out = String::from(" data-pv-kind=\"embed\"");
+        for (key, value) in [("title", e.title), ("colour", e.colour), ("footer", e.footer), ("buttons", e.buttons), ("when", e.when)] {
+            if !value.is_empty() {
+                out.push_str(&format!(" data-pv-{key}=\"{}\"", escape(value)));
+            }
+        }
+        for (key, on) in [("mention", e.mention), ("avatar", e.avatar), ("image", e.image)] {
+            if on {
+                out.push_str(&format!(" data-pv-{key}=\"1\""));
+            }
+        }
+        out
+    }
+}
+
 /// Mesaj oluşturucu: metin kutusu + altında değişken düğmeleri. Sayfadaki Discord önizlemesi
 /// (`page` ekler) son seçilen kutuyu yazdıkça gösterir. Düğmeler metin kutusundan SONRA durur:
 /// `<label>` içinde ilk denetim metin kutusu olmalı, yoksa etikete tıklamak değişken ekler.
 pub fn message_editor(name: &str, value: Option<&str>, placeholder: &str, max: usize, vars: &[&str]) -> String {
+    message_editor_as(Preview::Text, name, value, placeholder, max, vars)
+}
+
+/// `message_editor`, önizleme botun gerçek gönderim biçimiyle (embed / DM) çizilir.
+pub fn message_editor_as(preview: Preview, name: &str, value: Option<&str>, placeholder: &str, max: usize, vars: &[&str]) -> String {
     let chips: String = vars.iter().map(|v| format!("<button type=\"button\" class=\"chip\" data-var=\"{v}\">{v}</button>")).collect();
     format!(
-        "<span class=\"msged\"><textarea name=\"{name}\" rows=\"4\" maxlength=\"{max}\" placeholder=\"{}\" data-msg>{}</textarea>\
+        "<span class=\"msged\"><textarea name=\"{name}\" rows=\"4\" maxlength=\"{max}\" placeholder=\"{}\" data-msg{}>{}</textarea>\
          <span class=\"vars\">{chips}</span></span>",
         escape(placeholder),
+        preview.attrs(),
         escape(value.unwrap_or_default())
     )
 }
@@ -609,7 +671,7 @@ pub async fn page(
     );
     // Mesaj oluşturucusu olan sayfada sağda canlı Discord önizlemesi (dar ekranda sekme olur).
     let main = if form.contains("data-msg") {
-        format!("<div class=\"mgrid\"><div class=\"mform\">{form}</div>{}</div>", message_preview(&state, &session, &options.guild_name, guild_id))
+        format!("<div class=\"mgrid\"><div class=\"mform\">{form}</div>{}</div>", message_preview(&state, &session, &options.guild_name, guild_id).await)
     } else {
         form
     };
@@ -686,23 +748,24 @@ fn picker_meta(state: &WebState, guild_id: GuildId, en: bool) -> String {
 }
 
 /// Sağ sütundaki Discord önizlemesi; içeriğini shell.js son seçilen mesaj kutusundan çizer.
-fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId) -> String {
+async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId) -> String {
     let user = state.cache.user(session.user).map_or_else(|| "Üye".to_owned(), |u| u.global_name.clone().unwrap_or_else(|| u.name.clone()));
     let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
-    preview_aside(&user, guild_name, members, &state.cache.current_user().name)
+    let colour = state.settings.get::<crate::presence::Brand>(&state.db, guild_id).await.map(|b| b.hex()).unwrap_or_default();
+    preview_aside(&user, guild_name, members, &state.cache.current_user().name, &colour)
 }
 
-/// Önizleme kutusunun kendisi (bileşen sayfası örnek verilerle kullanır).
-pub fn preview_aside(user: &str, guild_name: &str, members: u64, bot: &str) -> String {
+/// Önizleme kutusunun kendisi; mesajı shell.js `AxDiscord` ile çizer (bileşen sayfası örnek verilerle kullanır).
+/// `colour`: sunucunun embed rengi (`#rrggbb`); kendi rengi olmayan embed önizlemeleri bunu kullanır.
+pub fn preview_aside(user: &str, guild_name: &str, members: u64, bot: &str, colour: &str) -> String {
     format!(
-        "<aside class=\"mprev\" id=\"onizleme\" aria-label=\"Discord önizlemesi\" data-user=\"{user}\" data-guild=\"{guild}\" data-members=\"{members}\">\
-         <h3>Discord önizlemesi</h3><div class=\"dmsg\"><span class=\"dav\" aria-hidden=\"true\">{initial}</span><div class=\"dbody\">\
-         <div class=\"dname\">{bot} <span class=\"dbot\">BOT</span> <span class=\"dtime\">Bugün</span></div>\
-         <div class=\"dtext\" data-prev></div></div></div><p class=\"note\" data-prev-note></p></aside>",
+        "<aside class=\"mprev\" id=\"onizleme\" aria-label=\"Discord önizlemesi\" data-user=\"{user}\" data-guild=\"{guild}\" \
+         data-members=\"{members}\" data-bot=\"{bot}\" data-colour=\"{colour}\">\
+         <h3>Discord önizlemesi</h3><div class=\"dview\" data-prev></div><p class=\"note\" data-prev-note></p></aside>",
         user = escape(user),
         guild = escape(guild_name),
-        initial = escape(&bot.chars().next().unwrap_or('A').to_string()),
         bot = escape(bot),
+        colour = escape(colour),
     )
 }
 
@@ -958,6 +1021,13 @@ mod tests {
         assert!(html.contains("placeholder=\"&quot;x&quot;\""));
         // `<label>` içinde ilk denetim metin kutusu olmalı.
         assert!(html.find("<textarea") < html.find("<button"));
+        assert!(!html.contains("data-pv-"));
+        // Önizleme biçimi öznitelik olarak; değerler kaçırılır, kapalı bayraklar yazılmaz.
+        let embed = Preview::Embed(Embed { title: "\"<b>", mention: true, when: "cb", ..Embed::DEFAULT });
+        let html = message_editor_as(embed, "m", None, "", 100, &[]);
+        assert!(html.contains("data-msg data-pv-kind=\"embed\" data-pv-title=\"&quot;&lt;b&gt;\" data-pv-when=\"cb\" data-pv-mention=\"1\">"));
+        assert!(!html.contains("data-pv-avatar"));
+        assert!(message_editor_as(Preview::Dm, "m", None, "", 1, &[]).contains("data-pv-kind=\"dm\""));
         let select = options().role_select("r", None);
         assert!(select.starts_with("<select data-kilitli name=\"r\" data-pick=\"rol\">"));
     }

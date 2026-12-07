@@ -13,7 +13,7 @@ use super::auth;
 use super::pages::forbidden;
 use super::plugins::{field, section, Input, Options, Tabs};
 use crate::ai::characters::{self, AiSettings, Character};
-use crate::presence::{self, BotProfile, Presence, ProfileError};
+use crate::presence::{self, BotProfile, Brand, Presence, ProfileError};
 use crate::web::{escape, WebState};
 
 fn text_input(name: &str, value: &str, placeholder: &str, max: usize) -> String {
@@ -232,7 +232,8 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
 
 pub async fn profile_fields(state: &WebState, guild_id: GuildId) -> anyhow::Result<(String, bool)> {
     let profile = state.settings.get::<BotProfile>(&state.db, guild_id).await?;
-    let out = section(
+    let brand = state.settings.get::<Brand>(&state.db, guild_id).await?;
+    let mut out = section(
         "Botun bu sunucudaki görünümü",
         field(
             "Takma ad",
@@ -254,7 +255,25 @@ pub async fn profile_fields(state: &WebState, guild_id: GuildId) -> anyhow::Resu
              sunucularda aynıdır; bot sahibi <a href=\"/panel/sistem\">Sistem</a> sayfasından ayarlar. Discord avatar ve afişi \
              sık değiştirmeye izin vermez; art arda denersen bir süre reddedebilir.</p>",
     );
-    Ok((out, profile.is_custom()))
+    out.push_str(&section(
+        "Embed rengi",
+        field(
+            "Varsayılan renk",
+            &format!("<input type=\"color\" name=\"embed_colour\" value=\"{}\">", brand.hex()),
+            "Özel komut ve bilet mesajları gibi kendi rengi olmayan embed'lerin sol şeridi. Paneldeki önizlemeler de bu rengi gösterir.",
+        ),
+    ));
+    Ok((out, profile.is_custom() || brand.embed_colour.is_some()))
+}
+
+/// Renk seçicinin değeri; Discord moru (varsayılan) `None` olarak saklanır.
+fn embed_colour(raw: &str) -> Result<Option<u32>, &'static str> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let [r, g, b] = crate::cards::parse_hex(raw).ok_or("renk")?;
+    let colour = u32::from_be_bytes([0, r, g, b]);
+    Ok((colour != poise::serenity_prelude::Colour::BLURPLE.0).then_some(colour))
 }
 
 fn image_url(input: &Input<'_>, key: &str) -> Result<Option<String>, &'static str> {
@@ -268,6 +287,10 @@ fn image_url(input: &Input<'_>, key: &str) -> Result<Option<String>, &'static st
 
 pub async fn profile_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
     let failed = failed(guild_id, "bot profili");
+    let brand = Brand { embed_colour: embed_colour(input.raw("embed_colour"))? };
+    if *state.settings.get::<Brand>(&state.db, guild_id).await.map_err(&failed)? != brand {
+        state.settings.set(&state.db, guild_id, brand).await.map_err(&failed)?;
+    }
     let new = BotProfile {
         nick: optional(input, "nick", presence::MAX_NICK_LEN)?,
         bio: optional(input, "bio", presence::MAX_BIO_LEN)?,
@@ -335,4 +358,18 @@ pub async fn presence_save(State(state): State<WebState>, headers: HeaderMap, Fo
     }
     info!(user = %session.user, status = %new.status, activity = %new.activity, "Panelden bot durumu değiştirildi");
     back("kaydedildi")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::embed_colour;
+
+    #[test]
+    fn embed_colour_parses_and_drops_default() {
+        assert_eq!(embed_colour("#ff00aa"), Ok(Some(0xFF00AA)));
+        // Varsayılan (serenity `BLURPLE`) saklanmaz.
+        assert_eq!(embed_colour("#7289DA"), Ok(None));
+        assert_eq!(embed_colour(""), Ok(None));
+        assert_eq!(embed_colour("mavi"), Err("renk"));
+    }
 }

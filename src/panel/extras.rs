@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{self as serenity, ChannelId, CreateMessage, EditMessage, GuildId, MessageId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, message_editor, message_editor_as, section, Embed, Preview, Input, Options, Tabs};
 use crate::customcmd::{self, Command, CustomCommandSettings};
 use crate::embeds::{self, EmbedSettings, SavedEmbed};
 use crate::reaction_roles::{self, Menu, Mode, Pair, ReactionRoleSettings};
@@ -132,7 +132,7 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
         "Yeni rol menüsü",
         field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
             + &field("Başlık", &text_input("title", "", "Rollerini seç", 100), "")
-            + &field("Açıklama", &message_editor("description", None, "İsteğe bağlı", 500, &[]), "")
+            + &field("Açıklama", &message_editor_as(Preview::Embed(Embed::DEFAULT), "description", None, "İsteğe bağlı", 500, &[]), "")
             + &field("Tür", &modes, "Emoji tepkileri: üyeler mesajın altındaki emojilere tıklar. Butonlar ve açılır menüde emoji isteğe bağlıdır.")
             + &field("Davranış", &behaviors, "Doğrulama: rol bırakılamaz. Ters: tepki verince rol alınır. Bağlayıcı: menüden bir kez tek rol seçilir. Geçici: rol aşağıdaki süre sonunda alınır.")
             + &field("Geçici rol süresi (dakika)", "<input type=\"number\" name=\"temp_minutes\" value=\"60\" min=\"1\" max=\"43200\">", "Yalnızca Geçici davranışta kullanılır (en fazla 30 gün).")
@@ -273,7 +273,10 @@ pub async fn command_fields(state: &WebState, guild_id: GuildId, options: &Optio
         field("Komut adı", &text_input("cmd_name", "", "kurallar", 32), "Sohbette <code>!kurallar</code> yazınca çalışır. Harf, rakam, <code>-</code> ve <code>_</code>; boşluk olmaz.")
             + &field(
                 "Cevap",
-                &message_editor("cmd_response", None, "Komut yazılınca gönderilecek metin", customcmd::MAX_RESPONSE, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{üye_sayısı}", "{argümanlar}"]),
+                &message_editor_as(
+                    Preview::Embed(Embed { when: "cmd_embed", ..Embed::DEFAULT }),
+                    "cmd_response",
+                    None, "Komut yazılınca gönderilecek metin", customcmd::MAX_RESPONSE, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{üye_sayısı}", "{argümanlar}"]),
                 &("Değişkenler: <code>{kullanıcı}</code> (etiket), <code>{isim}</code>, <code>{kimlik}</code>, <code>{sunucu}</code>, <code>{kanal}</code>, \
                  <code>{üye_sayısı}</code>, <code>{argümanlar}</code> (komuttan sonra yazılanlar), <code>{1}</code>…<code>{9}</code> (tek tek kelimeler ya da \
                  regex grupları), <code>{rastgele:a|b|c}</code> (biri rastgele seçilir).<br>".to_owned() + super::plugins::SCRIPT_HINT),
@@ -648,6 +651,9 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
 
 // ---------------------------------------------------------------- Doğum günü
 
+/// Kutlama embed'i (bkz. `birthdays::check`): üstte doğum günü olanların etiketi.
+const BIRTHDAY_PREVIEW: Preview = Preview::Embed(Embed { title: "🎂 Doğum günü kutlaması!", colour: "#ff73fa", mention: true, ..Embed::DEFAULT });
+
 pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     use crate::birthdays::{BirthdaySettings, DEFAULT_AGE_MESSAGE, DEFAULT_MESSAGE};
     let cfg = state.configs.get(&state.db, guild_id).await?;
@@ -664,13 +670,13 @@ pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Opti
             + &field("Kutlama saati (Türkiye saati)", &hours, "Mesaj bu saatten sonraki ilk kontrolde gönderilir (kontrol 15 dakikada bir).")
             + &field(
                 "Kutlama mesajı",
-                &message_editor("message", settings.message.as_deref(), DEFAULT_MESSAGE, 1500, &["{kullanıcı}"]),
+                &message_editor_as(BIRTHDAY_PREVIEW, "message", settings.message.as_deref(), DEFAULT_MESSAGE, 1500, &["{kullanıcı}"]),
                 "Değişken: <code>{kullanıcı}</code> (bugün doğanların etiketleri). Boşsa hazır mesaj kullanılır.",
             )
             + &checkbox("allow_year", settings.allow_year, "Üyeler doğum yılını da kaydedebilsin (yaşla kutlama)")
             + &field(
                 "Yaşla kutlama mesajı",
-                &message_editor("age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
+                &message_editor_as(BIRTHDAY_PREVIEW, "age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
                 "Yılını yazmış üyeler için. Değişkenler: <code>{kullanıcı}</code>, <code>{yaş}</code>.",
             )
             + "<p class=\"note\">Üyeler doğum günlerini Discord'da <code>/doğum-günü ayarla</code> ile kaydeder.</p>",
@@ -774,7 +780,15 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Konu yazarsan panelde buton yerine açılır menü çıkar; seçilen konu bilet kanalının adında ve ilk mesajında görünür. En fazla 10 konu.",
         ) + &field(
             "Bilet açılınca gösterilecek mesaj",
-            &message_editor("intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
+            &message_editor_as(
+                Preview::Embed(Embed {
+                    title: "🎫 Bilet #0001",
+                    footer: "Açan: {isim}",
+                    mention: true,
+                    buttons: "🔒 Bileti Kapat:danger|🙋 Üstlen:secondary",
+                    ..Embed::DEFAULT
+                }),
+                "intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
             "",
         ),
     ));

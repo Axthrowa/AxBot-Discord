@@ -12,7 +12,7 @@ use tracing::warn;
 
 use super::auth;
 use super::can_manage;
-use super::plugins::{checkbox, checklist, field, message_editor, section, textarea, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, message_editor, message_editor_as, section, Preview, textarea, Input, Options, Tabs};
 use crate::achievements::{self, AchievementSettings, Definition, Kind, DEFAULTS};
 use crate::automations::{self, Automation, AutomationSettings, Trigger};
 use crate::reaction_roles::emoji_key;
@@ -205,7 +205,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                 "Üye girişi/çıkışı, rol ve yayın olaylarında bir kanal seçmelisin.",
             )
             + &checkbox("a_ping", false, "Mesajdaki rol etiketleri bildirim göndersin")
-            + &field("Üyeye özelden yaz", &message_editor("a_dm", None, "", super::plugins::MESSAGE_MAX, &["{kullanıcı}", "{isim}", "{sunucu}"]), "")
+            + &field("Üyeye özelden yaz", &message_editor_as(Preview::Dm, "a_dm", None, "", super::plugins::MESSAGE_MAX, &["{kullanıcı}", "{isim}", "{sunucu}"]), "")
             + "<h4>Verilecek roller</h4>"
             + &checklist("a_add_role", &options.roles, "@ ", &[])
             + "<h4>Alınacak roller</h4>"

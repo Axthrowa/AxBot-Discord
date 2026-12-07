@@ -1710,5 +1710,8 @@
  "Oturum süresi doldu; sayfayı yenileyip tekrar dene.": "Your session expired; reload the page and try again.",
  "dosya (en fazla 3).": "file (at most 3).",
  "En fazla 5 soruluk form tek pencerede açılır": "A form with up to 5 questions opens in a single window",
- "(seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.": "(option / checkbox groups, file upload; files arrive in the staff channel as attachments); in longer forms choices come in a separate step and files are asked for by DM."
+ "(seçenek / onay grupları, dosya yükleme; dosyalar yetkili kanalına ek olarak düşer); daha uzun formda seçimler ayrı adımda, dosyalar DM'den istenir.": "(option / checkbox groups, file upload; files arrive in the staff channel as attachments); in longer forms choices come in a separate step and files are asked for by DM.",
+ "Embed rengi": "Embed colour",
+ "Varsayılan renk": "Default colour",
+ "Özel komut ve bilet mesajları gibi kendi rengi olmayan embed'lerin sol şeridi. Paneldeki önizlemeler de bu rengi gösterir.": "The left stripe of embeds that have no colour of their own, such as custom command and ticket messages. Panel previews use this colour too."
 }
