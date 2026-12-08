@@ -151,8 +151,16 @@ async fn handle_inner(
                         crate::achievements::bump(ctx, data, guild_id, &msg.author, crate::achievements::Kind::Messages, 1, Some(msg.channel_id)),
                         crate::analytics::record_message(&data.redis, guild_id, msg.channel_id, msg.author.id),
                         async {
-                            let facts = Facts { trigger: Trigger::Message, channel: Some(msg.channel_id.get()), content: &msg.content, member_roles: roles, ..Facts::default() };
-                            automations::run(ctx, data, automations::Event { guild_id, user: &msg.author, facts, message: Some(msg) }).await;
+                            let facts = Facts {
+                                trigger: Trigger::Message,
+                                channel: Some(msg.channel_id.get()),
+                                content: &msg.content,
+                                member_roles: roles,
+                                attachments: automations::attachment_bits(&msg.attachments),
+                                is_reply: msg.message_reference.is_some(),
+                                ..Facts::default()
+                            };
+                            automations::run(ctx, data, automations::Event { message: Some(msg), ..automations::Event::new(guild_id, &msg.author, facts) }).await;
                         }
                     );
                 };
@@ -163,6 +171,7 @@ async fn handle_inner(
         // Mesajı gönderdikten sonra düzenleyerek filtreyi atlatmayı engeller.
         serenity::FullEvent::MessageUpdate {
             event: update,
+            new,
             ..
         } => {
             if let Some(guild_id) = update.guild_id {
@@ -199,12 +208,38 @@ async fn handle_inner(
                 },
             )
             .await?;
+            if update.content.is_some() && !author.bot {
+                let facts = Facts {
+                    trigger: Trigger::MessageEdited,
+                    channel: Some(update.channel_id.get()),
+                    content,
+                    member_roles: roles,
+                    attachments: automations::attachment_bits(update.attachments.as_deref().unwrap_or_default()),
+                    is_reply: new.as_ref().is_some_and(|m| m.message_reference.is_some()),
+                    ..Facts::default()
+                };
+                automations::run(ctx, data, automations::Event { message: new.as_ref(), ..automations::Event::new(guild_id, author, facts) }).await;
+            }
         }
         serenity::FullEvent::MessageDelete {
             channel_id,
             deleted_message_id,
             guild_id: Some(guild_id),
         } => {
+            // Silinen mesaj serenity önbelleğinde kalır (silme olayı önbellekten düşürmez).
+            if let Some(msg) = ctx.cache.message(*channel_id, *deleted_message_id).map(|m| m.clone()).filter(|m| !m.author.bot) {
+                let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
+                let facts = Facts {
+                    trigger: Trigger::MessageDeleted,
+                    channel: Some(channel_id.get()),
+                    content: &msg.content,
+                    member_roles: roles,
+                    attachments: automations::attachment_bits(&msg.attachments),
+                    is_reply: msg.message_reference.is_some(),
+                    ..Facts::default()
+                };
+                automations::run(ctx, data, automations::Event::new(*guild_id, &msg.author, facts)).await;
+            }
             eventlog::message_deleted(ctx, data, *guild_id, *channel_id, *deleted_message_id).await;
         }
         serenity::FullEvent::MessageDeleteBulk {
@@ -219,7 +254,9 @@ async fn handle_inner(
             interaction: serenity::Interaction::Component(component),
         } => {
             let id = component.data.custom_id.as_str();
-            if id.starts_with("ticket:") {
+            if id.starts_with(automations::BUTTON_PREFIX) {
+                automations::on_button(ctx, data, component).await;
+            } else if id.starts_with("ticket:") {
                 tickets::handle_component(ctx, data, component).await?;
             } else if id.starts_with(crate::newsprefs::PREFIX) {
                 crate::newsprefs::handle_component(ctx, data, component).await?;
@@ -307,14 +344,19 @@ async fn handle_inner(
                     serenity::ReactionType::Custom { id, .. } => Some(id.to_string()),
                     _ => None,
                 };
+                let message = automations::reaction_message(ctx, data, guild_id, reaction).await;
+                let count = message.as_ref().and_then(|m| m.reactions.iter().find(|r| r.reaction_type == reaction.emoji)).map(|r| u32::try_from(r.count).unwrap_or(u32::MAX));
                 let facts = Facts {
                     trigger: Trigger::Reaction,
                     channel: Some(reaction.channel_id.get()),
+                    content: message.as_ref().map_or("", |m| m.content.as_str()),
                     emoji: emoji.as_deref(),
                     member_roles: &member.roles,
+                    reactions: count,
                     ..Facts::default()
                 };
-                automations::run(ctx, data, automations::Event { guild_id, user: &member.user, facts, message: None }).await;
+                let event = automations::Event { message: message.as_ref(), reaction: Some(reaction), ..automations::Event::new(guild_id, &member.user, facts) };
+                automations::run(ctx, data, event).await;
             }
         }
         serenity::FullEvent::ReactionRemove { removed_reaction: reaction } => {
@@ -351,6 +393,7 @@ async fn handle_inner(
                 music,
                 data.tempvoice.on_voice_update(ctx, data, new),
                 crate::achievements::on_voice(ctx, data, new),
+                automations::on_voice(ctx, data, old.as_ref(), new),
                 eventlog::voice_changed(ctx, data, old.as_ref(), new),
             );
         }
@@ -370,7 +413,7 @@ async fn handle_inner(
                 tag: new_member.user.tag(),
             });
             let facts = Facts { trigger: Trigger::MemberJoin, ..Facts::default() };
-            automations::run(ctx, data, automations::Event { guild_id: new_member.guild_id, user: &new_member.user, facts, message: None }).await;
+            automations::run(ctx, data, automations::Event::new(new_member.guild_id, &new_member.user, facts)).await;
         }
         serenity::FullEvent::GuildMemberRemoval {
             guild_id,
@@ -394,7 +437,7 @@ async fn handle_inner(
             }
             members::on_leave(ctx, data, *guild_id, user, member_data_if_available.as_ref()).await?;
             let facts = Facts { trigger: Trigger::MemberLeave, ..Facts::default() };
-            automations::run(ctx, data, automations::Event { guild_id: *guild_id, user, facts, message: None }).await;
+            automations::run(ctx, data, automations::Event::new(*guild_id, user, facts)).await;
         }
         serenity::FullEvent::GuildMemberUpdate {
             old_if_available,
@@ -426,7 +469,7 @@ async fn handle_inner(
                 let removed = old.roles.iter().filter(|r| !update.roles.contains(r)).map(|r| (Trigger::RoleRemoved, *r));
                 for (trigger, role) in added.chain(removed).collect::<Vec<_>>() {
                     let facts = Facts { trigger, role: Some(role.get()), member_roles: &update.roles, ..Facts::default() };
-                    automations::run(ctx, data, automations::Event { guild_id: update.guild_id, user: &update.user, facts, message: None }).await;
+                    automations::run(ctx, data, automations::Event::new(update.guild_id, &update.user, facts)).await;
                 }
             }
         }
@@ -476,7 +519,7 @@ async fn handle_inner(
             if let (true, Some(owner)) = (fresh, owner) {
                 crate::achievements::bump(ctx, data, thread.guild_id, &owner, crate::achievements::Kind::Threads, 1, Some(thread.id)).await;
                 let facts = Facts { trigger: Trigger::ThreadCreated, channel: thread.parent_id.map(ChannelId::get), ..Facts::default() };
-                let event = automations::Event { guild_id: thread.guild_id, user: &owner, facts, message: None };
+                let event = automations::Event::new(thread.guild_id, &owner, facts);
                 // Mesaj eylemi alt başlığın içine gider; koşuldaki kanal ise ana kanaldır.
                 run_in_thread(ctx, data, event, thread.id).await;
             }
@@ -648,6 +691,9 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
         }
     };
     let LevelUp { old, new } = level_up;
+    let level = new.to_string();
+    let facts = Facts { trigger: Trigger::LevelUp, channel: Some(msg.channel_id.get()), content: &level, member_roles: roles, ..Facts::default() };
+    automations::run(ctx, data, automations::Event { message: Some(msg), ..automations::Event::new(guild_id, &msg.author, facts) }).await;
 
     let (earned, outdated): (Vec<RoleId>, Vec<RoleId>) = match data.leveling.rewards(&data.db, guild_id).await {
         Ok(rewards) => roles_on_level_up(&rewards, old, new, settings.stack_rewards),
