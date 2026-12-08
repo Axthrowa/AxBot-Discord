@@ -432,6 +432,17 @@ async fn run() -> anyhow::Result<()> {
                 tokio::spawn({
                     let ctx = ctx.clone();
                     let db = db.clone();
+                    let redis = redis.clone();
+                    let settings = plugin_settings.clone();
+                    let http_client = http_client.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(22)).await;
+                        automations::spawn_scheduler(ctx, db, redis, settings, http_client);
+                    }
+                });
+                tokio::spawn({
+                    let ctx = ctx.clone();
+                    let db = db.clone();
                     let settings = plugin_settings.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(25)).await;

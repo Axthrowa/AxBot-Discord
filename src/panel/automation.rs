@@ -14,7 +14,7 @@ use super::auth;
 use super::can_manage;
 use super::plugins::{checkbox, checklist, field, message_editor, message_editor_as, section, Preview, textarea, Input, Options, Tabs};
 use crate::achievements::{self, AchievementSettings, Definition, Kind, DEFAULTS};
-use crate::automations::{self, Automation, AutomationSettings, Trigger};
+use crate::automations::{self, Attach, Automation, AutomationSettings, Cmp, KeywordMode, Trigger};
 use crate::reaction_roles::emoji_key;
 use crate::web::{escape, WebState};
 
@@ -72,7 +72,16 @@ fn summary(a: &Automation, options: &Options) -> String {
     if a.webhook_url.is_some() {
         parts.push("webhook tetikler".to_owned());
     }
+    for (kind, label, _, preview) in a.extra_actions() {
+        parts.push(if kind == "wait" { preview.to_lowercase() } else { label.to_lowercase() });
+    }
     let mut conditions = Vec::new();
+    if let Some(time) = &a.schedule_time {
+        conditions.push(format!("saat {time}"));
+    }
+    if a.any {
+        conditions.push("koşullardan biri yeter".to_owned());
+    }
     if let Some(keyword) = &a.keyword {
         conditions.push(format!("\"{keyword}\" geçerse"));
     }
@@ -214,6 +223,43 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + &field("Tepki ekle", "<input type=\"text\" name=\"a_react\" maxlength=\"64\" placeholder=\"👀\">", "")
             + &field("Alt başlık aç (başlık adı)", &text_input("a_thread", "{isim} sorusu", 100), "")
             + &checkbox("a_delete", false, "Mesajı sil")
+            + "<details class=\"box\"><summary><b>Ek koşullar</b> (Otomasyon 2.0)</summary>"
+            + &field("Metin karşılaştırması", &mode_select(), "Mesaj, düzenleme, silme, düğme (düğme yazısı), seviye (yeni seviye, örn. <code>10</code>) ve başarım (başarım adı) tetikleyicilerinde metin koşulu böyle karşılaştırılır.")
+            + &checkbox("a_any", false, "Koşullardan biri yeterli olsun (\"veya\"; varsayılan: hepsi sağlanmalı)")
+            + &field("Mesaj eki", &code_select("a_attachment", &Attach::ALL.map(|(_, c, l)| (c, l)), "— Fark etmez —"), "")
+            + &field("Cevap mesajı", &code_select("a_reply_only", &[("yes", "Yalnız cevaplar"), ("no", "Cevap olmayanlar")], "— Fark etmez —"), "")
+            + &field(
+                "Tepki sayısı",
+                &format!("{} <input type=\"number\" name=\"a_reaction_count\" min=\"0\" max=\"1000\" style=\"width:90px\">", code_select("a_reaction_cmp", &Cmp::ALL.map(|(_, c, l)| (c, l)), "— Yok —")),
+                "Tepki tetikleyicisinde o emojinin mesajdaki toplam sayısı (örn. 📌 &gt; 4 → sabitle).",
+            )
+            + &field("Kategori", &Options::select("a_category", &options.categories, "", None, "— Fark etmez —"), "Olay bu kategorideki bir kanalda olmalı.")
+            + "<h4>Üyede bu rollerin hepsi olsun</h4>"
+            + &checklist("a_roles_all", &options.all_roles, "@ ", &[])
+            + "<h4>Üyede bu rollerin hiçbiri olmasın</h4>"
+            + &checklist("a_roles_none", &options.all_roles, "@ ", &[])
+            + &field("Yalnız bu üyeler", &text_input("a_users", "kullanıcı kimlikleri, virgülle", 400), "Kimlik ya da &lt;@etiket&gt;; boşsa herkes.")
+            + &field("En az hesap yaşı (gün)", "<input type=\"number\" name=\"a_account_days\" min=\"0\" max=\"3650\">", "")
+            + &field("Sunucuda en az (gün)", "<input type=\"number\" name=\"a_member_days\" min=\"0\" max=\"3650\">", "")
+            + "<h4>Zamanlı tetikleyici</h4>"
+            + &field("Saat (Türkiye)", "<input type=\"time\" name=\"a_time\">", "Sadece \"Belirli saatte\" için. Mesajın gideceği kanalı seçmelisin.")
+            + &checklist("a_days", &weekdays(), "", &[])
+            + "<p class=\"note\">Gün seçmezsen her gün çalışır.</p></details>"
+            + "<details class=\"box\"><summary><b>Ek eylemler</b> (Otomasyon 2.0)</summary>"
+            + &field("Mesaja düğme ekle", &text_input("a_button", "Rolü al", 80), "Gönderilen mesajın altına düğme koyar. Basılınca \"Otomasyon düğmesine basıldığında\" kuralları çalışır; metin koşuluna düğme yazısını yaz.")
+            + &field("Tetikleyen mesaja cevap ver", &textarea("a_reply", None, "Teşekkürler {kullanıcı}!"), "")
+            + &field("Yalnız tıklayana görünen cevap", &textarea("a_ephemeral", None, "Rolün verildi."), "Sadece düğme tetikleyicisinde.")
+            + &field("XP ver (eksi: al)", "<input type=\"number\" name=\"a_xp\" min=\"-100000\" max=\"100000\">", "")
+            + &field("Para ver (eksi: al)", "<input type=\"number\" name=\"a_money\" min=\"-1000000\" max=\"1000000\">", "")
+            + &checkbox("a_pin", false, "Tetikleyen mesajı sabitle")
+            + &field("Mesajı şu kanala kopyala", &Options::select("a_copy_to", &options.channels, "# ", None, "— Kopyalama —"), "Alıntı embed'i olarak (yazar, içerik, bağlantı).")
+            + &checkbox("a_unreact", false, "Eklenen tepkiyi kaldır (tepki tetikleyicisi)")
+            + &field("Üyeyi alt başlığa ekle", &text_input("a_thread_add", "alt başlık kimliği", 20), "")
+            + &field("Takma ada önek ekle", &text_input("a_nick_add", "[VIP] ", 16), "")
+            + &field("Takma addan önek kaldır", &text_input("a_nick_remove", "[VIP] ", 16), "")
+            + &field("Sustur (dakika)", "<input type=\"number\" name=\"a_timeout\" min=\"0\" max=\"40320\">", "En fazla 28 gün.")
+            + &field("Eylemleri beklet (dakika)", "<input type=\"number\" name=\"a_delay\" min=\"0\" max=\"1440\">", "En fazla 24 saat. Bot yeniden başlarsa bekleyen eylem yapılmaz.")
+            + "</details>"
             + "<h4>Dış Ağ / Yerel Webhook Eylemi</h4>"
             + &field("Webhook Hedef URL", &text_input("a_webhook_url", "https://api.ornek.com/webhook veya http://127.0.0.1:8080/hook", 300), "Tetiklendiğinde HTTP POST isteği gönderilecek hedef uç nokta.")
             + &field("Webhook Gizli Anahtarı / Token", &text_input("a_webhook_secret", "opsiyonel token veya secret", 120), "Authorization: Bearer &lt;secret&gt; ve x-webhook-secret başlıklarına eklenir.")
@@ -223,6 +269,99 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
                \"Alt başlık aç\". <b>Rol duyurusu</b> — \"Üyeye rol verildiğinde\" + rol + mesaj. <b>Yayın Bildirimi / Webhook</b> — \"Yayın açıldığında\" + webhook veya mesaj.</p>",
     ));
     Ok((out, settings.automations.iter().any(|a| a.enabled)))
+}
+
+fn code_select(name: &str, items: &[(&str, &str)], none: &str) -> String {
+    let mut out = format!("<select name=\"{name}\"><option value=\"\">{none}</option>");
+    for (code, label) in items {
+        let _ = write!(out, "<option value=\"{code}\">{}</option>", escape(label));
+    }
+    out + "</select>"
+}
+
+fn mode_select() -> String {
+    let mut out = String::from("<select name=\"a_keyword_mode\">");
+    for (_, code, label) in KeywordMode::ALL {
+        let _ = write!(out, "<option value=\"{code}\">Metin {label}</option>");
+    }
+    out + "</select>"
+}
+
+fn weekdays() -> Vec<(u64, String)> {
+    ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"].iter().zip(1u64..).map(|(name, n)| (n, (*name).to_owned())).collect()
+}
+
+/// Eksi olabilen sayı; boşsa 0.
+fn signed(input: &Input<'_>, key: &str, max: i64) -> Result<i64, &'static str> {
+    let raw = input.raw(key);
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let value: i64 = raw.parse().map_err(|_| "sayi")?;
+    (-max..=max).contains(&value).then_some(value).ok_or("sayi")
+}
+
+fn optional_days(input: &Input<'_>, key: &str) -> Result<Option<u32>, &'static str> {
+    if input.raw(key).is_empty() {
+        Ok(None)
+    } else {
+        input.number(key, 0, 3650).map(Some)
+    }
+}
+
+/// "123, <@456>" → kimlikler.
+fn user_ids(raw: &str) -> Result<Vec<u64>, &'static str> {
+    raw.split([',', ' ', '\n'])
+        .map(|part| part.trim().trim_start_matches("<@").trim_start_matches('!').trim_end_matches('>'))
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().ok().filter(|id| *id > 0).ok_or("uye"))
+        .collect()
+}
+
+/// G8 alanları formdan.
+fn parse_extras(input: &Input<'_>, a: &mut Automation) -> Result<(), &'static str> {
+    let code = |key: &str| input.raw(key);
+    a.any = input.checked("a_any");
+    a.keyword_mode = KeywordMode::ALL.iter().find(|(_, c, _)| *c == code("a_keyword_mode")).map_or(KeywordMode::Contains, |(m, ..)| *m);
+    a.attachment = Attach::ALL.iter().find(|(_, c, _)| *c == code("a_attachment")).map(|(k, ..)| *k);
+    a.is_reply = match code("a_reply_only") {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    };
+    a.reaction_cmp = Cmp::ALL.iter().find(|(_, c, _)| *c == code("a_reaction_cmp")).map(|(k, ..)| *k);
+    a.reaction_count = optional_number(input, "a_reaction_count", 1000)?;
+    a.category = pick(input, "a_category", &input.options.categories, "kanal")?;
+    a.roles_all = input.ids("a_roles_all", &input.options.all_roles, "rol")?;
+    a.roles_none = input.ids("a_roles_none", &input.options.all_roles, "rol")?;
+    a.users = user_ids(code("a_users"))?;
+    a.min_account_days = optional_days(input, "a_account_days")?;
+    a.min_member_days = optional_days(input, "a_member_days")?;
+    a.schedule_time = short(input, "a_time", 5)?;
+    if a.schedule_time.as_deref().is_some_and(|t| automations::parse_time(t).is_none()) {
+        return Err("saat");
+    }
+    a.schedule_days = input.ids("a_days", &weekdays(), "hata")?.into_iter().filter_map(|d| u8::try_from(d).ok()).collect();
+    if a.trigger == Trigger::Scheduled && a.schedule_time.is_none() {
+        return Err("saat");
+    }
+    a.button_label = short(input, "a_button", 80)?;
+    a.reply = input.text("a_reply")?;
+    a.ephemeral = input.text("a_ephemeral")?;
+    a.xp = signed(input, "a_xp", 100_000)?;
+    a.money = signed(input, "a_money", 1_000_000)?;
+    a.pin = input.checked("a_pin");
+    a.copy_to = pick(input, "a_copy_to", &input.options.channels, "kanal")?;
+    a.remove_reaction = input.checked("a_unreact");
+    a.thread_add = match short(input, "a_thread_add", 20)? {
+        Some(raw) => Some(raw.parse::<u64>().ok().filter(|id| *id > 0).ok_or("kanal")?),
+        None => None,
+    };
+    a.nick_add = short(input, "a_nick_add", 16)?;
+    a.nick_remove = short(input, "a_nick_remove", 16)?;
+    a.timeout_minutes = optional_number(input, "a_timeout", automations::MAX_TIMEOUT_MINUTES)?;
+    a.delay_minutes = optional_number(input, "a_delay", automations::MAX_DELAY_MINUTES)?;
+    Ok(())
 }
 
 /// Formdaki yeni otomasyon (ad boşsa `None`).
@@ -263,29 +402,15 @@ fn parse_automation(input: &Input<'_>, id: u32) -> Result<Option<Automation>, &'
         webhook_secret,
         webhook_payload,
         allow_localhost,
+        ..Automation::default()
     };
-    let has_action = automation.message.is_some()
-        || automation.dm.is_some()
-        || !automation.add_roles.is_empty()
-        || !automation.remove_roles.is_empty()
-        || automation.react.is_some()
-        || automation.delete_message
-        || automation.thread_name.is_some()
-        || automation.webhook_url.is_some();
-    if !has_action {
+    let mut automation = automation;
+    parse_extras(input, &mut automation)?;
+    if !automation.has_action() {
         return Err("bos");
     }
-    // Kanalsız olaylarda (giriş, çıkış, rol, yayın) mesaj gönderilecekse hedef kanal belli olmalı.
-    let channelless = matches!(
-        trigger,
-        Trigger::MemberJoin
-            | Trigger::MemberLeave
-            | Trigger::RoleAdded
-            | Trigger::RoleRemoved
-            | Trigger::StreamWentLive
-            | Trigger::StreamWentOffline
-    );
-    if channelless && automation.message.is_some() && automation.message_channel.is_none() {
+    // Kanalsız olaylarda (giriş, çıkış, rol, yayın, zamanlı) mesaj gönderilecekse hedef kanal belli olmalı.
+    if (trigger.channelless() && automation.message.is_some() || trigger == Trigger::Scheduled) && automation.message_channel.is_none() {
         return Err("kanal");
     }
     Ok(Some(automation))
