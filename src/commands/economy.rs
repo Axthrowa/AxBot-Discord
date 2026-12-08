@@ -537,6 +537,7 @@ pub async fn satin_al(
     } else {
         economy::add_to_inventory(db, guild, user, item.id).await?;
     }
+    crate::achievements::bump(ctx.serenity_context(), ctx.data(), guild, ctx.author(), crate::achievements::Kind::Purchases, 1, Some(ctx.channel_id())).await;
     let what = item.role().map_or_else(|| format!("**{}**", item.name), |r| format!("**{}** ({})", item.name, r.mention()));
     send(ctx, embed("🛍️ Satın alındı", format!("{what} satın aldın! -{}\nCüzdan: {}", cash(guild, item.price), cash(guild, wallet)))).await
 }

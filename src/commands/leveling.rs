@@ -518,19 +518,20 @@ pub async fn basarimlar(
         .colour(serenity::Colour::GOLD)
         .footer(CreateEmbedFooter::new(format!(
             "{} / {} başarım kazanıldı",
-            definitions.iter().filter(|d| unlocked.contains(&d.key)).count(),
-            definitions.len()
+            definitions.iter().flat_map(|d| d.steps().into_iter().map(move |s| d.step_key(s.index))).filter(|k| unlocked.contains(k)).count(),
+            definitions.iter().map(|d| d.steps().len()).sum::<usize>()
         )));
     for (kind, _, label) in Kind::ALL {
         let count = counters.get(&kind).copied().unwrap_or(0);
         let lines: Vec<String> = definitions
             .iter()
             .filter(|d| d.kind == kind)
-            .map(|d| {
-                if unlocked.contains(&d.key) {
-                    format!("✅ **{}** — {}", d.name, d.threshold)
+            .flat_map(|d| d.steps().into_iter().map(move |s| (d, s)))
+            .map(|(d, s)| {
+                if unlocked.contains(&d.step_key(s.index)) {
+                    format!("✅ **{}** — {}", d.title(&s), s.threshold)
                 } else {
-                    format!("▫️ {} — {} / {}", d.name, count.min(d.threshold), d.threshold)
+                    format!("▫️ {} — {} / {}", d.title(&s), count.min(s.threshold), s.threshold)
                 }
             })
             .collect();
@@ -546,12 +547,36 @@ pub async fn basarimlar(
     Ok(())
 }
 
+/// Bir üyenin bütün başarımlarını ve sayaçlarını sıfırlar.
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "başarım-sıfırla",
+    default_member_permissions = "MANAGE_GUILD", required_permissions = "MANAGE_GUILD",
+    category = "Seviye"
+)]
+pub async fn basarim_sifirla(
+    ctx: Context<'_>,
+    #[rename = "kullanıcı"]
+    #[description = "Başarımları sıfırlanacak üye"]
+    user: serenity::User,
+    #[description = "Evet: sıfırla (geri alınamaz)"] onay: bool,
+) -> Result<(), Error> {
+    if !onay {
+        return reply(ctx, "Sıfırlamak için `onay:True` seç. Üyenin bütün başarımları ve sayaçları silinir.".to_owned()).await;
+    }
+    let guild_id = guild_id(ctx)?;
+    let data = ctx.data();
+    let deleted = crate::achievements::reset(&data.db, &data.redis, guild_id, crate::achievements::Reset::Member(user.id)).await?;
+    reply(ctx, format!("🧹 {} için başarımlar sıfırlandı ({deleted} kazanım silindi).", user.id.mention())).await
+}
+
 /// Seviye kartı, sıralama, ödüller ve XP ayarları.
 #[poise::command(
     slash_command,
     guild_only,
     rename = "seviye",
-    subcommands("seviye", "siralama", "basarimlar", "prestij", "seviye_odul", "xp_muaf", "xp"),
+    subcommands("seviye", "siralama", "basarimlar", "basarim_sifirla", "prestij", "seviye_odul", "xp_muaf", "xp"),
     subcommand_required,
     category = "Seviye"
 )]
