@@ -560,7 +560,8 @@ async fn open_inner(
         tokio::spawn(crate::applications::forward_uploads(ctx.http.clone(), channel.id, message.id, header, user.id, uploaded));
     }
 
-    if extras.triage || extras.faq.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+    let teams = data.settings.get::<crate::ai::characters::AiSettings>(db, guild_id).await.is_ok_and(|s| !s.ticket_teams.is_empty());
+    if teams || extras.triage || extras.faq.as_deref().is_some_and(|f| !f.trim().is_empty()) {
         crate::ai::assist::expect_question(channel.id, user.id);
     }
     info!(guild = %guild_id, user = %user.id, ticket = number, "Destek bileti açıldı");

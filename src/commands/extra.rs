@@ -90,6 +90,9 @@ pub async fn hayal_et(
             return reply_private(ctx, "Bu istek sunucunun yasaklı kelimelerini içeriyor.").await;
         }
     }
+    if !super::ai::quota_ok(ctx, crate::ai::quota::Use::Image).await? {
+        return Ok(());
+    }
     ctx.defer().await?;
     let Ok(_slot) = IMAGE_SLOTS.acquire().await else {
         return reply_private(ctx, "⚠️ Şu an çizemiyorum, biraz sonra tekrar dene.").await;

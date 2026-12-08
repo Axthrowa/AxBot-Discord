@@ -228,6 +228,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/kurulum", get(wizard::page))
         .route("/panel/sunucu/{guild}/ayarlar-disa-aktar", get(transfer::export))
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))
+        .route("/panel/sunucu/{guild}/yz/dene", post(botpage::test_chat_handler))
         .route("/panel/panel.js", get(pages::script))
         .route("/panel/theme.js", get(pages::theme_script))
         .route("/panel/pico.css", get(pages::pico_css))
