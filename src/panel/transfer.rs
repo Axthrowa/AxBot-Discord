@@ -19,7 +19,7 @@ use crate::web::WebState;
 
 const FORMAT: &str = "axbot-ayarlar";
 /// Mesaj kimliğine ya da sunucunun kendi görünümüne bağlı ayarlar başka yere taşınmaz.
-const SKIP: [&str; 5] = ["reaction_roles", "embeds", "events", "bot_profile", "verify_setup"];
+const SKIP: [&str; 6] = ["reaction_roles", "embeds", "events", "bot_profile", "verify_setup", "welcome_channel"];
 
 /// Anahtarı bilinen ayar türüyle doğrular; `write` ise kaydeder. Bilinmeyen anahtar `Ok(false)`.
 macro_rules! typed {
