@@ -765,6 +765,9 @@ K | seviye sıralama | dönem | Bu hafta | This week
 K | seviye sıralama | dönem | Bu ay | This month
 C | seviye başarımlar | achievements | Shows a member's achievements and progress.
 P | seviye başarımlar | kullanıcı | user | User to look at (empty = you)
+C | seviye başarım-sıfırla | reset-achievements | Resets all of a member's achievements and counters.
+P | seviye başarım-sıfırla | kullanıcı | user | Member whose achievements to reset
+P | seviye başarım-sıfırla | onay | confirm | True: reset (can't be undone)
 C | seviye prestij | prestige | At the prestige level, reset your XP to earn a prestige star.
 P | seviye prestij | onay | confirm | True: reset my XP (can't be undone). Empty only shows your status.
 C | seviye ödül | reward | Level reward roles.

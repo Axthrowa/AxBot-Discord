@@ -210,6 +210,9 @@ pub async fn handle_button(
                 .bind(id)
                 .fetch_one(db)
                 .await?;
+            if let (true, Some(guild)) = (joined, interaction.guild_id) {
+                crate::achievements::bump(ctx, data, guild, &interaction.user, crate::achievements::Kind::Giveaways, 1, Some(interaction.channel_id)).await;
+            }
             if joined && weight > 1 {
                 format!("🎉 Çekilişe katıldın — ek şans rolün sayesinde **{weight} kat** şanslısın! Toplam katılımcı: **{count}**")
             } else if joined {

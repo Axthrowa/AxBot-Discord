@@ -412,12 +412,15 @@ async fn handle_inner(
             if let Some(old) = old_if_available {
                 if old.premium_since.is_none() && update.premium_since.is_some() {
                     crate::community::on_boost(ctx, data, update.guild_id, &update.user).await;
+                    crate::achievements::bump(ctx, data, update.guild_id, &update.user, crate::achievements::Kind::Boosts, 1, None).await;
                 }
             }
             if let Some(old) = old_if_available {
                 let gained: Vec<RoleId> = update.roles.iter().filter(|r| !old.roles.contains(r)).copied().collect();
                 if !gained.is_empty() {
                     crate::antinuke::on_member_roles_added(ctx, data, update.guild_id, update.user.id, &gained).await;
+                    let count = u64::try_from(gained.len()).unwrap_or(0);
+                    crate::achievements::bump(ctx, data, update.guild_id, &update.user, crate::achievements::Kind::RolesGained, count, None).await;
                 }
                 let added = update.roles.iter().filter(|r| !old.roles.contains(r)).map(|r| (Trigger::RoleAdded, *r));
                 let removed = old.roles.iter().filter(|r| !update.roles.contains(r)).map(|r| (Trigger::RoleRemoved, *r));
@@ -453,6 +456,15 @@ async fn handle_inner(
             eventlog::role_deleted(ctx, data, *guild_id, *removed_role_id, removed_role_data_if_available.as_ref()).await;
             crate::antinuke::record(ctx, data, *guild_id, crate::antinuke::Kind::RoleDelete, None).await;
             crate::cleanup::role_deleted(ctx, data, *guild_id, *removed_role_id).await;
+        }
+        serenity::FullEvent::ThreadMembersUpdate { thread_members_update } => {
+            // Üye bir alt başlığa katıldı (GUILD_MEMBERS izni açıksa gelir).
+            for added in &thread_members_update.added_members {
+                let user = added.member.as_ref().map(|m| m.user.clone()).or_else(|| ctx.cache.user(added.user_id).map(|u| u.clone()));
+                if let Some(user) = user {
+                    crate::achievements::bump(ctx, data, thread_members_update.guild_id, &user, crate::achievements::Kind::ThreadJoins, 1, None).await;
+                }
+            }
         }
         serenity::FullEvent::ThreadCreate { thread } => {
             // Bot var olan bir alt başlığa eklendiğinde de bu olay gelir; yalnızca yeni açılanlar sayılır.

@@ -594,6 +594,8 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("sz_onay") => "<div class=\"flash err\">❌ Sihirbazı çalıştırmak için onay kutusunu işaretle.</div>",
         Some("sz_kanal") => "<div class=\"flash err\">❌ Doğrulama mesajı için bir kanal seç ya da yeni kanal oluşturmayı işaretle.</div>",
         Some("sz_izin") => "<div class=\"flash err\">❌ Discord izin vermedi. Botun rolü doğrulanmış rolünün üstünde olmalı; botta 'Rolleri Yönet' ve 'Kanalları Yönet' izni bulunmalı. Yarıda kalan adımlar kaydedildi; Geri al ile kaldırabilirsin.</div>",
+        Some("kademe") => "<div class=\"flash err\">❌ Kademeler okunamadı: her satır <code>Ad | eşik</code> olmalı, eşikler ilk eşikten büyük ve artarak (en fazla 10 kademe).</div>",
+        Some("sifirla") => "<div class=\"flash err\">❌ Sıfırlamak için onay kutusuna SIFIRLA yaz. Hiçbir şey kaydedilmedi.</div>",
         Some("hata") => "<div class=\"flash err\">❌ Kaydedilemedi; biraz sonra tekrar dene.</div>",
         _ => "",
     }
