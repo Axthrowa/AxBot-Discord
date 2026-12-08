@@ -93,7 +93,7 @@ async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> String {
 #[poise::command(
     slash_command,
     guild_only,
-    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara"),
+    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara", "super::ai::yz_yarisma", "super::ai::roast"),
     subcommand_required,
     category = "Eğlence"
 )]

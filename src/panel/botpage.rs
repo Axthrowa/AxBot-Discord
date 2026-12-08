@@ -12,7 +12,8 @@ use tracing::{info, warn};
 use super::auth;
 use super::pages::forbidden;
 use super::plugins::{field, section, Input, Options, Tabs};
-use crate::ai::characters::{self, AiSettings, Character};
+use crate::ai::characters::{self, AiSettings, Character, Profile};
+use crate::ai::quota;
 use crate::presence::{self, BotProfile, Brand, Presence, ProfileError};
 use crate::web::{escape, WebState};
 
@@ -69,6 +70,11 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
                 "Botun her mesaja cevap vereceği kanallar",
                 &super::plugins::checklist("ai_channel", &options.channels, "# ", &selected),
                 "Bu kanallara yazılan her mesaja yapay zekâ cevap verir. Kanaldan çıkarılan kanalın sohbet geçmişi silinir.",
+            )
+            + &field(
+                "Etiketlenince cevap verilecek kanallar",
+                &super::plugins::checklist("ai_mention", &options.channels, "# ", &settings.mention_channels),
+                "Bu kanallarda bot yalnız @etiketlenince cevap verir (kanalın karakteri geçerlidir). Sohbet kanallarında zaten her mesaja cevap verir.",
             ),
     ));
 
@@ -146,14 +152,193 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
     }
     tabs.add("Karakterler", &section(
         "Özel karakterler",
-        list + &field("Yeni karakterin adı", &text_input("new_name", "", "Kaptan Zeki", characters::MAX_NAME_LEN), "Boş bırakırsan yeni karakter eklenmez.")
+        list + &field(
+            "Karakterin adı",
+            &text_input("new_name", "", "Kaptan Zeki", characters::MAX_NAME_LEN),
+            "Boş bırakırsan bir şey değişmez. Var olan özel karakterin adını yazarsan o karakter güncellenir (boş bırakılan alanlar eskisi gibi kalır).",
+        )
             + &field(
                 "Karakterin tanımı",
                 &big_textarea("new_prompt", "", characters::MAX_PROMPT_LEN, 4, "Kim olduğunu, nasıl konuştuğunu ve nelere dikkat ettiğini yaz."),
                 "",
-            ),
+            )
+            + &profile_inputs()
+            + "<p class=\"note\">Alanların hepsi isteğe bağlıdır; doldurulanlar karakter tanımına eklenir. Discord'dan rastgele kişilik: \
+               <code>/ai karakter-üret</code>.</p>",
     ));
+    tabs.add("Karakterler", &section("Test sohbeti", test_chat(guild_id, &choices)));
+    tabs.add("Kota", &quota_section(state, guild_id, &settings, options).await);
+    tabs.add("Modüller", &modules_section(&settings, options));
     Ok((tabs.render(), !selected.is_empty()))
+}
+
+fn profile_inputs() -> String {
+    let mut out = String::new();
+    for (key, label) in Profile::FIELDS {
+        out.push_str(&field(label, &text_input(&format!("pf_{key}"), "", "", characters::PROFILE_FIELD_MAX), ""));
+    }
+    out + &field(
+        "Cevap uzunluğu",
+        "<select name=\"pf_length\"><option value=\"\">— Serbest —</option><option value=\"kisa\">Kısa</option><option value=\"orta\">Orta</option><option value=\"uzun\">Uzun</option></select>",
+        "",
+    ) + &super::plugins::checkbox("pf_slang", false, "Hafif argo serbest (hakaret ve küfür hiçbir zaman)")
+}
+
+fn test_chat(guild_id: GuildId, choices: &[(String, String)]) -> String {
+    let mut select = String::from("<select id=\"yz-dene-karakter\"><option value=\"\">— Sunucu kişiliği —</option>");
+    for (key, label) in choices {
+        let _ = write!(select, "<option value=\"{}\">{}</option>", escape(key), escape(label));
+    }
+    select.push_str("</select>");
+    field("Karakter", &select, "")
+        + &field("Mesajın", "<input type=\"text\" class=\"wide\" id=\"yz-dene-mesaj\" maxlength=\"500\" placeholder=\"Selam, bugün nasılsın?\">", "")
+        + &format!(
+            "<button type=\"button\" class=\"btn\" data-yz-dene=\"{guild_id}\">💬 Dene</button><div id=\"yz-dene-sonuc\" class=\"note\" style=\"white-space:pre-wrap\"></div>\
+             <p class=\"note\">Kaydedilmiş karakterle denenir; deneme kotaya sayılmaz ve sohbet geçmişine yazılmaz.</p>"
+        )
+}
+
+fn modules_section(settings: &AiSettings, options: &Options) -> String {
+    use super::plugins::{checkbox, checklist};
+    let mut teams = String::new();
+    for team in &settings.ticket_teams {
+        let role = options.all_roles.iter().find(|(r, _)| *r == team.role).map_or_else(|| team.role.to_string(), |(_, n)| n.clone());
+        let _ = write!(
+            teams,
+            "<tr><td>@{}</td><td>{}</td><td><input type=\"checkbox\" name=\"team_del\" value=\"{}\"></td></tr>",
+            escape(&role),
+            escape(&team.about),
+            team.role
+        );
+    }
+    let teams = if teams.is_empty() { String::new() } else { format!("<table><tr><th>Ekip</th><th>Konular</th><th>Sil</th></tr>{teams}</table>") };
+    section(
+        "Yapay zekâ modülleri",
+        "<p class=\"note\">Hepsi varsayılan kapalıdır ve yalnız seçilen kanallarda çalışır. Her modül sunucu başına dakikada en fazla 6 kez          yapay zekâya sorar; sınır dolunca o dakika sessiz kalır.</p>"
+            .to_owned()
+            + "<h4>🙈 Spoiler koruması</h4>"
+            + &field("Kanallar", &checklist("spoiler_channel", &options.channels, "# ", &settings.spoiler_channels), "")
+            + &field(
+                "Korunan yapımlar",
+                &text_input("spoiler_topics", &settings.spoiler_topics, "One Piece, Dune, The Last of Us", 300),
+                "Bu yapımların sonunu / sürprizini açık eden mesaj silinir ve ||gizli|| olarak yeniden yazılır. Zaten || ile gizlenmiş mesajlara bakılmaz.",
+            )
+            + "<h4>📌 Kanal rehberi</h4>"
+            + &field(
+                "Kanallar",
+                &checklist("guide_channel", &options.channels, "# ", &settings.guide_channels),
+                "Konu dışı mesaja daha uygun kanalı önerir (kanal adları ve konu açıklamalarına bakar). Aynı üyeye 10 dakikada en fazla bir öneri.",
+            )
+            + "<h4>🧭 Bilet yönlendirici</h4>"
+            + &teams
+            + &field(
+                "Ekip ekle",
+                &format!(
+                    "{} {}",
+                    Options::select("team_role", &options.all_roles, "@ ", None, "— Rol seç —"),
+                    text_input("team_about", "", "ödeme, bağış, VIP", 200)
+                ),
+                "Biletin ilk mesajına göre en uygun ekibin rolü etiketlenir. En fazla 10 ekip.",
+            )
+            + "<h4>Diğer</h4>"
+            + &checkbox("welcome_ai", settings.welcome_ai, "👋 Karşılama mesajının altına kısa, kişisel bir YZ selamı ekle")
+            + &checkbox("quiz", settings.quiz, "🧠 /oyun yz-yarışma (serbest cevap, yapay zekâ puanlar)")
+            + &checkbox("roast", settings.roast, "🔥 /oyun roast (iki üye atışır, yapay zekâ hakem; hakaret eden kaybeder)"),
+    )
+}
+
+async fn quota_section(state: &WebState, guild_id: GuildId, settings: &AiSettings, options: &Options) -> String {
+    let (kinds, top) = quota::usage(&state.redis, guild_id).await;
+    let role_name = |id: u64| options.all_roles.iter().find(|(r, _)| *r == id).map_or_else(|| id.to_string(), |(_, n)| n.clone());
+    let limit = |n: i32| if n < 0 { "sınırsız".to_owned() } else { n.to_string() };
+    let mut rows = String::new();
+    for q in &settings.quotas {
+        let _ = write!(
+            rows,
+            "<tr><td>@{}</td><td>{}</td><td><input type=\"checkbox\" name=\"quota_del\" value=\"{}\"></td></tr>",
+            escape(&role_name(q.role)),
+            limit(q.monthly),
+            q.role
+        );
+    }
+    let table = if rows.is_empty() {
+        "<p class=\"note\">Rol kotası yok.</p>".to_owned()
+    } else {
+        format!("<table><tr><th>Rol</th><th>Aylık</th><th>Sil</th></tr>{rows}</table>")
+    };
+    let mut used = String::from("<ul>");
+    for (kind, n) in kinds {
+        let _ = write!(used, "<li>{}: <b>{n}</b></li>", escape(kind.label()));
+    }
+    used.push_str("</ul>");
+    if !top.is_empty() {
+        used.push_str("<p class=\"note\">En çok kullananlar: ");
+        used.push_str(&top.iter().map(|(user, n)| format!("<code>{user}</code> ({n})")).collect::<Vec<_>>().join(", "));
+        used.push_str("</p>");
+    }
+    section(
+        "Yapay zekâ kotası",
+        field(
+            "Varsayılan aylık kota",
+            &format!(
+                "<input type=\"number\" name=\"default_quota\" min=\"-1\" max=\"100000\" value=\"{}\" placeholder=\"Boş = sınırsız\">",
+                settings.default_quota.map_or_else(String::new, |n| n.to_string())
+            ),
+            "Bir üyenin ayda kaç kez /yaz, /hayal-et ve yapay zekâ sohbeti kullanabileceği. Boş ya da -1 = sınırsız. Kota her ayın 1'inde (Türkiye saati) yenilenir.",
+        ) + &table
+            + &field(
+                "Rol kotası ekle",
+                &format!(
+                    "{} <input type=\"number\" name=\"quota_amount\" min=\"-1\" max=\"100000\" placeholder=\"Aylık (-1 = sınırsız)\">",
+                    Options::select("quota_role", &options.all_roles, "@ ", None, "— Rol seç —")
+                ),
+                "Üyenin rollerinden en cömert kota geçerli olur; rol kotası yoksa varsayılan kullanılır. Örn: Booster -1, Üye 30.",
+            )
+            + "<h4>Bu ayın kullanımı</h4>"
+            + &used,
+    )
+}
+
+#[derive(serde::Deserialize)]
+pub struct TestChat {
+    #[serde(default)]
+    character: String,
+    message: String,
+}
+
+/// Panelden karakter denemesi: kayıtlı karakterle tek cevap (kota ve geçmiş yok).
+pub async fn test_chat_handler(
+    State(state): State<WebState>,
+    axum::extract::Path(guild_str): axum::extract::Path<String>,
+    headers: HeaderMap,
+    axum::Json(payload): axum::Json<TestChat>,
+) -> Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let session = auth::session(&state, &headers).await.ok_or(StatusCode::UNAUTHORIZED)?;
+    let guild_id = guild_str.parse::<u64>().ok().filter(|g| *g != 0).map(GuildId::new).ok_or(StatusCode::BAD_REQUEST)?;
+    if headers.get("x-csrf").and_then(|v| v.to_str().ok()) != Some(session.csrf.as_str()) || !super::can_manage(&state, session.user, guild_id).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let message: String = payload.message.trim().chars().take(500).collect();
+    if message.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let settings = state.settings.get::<AiSettings>(&state.db, guild_id).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let persona = if payload.character.is_empty() {
+        settings.persona.clone()
+    } else {
+        Some(settings.resolve(&payload.character).ok_or(StatusCode::NOT_FOUND)?.1.to_owned())
+    };
+    let guild_name = state.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    let text = match crate::ai::write_once_ai(&state.ai, &guild_name, persona.as_deref(), &message, None).await {
+        None => "⚠️ Yapay zekâ anahtarı tanımlı değil.".to_owned(),
+        Some(Ok(text)) => text,
+        Some(Err(e)) => {
+            warn!(guild = %guild_id, error = %e, "Panel: karakter denemesi başarısız");
+            "⚠️ Yapay zekâ şu an cevap veremedi, biraz sonra tekrar dene.".to_owned()
+        }
+    };
+    Ok(axum::Json(serde_json::json!({ "text": text })))
 }
 
 pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
@@ -179,8 +364,61 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
     }
     settings.knowledge = knowledge.trim().to_owned();
     settings.characters.retain(|c| !removed.contains(&c.id));
-    match (new_name, new_prompt) {
-        (Some(name), Some(prompt)) => {
+    settings.mention_channels = input.ids("ai_mention", &input.options.channels, "kanal")?;
+    settings.default_quota = match input.raw("default_quota") {
+        "" => None,
+        raw => Some(raw.parse::<i32>().ok().filter(|n| (-1..=100_000).contains(n)).ok_or("sayi")?),
+    };
+    let dropped: Vec<u64> = input.all("quota_del").into_iter().filter_map(|r| r.parse().ok()).collect();
+    settings.quotas.retain(|q| !dropped.contains(&q.role));
+    if let Some(role) = input.id("quota_role", &input.options.all_roles, "rol")? {
+        let monthly = input.raw("quota_amount").parse::<i32>().ok().filter(|n| (-1..=100_000).contains(n)).ok_or("sayi")?;
+        settings.quotas.retain(|q| q.role != role);
+        if settings.quotas.len() >= quota::MAX_QUOTAS {
+            return Err("limit");
+        }
+        settings.quotas.push(quota::RoleQuota { role, monthly });
+    }
+
+    settings.spoiler_channels = input.ids("spoiler_channel", &input.options.channels, "kanal")?;
+    settings.spoiler_topics = optional(input, "spoiler_topics", 300)?.unwrap_or_default();
+    settings.guide_channels = input.ids("guide_channel", &input.options.channels, "kanal")?;
+    settings.welcome_ai = input.checked("welcome_ai");
+    settings.quiz = input.checked("quiz");
+    settings.roast = input.checked("roast");
+    let dropped: Vec<u64> = input.all("team_del").into_iter().filter_map(|r| r.parse().ok()).collect();
+    settings.ticket_teams.retain(|t| !dropped.contains(&t.role));
+    if let Some(role) = input.id("team_role", &input.options.all_roles, "rol")? {
+        let about = optional(input, "team_about", 200)?.ok_or("bos")?;
+        settings.ticket_teams.retain(|t| t.role != role);
+        if settings.ticket_teams.len() >= crate::ai::modules::MAX_TEAMS {
+            return Err("limit");
+        }
+        settings.ticket_teams.push(crate::ai::modules::TicketTeam { role, about });
+    }
+
+    let mut profile = Profile::default();
+    for (key, _) in Profile::FIELDS {
+        if let Some(value) = optional(input, &format!("pf_{key}"), characters::PROFILE_FIELD_MAX)? {
+            profile.set(key, value);
+        }
+    }
+    profile.length = match input.raw("pf_length") {
+        l @ ("kisa" | "orta" | "uzun") => l.to_owned(),
+        _ => String::new(),
+    };
+    profile.slang = input.checked("pf_slang");
+    if let Some(name) = new_name {
+        let existing = settings.characters.iter().position(|c| characters::same_name(&c.name, &name));
+        let character = if let Some(index) = existing {
+            let c = &mut settings.characters[index];
+            if let Some(prompt) = new_prompt {
+                c.prompt = prompt;
+            }
+            c.profile.merge(profile);
+            c
+        } else {
+            let Some(prompt) = new_prompt.or_else(|| (profile != Profile::default()).then(String::new)) else { return Err("bos") };
             if settings.characters.len() >= characters::MAX_CHARACTERS {
                 return Err("limit");
             }
@@ -188,10 +426,13 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
                 return Err("tekrar");
             }
             let id = current.next_id().max(settings.next_id());
-            settings.characters.push(Character { id, name, prompt });
-        }
-        (None, None) => {}
-        _ => return Err("bos"),
+            settings.characters.push(Character { id, name, prompt, profile, full: String::new() });
+            let Some(c) = settings.characters.last_mut() else { return Err("hata") };
+            c
+        };
+        character.full = character.full_prompt();
+    } else if new_prompt.is_some() {
+        return Err("bos");
     }
 
     // Kanal karakterleri: yalnızca seçili sohbet kanalları için; anahtar var olan bir karakteri göstermeli.

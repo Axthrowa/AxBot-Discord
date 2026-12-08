@@ -155,6 +155,7 @@ async fn handle_inner(
                         eventlog::remember(data, guild_id, msg),
                         crate::highlights::on_message(ctx, &data.db, guild_id, msg),
                         crate::ai::assist::on_ticket_message(ctx, data, guild_id, msg),
+                        crate::ai::modules::on_message(ctx, data, guild_id, msg),
                         crate::achievements::bump(ctx, data, guild_id, &msg.author, crate::achievements::Kind::Messages, 1, Some(msg.channel_id)),
                         crate::analytics::record_message(&data.redis, guild_id, msg.channel_id, msg.author.id),
                         async {
