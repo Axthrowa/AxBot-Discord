@@ -93,6 +93,8 @@ pub struct AiSettings {
     pub assignments: Vec<Assignment>,
     /// Yapay zekâ moderasyonu: gizlenmiş küfürleri ("a.q", "4mk") modele sorup siler.
     pub moderation: bool,
+    /// Yapay zekâ moderasyonunun ayrıca baktığı sunucu kuralları (boşsa yalnız gizlenmiş küfür).
+    pub moderation_rules: String,
     /// Bilgi bankası: yöneticilerin yazdığı sunucu bilgileri; boş satırla ayrılmış maddeler.
     pub knowledge: String,
 }
@@ -235,6 +237,7 @@ mod tests {
         AiSettings {
             persona: Some("Sunucu kişiliği".to_owned()),
             moderation: false,
+            moderation_rules: String::new(),
             knowledge: String::new(),
             characters: vec![Character { id: 3, name: "Kaptan Zeki".to_owned(), prompt: "Özel metin".to_owned() }],
             assignments: vec![

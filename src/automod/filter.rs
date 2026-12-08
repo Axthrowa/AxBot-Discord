@@ -52,6 +52,10 @@ pub enum Violation {
     Zalgo,
     Phishing,
     FlaggedMedia,
+    CrossChannel,
+    Attachments,
+    Regex,
+    BlockedImage,
 }
 
 impl Violation {
@@ -70,6 +74,10 @@ impl Violation {
             Self::Zalgo => "zalgo",
             Self::Phishing => "dolandırıcı bağlantı",
             Self::FlaggedMedia => "işaretli medya",
+            Self::CrossChannel => "kanallar arası spam",
+            Self::Attachments => "aşırı ek",
+            Self::Regex => "özel kalıp",
+            Self::BlockedImage => "kara listedeki resim",
         }
     }
 
@@ -88,6 +96,10 @@ impl Violation {
             Self::Zalgo => "lütfen bozuk (zalgo) yazı kullanma.",
             Self::Phishing => "bu bağlantı bilinen bir dolandırıcılık sitesine gidiyor. Hesabın ele geçirildiyse hemen şifreni değiştir.",
             Self::FlaggedMedia => "bu içerik bu kanalda paylaşılamaz.",
+            Self::CrossChannel => "aynı mesajı birden çok kanala gönderme.",
+            Self::Attachments => "tek mesajda bu kadar çok dosya gönderme.",
+            Self::Regex => "bu mesaj sunucunun kurallarına uymuyor.",
+            Self::BlockedImage => "bu resim bu sunucuda yasaklandı.",
         }
     }
 
@@ -255,7 +267,7 @@ fn word_to_pattern(word: &str) -> Option<String> {
 ///   yazılmış kelimelerde (Türkçe klavye kullanılmamış: "SIKKAFALI") `I` → `i`.
 /// - Leetspeak: `0→o 1→i 3→e 4→a @→a $→s`
 /// - Görünmez karakterler silinir
-pub fn normalize(input: &str) -> String {
+pub(crate) fn normalize(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut word = String::new();
 
