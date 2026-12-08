@@ -51,6 +51,10 @@ pub enum StatKind {
     Bluesky,
     #[name = "Reddit üyeleri (subreddit)"]
     Reddit,
+    #[name = "Steam oyununu şu an oynayanlar"]
+    SteamPlayers,
+    #[name = "Bir oyunu oynayan üyeler"]
+    Playing,
 }
 
 impl StatKind {
@@ -71,6 +75,8 @@ impl StatKind {
             Self::Crypto => "crypto",
             Self::Bluesky => "bluesky",
             Self::Reddit => "reddit",
+            Self::SteamPlayers => "steam_players",
+            Self::Playing => "playing",
         }
     }
 
@@ -91,6 +97,8 @@ impl StatKind {
             "crypto" => Self::Crypto,
             "bluesky" => Self::Bluesky,
             "reddit" => Self::Reddit,
+            "steam_players" => Self::SteamPlayers,
+            "playing" => Self::Playing,
             _ => return None,
         })
     }
@@ -112,12 +120,14 @@ impl StatKind {
             Self::Crypto => "💰 {ad}: ${fiyat}",
             Self::Bluesky => "🦋 {ad}: {sayı}",
             Self::Reddit => "👽 r/{ad}: {sayı}",
+            Self::SteamPlayers => "🎮 Oynayan: {sayı}",
+            Self::Playing => "🎮 {ad}: {sayı}",
         }
     }
 
-    /// Değeri dış servisten okunan türler (kaynak `extra` sütununda).
+    /// Kaynağı olan türler (kaynak `extra` sütununda; değer `source_value` ile okunur).
     pub fn is_external(self) -> bool {
-        matches!(self, Self::Crypto | Self::Bluesky | Self::Reddit)
+        matches!(self, Self::Crypto | Self::Bluesky | Self::Reddit | Self::SteamPlayers | Self::Playing)
     }
 
     /// Kullanıcının yazdığı kaynağı düzeltir ve doğrular (para kimliği, Bluesky adı, subreddit).
@@ -127,6 +137,9 @@ impl StatKind {
             Self::Crypto => raw.to_lowercase().replace(' ', "-"),
             Self::Bluesky => raw.trim_start_matches("https://bsky.app/profile/").trim_start_matches('@').trim_end_matches('/').to_lowercase(),
             Self::Reddit => raw.trim_start_matches("https://www.reddit.com").trim_start_matches('/').trim_start_matches("r/").trim_end_matches('/').to_owned(),
+            // Mağaza bağlantısı ya da yalnız uygulama numarası (ör. .../app/730/... → 730).
+            Self::SteamPlayers => raw.split("/app/").nth(1).unwrap_or(raw).split('/').next().unwrap_or_default().to_owned(),
+            Self::Playing => raw.to_owned(),
             _ => return None,
         };
         let ok = match self {
@@ -134,6 +147,8 @@ impl StatKind {
             // Bluesky adı alan adı biçimindedir (ör. `ad.bsky.social`).
             Self::Bluesky => (3..=253).contains(&value.len()) && value.contains('.') && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
             Self::Reddit => (2..=21).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            Self::SteamPlayers => (1..=10).contains(&value.len()) && value.chars().all(|c| c.is_ascii_digit()),
+            Self::Playing => (1..=100).contains(&value.chars().count()),
             _ => false,
         };
         ok.then_some(value)
@@ -171,8 +186,30 @@ pub async fn external_value(client: &reqwest::Client, kind: StatKind, source: &s
             let n = json.pointer("/data/subscribers").and_then(serde_json::Value::as_u64).ok_or_else(|| anyhow::anyhow!("subreddit bulunamadı"))?;
             Ok(format_count(n))
         }
+        StatKind::SteamPlayers => {
+            let json = get(format!("https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={source}")).await?;
+            let n = json.pointer("/response/player_count").and_then(serde_json::Value::as_u64).ok_or_else(|| anyhow::anyhow!("oyun bulunamadı"))?;
+            Ok(format_count(n))
+        }
         _ => anyhow::bail!("dış kaynaklı sayaç değil"),
     }
+}
+
+/// Kaynaklı sayacın değeri: "oynayan üyeler" önbellekteki durumlardan, gerisi dış servisten.
+pub async fn source_value(cache: &serenity::Cache, client: &reqwest::Client, guild_id: GuildId, kind: StatKind, source: &str) -> anyhow::Result<String> {
+    if kind == StatKind::Playing {
+        let guild = cache.guild(guild_id).ok_or_else(|| anyhow::anyhow!("sunucu önbellekte yok"))?;
+        return Ok(format_count(playing_count(guild.presences.values(), source)));
+    }
+    external_value(client, kind, source).await
+}
+
+/// Adında `game` geçen bir oyunu oynayanlar (büyük/küçük harf fark etmez).
+fn playing_count<'a>(presences: impl Iterator<Item = &'a serenity::Presence>, game: &str) -> u64 {
+    let game = game.to_lowercase();
+    presences
+        .filter(|p| p.activities.iter().any(|a| a.kind == serenity::ActivityType::Playing && a.name.to_lowercase().contains(&game)))
+        .count() as u64
 }
 
 struct Counts {
@@ -302,7 +339,7 @@ pub fn render(
         StatKind::Online => c.online,
         // Rekor `goal` sütununda saklanır.
         StatKind::RecordOnline => c.online.max(u64::from(goal.unwrap_or(0))),
-        StatKind::Crypto | StatKind::Bluesky | StatKind::Reddit => 0,
+        StatKind::Crypto | StatKind::Bluesky | StatKind::Reddit | StatKind::SteamPlayers | StatKind::Playing => 0,
     };
     let (coin, price) = extra.unwrap_or(("?", "—"));
     let value = if kind.is_external() { price.to_owned() } else { value.to_string() };
@@ -473,9 +510,10 @@ async fn update_all(ctx: &serenity::Context, db: &PgPool, client: &reqwest::Clie
         }
         let price = match (kind, row.extra.as_deref()) {
             (kind, Some(coin)) if kind.is_external() => {
-                let key = format!("{}:{coin}", kind.db());
+                // "Oynayan üyeler" sunucuya özgüdür.
+                let key = if kind == StatKind::Playing { format!("{}:{guild}:{coin}", kind.db()) } else { format!("{}:{coin}", kind.db()) };
                 if !prices.contains_key(&key) {
-                    let fetched = external_value(client, kind, coin).await.ok();
+                    let fetched = source_value(&ctx.cache, client, guild, kind, coin).await.ok();
                     prices.insert(key.clone(), fetched);
                 }
                 // Değer okunamadıysa kanal adı olduğu gibi kalır.
@@ -531,6 +569,11 @@ mod tests {
         assert_eq!(StatKind::Reddit.normalize_source("a b"), None);
         assert_eq!(StatKind::Crypto.normalize_source("Shiba Inu"), Some("shiba-inu".to_owned()));
         assert_eq!(StatKind::Members.normalize_source("x"), None);
+        assert_eq!(StatKind::SteamPlayers.normalize_source("https://store.steampowered.com/app/730/CounterStrike_2/"), Some("730".to_owned()));
+        assert_eq!(StatKind::SteamPlayers.normalize_source("570"), Some("570".to_owned()));
+        assert_eq!(StatKind::SteamPlayers.normalize_source("dota"), None);
+        assert_eq!(StatKind::Playing.normalize_source("  Minecraft "), Some("Minecraft".to_owned()));
+        assert_eq!(StatKind::Playing.normalize_source(""), None);
         assert_eq!(format_count(1_234_567), "1.234.567");
         assert_eq!(format_count(12), "12");
     }
@@ -543,7 +586,7 @@ mod tests {
 
     #[test]
     fn kinds_round_trip() {
-        for kind in [StatKind::Members, StatKind::RoleMembers, StatKind::Online, StatKind::RecordOnline, StatKind::Crypto, StatKind::Bluesky, StatKind::Reddit] {
+        for kind in [StatKind::Members, StatKind::RoleMembers, StatKind::Online, StatKind::RecordOnline, StatKind::Crypto, StatKind::Bluesky, StatKind::Reddit, StatKind::SteamPlayers, StatKind::Playing] {
             assert_eq!(StatKind::from_db(kind.db()), Some(kind));
         }
     }

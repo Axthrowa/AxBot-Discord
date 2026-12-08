@@ -5,7 +5,9 @@
 
 pub mod games;
 pub mod gather;
+pub mod items;
 pub mod perks;
+pub mod progress;
 pub mod stocks;
 
 use std::time::Duration;
@@ -60,9 +62,21 @@ pub struct EconomySettings {
     pub salaries: Vec<perks::RoleAmount>,
     /// Servete (cüzdan + banka) göre verilen roller: rol → en az.
     pub wealth_roles: Vec<perks::RoleAmount>,
+    /// Piyango bilet fiyatı (0 = kapalı); çekiliş saatte bir.
+    pub lottery_ticket: i64,
+    pub lottery_channel: Option<u64>,
+    /// Sohbet sandığının ortalama içeriği (0 = kapalı) ve düştüğü kanallar.
+    pub crate_reward: i64,
+    pub crate_channels: Vec<u64>,
+    /// Prestij için gereken servet (0 = `progress::DEFAULT_PRESTIGE_COST`).
+    pub prestige_cost: i64,
 }
 
 impl EconomySettings {
+    pub fn prestige_cost(&self) -> i64 {
+        if self.prestige_cost <= 0 { progress::DEFAULT_PRESTIGE_COST } else { self.prestige_cost }
+    }
+
     pub fn bet_limit(&self) -> u64 {
         if self.max_bet == 0 { MAX_BET } else { self.max_bet.clamp(MIN_BET, MAX_BET) }
     }
@@ -114,6 +128,9 @@ pub fn spawn_interest(ctx: poise::serenity_prelude::Context, db: PgPool, redis: 
                 for guild_id in ctx.cache.guilds() {
                     let Ok(current) = load_settings(&settings, &db, guild_id).await else { continue };
                     perks::hourly(&ctx, &db, &redis, guild_id, &current).await;
+                    if let Err(e) = progress::draw_lottery(&ctx, &db, guild_id, &current).await {
+                        tracing::warn!(guild = %guild_id, error = ?e, "Piyango çekilemedi");
+                    }
                     if current.interest_permille == 0 || current.interest_cap == 0 {
                         continue;
                     }
@@ -206,6 +223,12 @@ pub struct Account {
     pub daily_streak: i32,
     pub last_work: Option<DateTime<Utc>>,
     pub last_rob: Option<DateTime<Utc>>,
+    pub prestige: i32,
+    /// Seçilen meslek (`progress::CAREERS` anahtarı) ve toplam vardiya.
+    pub job: Option<String>,
+    pub shifts: i32,
+    pub business_level: i32,
+    pub business_since: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -216,6 +239,11 @@ struct AccountRow {
     daily_streak: i32,
     last_work: Option<DateTime<Utc>>,
     last_rob: Option<DateTime<Utc>>,
+    prestige: i32,
+    job: Option<String>,
+    shifts: i32,
+    business_level: i32,
+    business_since: Option<DateTime<Utc>>,
 }
 
 fn ids(guild_id: GuildId, user: UserId) -> anyhow::Result<(i64, i64)> {
@@ -225,7 +253,7 @@ fn ids(guild_id: GuildId, user: UserId) -> anyhow::Result<(i64, i64)> {
 pub async fn account(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<Account> {
     let (g, u) = ids(guild_id, user)?;
     let row: Option<AccountRow> = sqlx::query_as(
-        "SELECT wallet, bank, last_daily, daily_streak, last_work, last_rob
+        "SELECT wallet, bank, last_daily, daily_streak, last_work, last_rob, prestige, job, shifts, business_level, business_since
          FROM economy_accounts WHERE guild_id = $1 AND user_id = $2",
     )
     .bind(g)
@@ -238,6 +266,11 @@ pub async fn account(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Re
         last_daily: r.last_daily,
         daily_streak: r.daily_streak,
         last_work: r.last_work,
+        prestige: r.prestige,
+        job: r.job,
+        shifts: r.shifts,
+        business_level: r.business_level,
+        business_since: r.business_since,
         last_rob: r.last_rob,
     }))
 }
@@ -407,13 +440,18 @@ pub async fn work(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Resul
     if let Some(wait) = remaining(acc.last_work, WORK_COOLDOWN, now) {
         return Ok(Work::Wait(wait));
     }
-    let amount = i64::try_from(WORK_MIN + rand_util::below(WORK_MAX - WORK_MIN + 1))?;
-    let job = JOBS
-        .get(usize::try_from(rand_util::below(JOBS.len() as u64)).unwrap_or(0))
-        .copied()
-        .unwrap_or("Çalıştın");
+    // Meslek seçildiyse ücret aralığı meslekten gelir; her mesai bir vardiya sayılır.
+    let (min, max, job) = match progress::career(acc.job.as_deref()) {
+        Some(c) => (c.min, c.max, c.name),
+        None => (
+            WORK_MIN,
+            WORK_MAX,
+            JOBS.get(usize::try_from(rand_util::below(JOBS.len() as u64)).unwrap_or(0)).copied().unwrap_or("Çalıştın"),
+        ),
+    };
+    let amount = i64::try_from(min + rand_util::below(max - min + 1))?;
     let wallet: Option<i64> = sqlx::query_scalar(
-        "UPDATE economy_accounts SET wallet = wallet + $3, last_work = $4
+        "UPDATE economy_accounts SET wallet = wallet + $3, last_work = $4, shifts = shifts + 1
          WHERE guild_id = $1 AND user_id = $2 AND last_work IS NOT DISTINCT FROM $5 RETURNING wallet",
     )
     .bind(g)
@@ -581,12 +619,16 @@ pub struct ShopItem {
     pub max_per_user: Option<i32>,
     pub buy_message: Option<String>,
     pub use_message: Option<String>,
+    /// `items::Effect` anahtarı (XP iksiri, asma kilit, ganimet kutusu, para kesesi).
+    pub effect: Option<String>,
+    pub effect_value: i64,
+    pub effect_hours: i32,
 }
 
 /// Ürün sorgusu: sütunlar sabit, yalnız WHERE kısmı eklenir.
 macro_rules! item_sql {
     ($tail:literal) => {
-        concat!("SELECT id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message FROM shop_items ", $tail)
+        concat!("SELECT id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message, effect, effect_value, effect_hours FROM shop_items ", $tail)
     };
 }
 
@@ -604,6 +646,9 @@ pub struct NewItem<'a> {
     pub max_per_user: Option<i32>,
     pub buy_message: Option<&'a str>,
     pub use_message: Option<&'a str>,
+    pub effect: Option<items::Effect>,
+    pub effect_value: i64,
+    pub effect_hours: i32,
 }
 
 /// Satın alma / kullanma mesajındaki değişkenler.
@@ -754,6 +799,7 @@ pub async fn reset_guild(db: &PgPool, guild_id: GuildId) -> anyhow::Result<u64> 
     let g = snowflake(guild_id.get())?;
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM economy_lottery WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
     let done = sqlx::query("DELETE FROM economy_accounts WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(done.rows_affected())
@@ -792,12 +838,13 @@ pub async fn add_item(db: &PgPool, guild_id: GuildId, item: &NewItem<'_>) -> any
         bail!("mağazada en fazla {MAX_SHOP_ITEMS} ürün olabilir");
     }
     sqlx::query(
-        "INSERT INTO shop_items (guild_id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        "INSERT INTO shop_items (guild_id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message, effect, effect_value, effect_hours)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          ON CONFLICT (guild_id, lower(name)) DO UPDATE
              SET price = EXCLUDED.price, role_id = EXCLUDED.role_id, description = EXCLUDED.description,
                  usable = EXCLUDED.usable, consume = EXCLUDED.consume, auto_use = EXCLUDED.auto_use, stock = EXCLUDED.stock,
-                 max_per_user = EXCLUDED.max_per_user, buy_message = EXCLUDED.buy_message, use_message = EXCLUDED.use_message",
+                 max_per_user = EXCLUDED.max_per_user, buy_message = EXCLUDED.buy_message, use_message = EXCLUDED.use_message,
+                 effect = EXCLUDED.effect, effect_value = EXCLUDED.effect_value, effect_hours = EXCLUDED.effect_hours",
     )
     .bind(snowflake(guild_id.get())?)
     .bind(item.name.trim())
@@ -811,6 +858,9 @@ pub async fn add_item(db: &PgPool, guild_id: GuildId, item: &NewItem<'_>) -> any
     .bind(item.max_per_user)
     .bind(item.buy_message)
     .bind(item.use_message)
+    .bind(item.effect.map(items::Effect::key))
+    .bind(item.effect_value)
+    .bind(item.effect_hours)
     .execute(db)
     .await?;
     Ok(())

@@ -487,6 +487,7 @@ P | çekiliş başlat | en_az_seviye | min_level | Lowest level needed to join
 P | çekiliş başlat | hesap_yaşı | account_age | Minimum account age in days (against fake accounts)
 P | çekiliş başlat | ek_şans_rolü | bonus_role | Members with this role get double chance (e.g. boosters)
 P | çekiliş başlat | para_ödülü | money_prize | Economy money added to each winner's wallet
+P | çekiliş başlat | xp_ödülü | xp_prize | XP given to each winner
 C | çekiliş bitir | end | Ends the giveaway now and picks the winners.
 P | çekiliş bitir | numara | number | Giveaway number (shown under the message)
 C | çekiliş yeniden-çek | reroll | Picks new winners for a finished giveaway.
@@ -529,10 +530,12 @@ K | sayaç ekle | tür | Çevrimiçi rekoru | Online record
 K | sayaç ekle | tür | Kripto para fiyatı | Crypto price
 K | sayaç ekle | tür | Bluesky takipçileri | Bluesky followers
 K | sayaç ekle | tür | Reddit üyeleri (subreddit) | Reddit members (subreddit)
+K | sayaç ekle | tür | Steam oyununu şu an oynayanlar | Current Steam players of a game
+K | sayaç ekle | tür | Bir oyunu oynayan üyeler | Members playing a game
 P | sayaç ekle | hedef | goal | Member goal (only for the member goal type)
 P | sayaç ekle | rol | role | Role to count (only for the members in a role type)
 P | sayaç ekle | para | coin | Coin (only for crypto price; e.g. bitcoin, ethereum, dogecoin)
-P | sayaç ekle | hesap | account | Bluesky handle (name.bsky.social) or subreddit (r/rust); only for those types
+P | sayaç ekle | hesap | account | Bluesky handle, subreddit (r/rust), Steam app id/link or game name; only for those types
 P | sayaç ekle | kategori | category | Category for the channel
 C | sayaç sil | delete | Deletes a counter channel.
 P | sayaç sil | kanal | channel | Counter channel to delete
@@ -638,6 +641,28 @@ P | ekonomi çalış | tür | type | What will you do? (empty = shift)
 K | ekonomi çalış | tür | Mesai (saatte bir) | Shift (hourly)
 K | ekonomi çalış | tür | Balık tut (20 dakikada bir) | Fishing (every 20 minutes)
 K | ekonomi çalış | tür | Madencilik (20 dakikada bir) | Mining (every 20 minutes)
+K | ekonomi çalış | tür | Suç işle (2 saatte bir; kazanç ya da ceza) | Commit a crime (every 2 hours; win or fine)
+K | ekonomi çalış | tür | Dilen (10 dakikada bir) | Beg (every 10 minutes)
+C | ekonomi üret | craft | Craft an item from the ingredients in your inventory.
+P | ekonomi üret | ürün | item | Item to craft
+C | ekonomi piyango | lottery | Hourly lottery: buy tickets or see the pot.
+P | ekonomi piyango | bilet | tickets | How many tickets to buy (empty = status only)
+C | ekonomi görevler | quests | Today's 3 quests and your progress.
+C | ekonomi prestij | prestige | Reset your wealth for prestige (each level adds 10% to earnings).
+P | ekonomi prestij | onay | confirm | Your wallet and bank are reset; are you sure?
+C | ekonomi meslek | job | Jobs: list or pick one (shift pay depends on the job).
+P | ekonomi meslek | seç | pick | Job to switch to (empty = list)
+K | ekonomi meslek | seç | Çaycı | Tea maker
+K | ekonomi meslek | seç | Kurye (10 vardiya) | Courier (10 shifts)
+K | ekonomi meslek | seç | Barista (25 vardiya) | Barista (25 shifts)
+K | ekonomi meslek | seç | Yazılımcı (50 vardiya) | Developer (50 shifts)
+K | ekonomi meslek | seç | Doktor (100 vardiya) | Doctor (100 shifts)
+K | ekonomi meslek | seç | Pilot (200 vardiya) | Pilot (200 shifts)
+C | ekonomi işletme | business | Your idle business (up to 8 hours of earnings pile up).
+P | ekonomi işletme | işlem | action | What to do (empty = status)
+K | ekonomi işletme | işlem | Durum | Status
+K | ekonomi işletme | işlem | Biriken kazancı topla | Collect earnings
+K | ekonomi işletme | işlem | Kur / yükselt | Open / upgrade
 C | ekonomi yatır | deposit | Deposit money in the bank (bank money can't be robbed).
 P | ekonomi yatır | miktar | amount | Amount (e.g. 500, 1.5k, hepsi = all, yarısı = half)
 C | ekonomi çek | withdraw | Withdraw money from the bank.
@@ -666,8 +691,6 @@ P | ekonomi kullan | ürün | item | Item name
 C | ekonomi hediye-et | gift | Gift an item from your inventory to another member.
 P | ekonomi hediye-et | üye | member | To whom
 P | ekonomi hediye-et | ürün | item | Item name
-C | ekonomi suç | crime | Commit a crime: big win or a fine (every 2 hours).
-C | ekonomi dilen | beg | Beg: a little but guaranteed money (every 10 minutes).
 C | ekonomi envanter | inventory | Items you bought.
 P | ekonomi envanter | kullanıcı | user | Member to look at (empty = you)
 C | ekonomi borsa | stocks | Fake stock market: buy and sell shares of made-up companies.

@@ -12,7 +12,9 @@ use poise::CreateReply;
 use super::moderation::{guild_id, reply_private};
 use crate::data::Context;
 use crate::economy::games::{self, Card, Outcome};
+use crate::economy::items::{self, Applied, Craft};
 use crate::economy::perks::{self, Grind, GrindResult};
+use crate::economy::progress::{self, Business, Prestige, Quest, Ticket};
 use crate::economy::{self, cash, Buy, Claim, Rob, Work, MIN_BET};
 use crate::error::Error;
 
@@ -55,7 +57,28 @@ async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Optio
         reply_private(ctx, format!("❌ Cüzdanında yeterli para yok (cüzdan: {}).", cash(guild, wallet))).await?;
         return Ok(None);
     }
+    if let Some(done) = quest(ctx, guild, Quest::Gamble).await {
+        reply_private(ctx, done.trim_start().to_owned()).await?;
+    }
     Ok(Some(bet))
+}
+
+/// Görev ilerlemesi; tamamlandıysa mesaja eklenecek satır.
+async fn quest(ctx: Context<'_>, guild: GuildId, quest: Quest) -> Option<String> {
+    let data = ctx.data();
+    progress::quest_step(&data.db, &data.redis, guild, ctx.author().id, quest).await
+}
+
+/// Kayıp artışı varsa kaybın bir kısmını geri verir: (yeni cüzdan, açıklama).
+async fn refund_loss(ctx: Context<'_>, guild: GuildId, lost: i64) -> Result<Option<(i64, String)>, Error> {
+    let data = ctx.data();
+    let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
+    let back = perks::loss_refund(&settings, lost);
+    if back == 0 {
+        return Ok(None);
+    }
+    let wallet = economy::add(&data.db, guild, ctx.author().id, back).await?;
+    Ok(Some((wallet, format!("\n🍀 Şans saati: **{}** geri verildi.", cash(guild, back)))))
 }
 
 /// Kazanç artışı varsa farkı ekler: (toplam kazanç, yeni cüzdan, açıklama).
@@ -63,11 +86,20 @@ async fn apply_boost(ctx: Context<'_>, guild: GuildId, amount: i64, wallet: i64)
     let data = ctx.data();
     let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
     let (extra, percent) = perks::boost_extra(&settings, amount);
-    if extra == 0 {
+    let prestige = economy::account(&data.db, guild, ctx.author().id).await?.prestige;
+    let prestige_extra = amount.max(0) * i64::from(prestige) * progress::PRESTIGE_BONUS_PERCENT / 100;
+    if extra + prestige_extra == 0 {
         return Ok((amount, wallet, String::new()));
     }
-    let wallet = economy::add(&data.db, guild, ctx.author().id, extra).await?;
-    Ok((amount + extra, wallet, format!(" ⚡ (%{percent} kazanç artışı)")))
+    let wallet = economy::add(&data.db, guild, ctx.author().id, extra + prestige_extra).await?;
+    let mut note = String::new();
+    if extra > 0 {
+        note.push_str(&format!(" ⚡ (%{percent} kazanç artışı)"));
+    }
+    if prestige_extra > 0 {
+        note.push_str(&format!(" ⭐ (prestij +%{})", i64::from(prestige) * progress::PRESTIGE_BONUS_PERCENT));
+    }
+    Ok((amount + extra + prestige_extra, wallet, note))
 }
 
 // ===================== Temel =====================
@@ -89,6 +121,17 @@ pub async fn bakiye(
         .field("👛 Cüzdan", cash(guild, acc.wallet), true)
         .field("🏦 Banka", cash(guild, acc.bank), true)
         .field("💰 Toplam", cash(guild, acc.wallet + acc.bank), true)
+        .field(
+            "📈 İlerleme",
+            format!(
+                "⭐ Prestij: **{}** · 💼 Meslek: **{}** ({} vardiya) · 🏭 İşletme: **{}**",
+                acc.prestige,
+                progress::career(acc.job.as_deref()).map_or("yok", |c| c.name),
+                acc.shifts,
+                if acc.business_level > 0 { format!("{}. seviye", acc.business_level) } else { "yok".to_owned() }
+            ),
+            false,
+        )
         .footer(CreateEmbedFooter::new("Bankadaki para soyulamaz. /ekonomi günlük ve /ekonomi çalış ile para kazan."));
     send(ctx, e).await
 }
@@ -101,7 +144,8 @@ pub async fn gunluk(ctx: Context<'_>) -> Result<(), Error> {
         Claim::Ok { amount, wallet, streak } => {
             let (amount, wallet, boost_text) = apply_boost(ctx, guild, amount, wallet).await?;
             let streak_text = if streak > 1 { format!("\n🔥 **{streak} günlük seri!** Yarın da gelirsen bonus artar.") } else { String::new() };
-            send(ctx, embed("🎁 Günlük ödül", format!("**{}** kazandın!{boost_text}{streak_text}\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
+            let done = quest(ctx, guild, Quest::Daily).await.unwrap_or_default();
+            send(ctx, embed("🎁 Günlük ödül", format!("**{}** kazandın!{boost_text}{streak_text}\nCüzdan: {}{done}", cash(guild, amount), cash(guild, wallet)))).await
         }
         Claim::Wait(wait) => reply_private(ctx, format!("⏳ Günlük ödülünü zaten aldın. **{}** sonra tekrar gel.", economy::format_wait(wait))).await,
     }
@@ -117,12 +161,18 @@ pub async fn calis(
 ) -> Result<(), Error> {
     use economy::gather::{self, Job, Outcome};
     let guild = guild_id(ctx)?;
+    match job {
+        Some(Job::Crime) => return grind_command(ctx, Grind::Crime).await,
+        Some(Job::Beg) => return grind_command(ctx, Grind::Beg).await,
+        _ => {}
+    }
     if let Some(job @ (Job::Fishing | Job::Mining)) = job {
         let data = ctx.data();
         let (title, verb) = if job == Job::Fishing { ("🎣 Balık tutma", "Oltana") } else { ("⛏️ Madencilik", "Kazmana") };
         return match gather::gather(&data.db, &data.redis, guild, ctx.author().id, job).await? {
             Outcome::Found { find, amount, wallet } => {
-                send(ctx, embed(title, format!("{verb} {} **{}** takıldı ve **{}** kazandın.\nCüzdan: {}", find.emoji, find.name, cash(guild, amount), cash(guild, wallet)))).await
+                let done = quest(ctx, guild, Quest::Work).await.unwrap_or_default();
+                send(ctx, embed(title, format!("{verb} {} **{}** takıldı ve **{}** kazandın.\nCüzdan: {}{done}", find.emoji, find.name, cash(guild, amount), cash(guild, wallet)))).await
             }
             Outcome::Wait(seconds) => reply_private(ctx, format!("😮‍💨 Biraz dinlen; **{}** sonra tekrar deneyebilirsin.", economy::format_wait(std::time::Duration::from_secs(seconds)))).await,
         };
@@ -130,7 +180,8 @@ pub async fn calis(
     match economy::work(&ctx.data().db, guild, ctx.author().id).await? {
         Work::Ok { job, amount, wallet } => {
             let (amount, wallet, boost_text) = apply_boost(ctx, guild, amount, wallet).await?;
-            send(ctx, embed("💼 Mesai bitti", format!("{job} ve **{}** kazandın.{boost_text}\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
+            let done = quest(ctx, guild, Quest::Work).await.unwrap_or_default();
+            send(ctx, embed("💼 Mesai bitti", format!("{job} ve **{}** kazandın.{boost_text}\nCüzdan: {}{done}", cash(guild, amount), cash(guild, wallet)))).await
         }
         Work::Wait(wait) => reply_private(ctx, format!("😮‍💨 Biraz dinlen; **{}** sonra tekrar çalışabilirsin.", economy::format_wait(wait))).await,
     }
@@ -203,7 +254,8 @@ pub async fn gonder(
     if !economy::transfer(db, guild, ctx.author().id, user.id, amount).await? {
         return reply_private(ctx, format!("❌ Cüzdanında yeterli para yok ({}).", cash(guild, wallet))).await;
     }
-    send(ctx, embed("💸 Para gönderildi", format!("{} → {}: **{}**", ctx.author().id.mention(), user.id.mention(), cash(guild, amount)))).await
+    let done = quest(ctx, guild, Quest::Give).await.unwrap_or_default();
+    send(ctx, embed("💸 Para gönderildi", format!("{} → {}: **{}**{done}", ctx.author().id.mention(), user.id.mention(), cash(guild, amount)))).await
 }
 
 /// Bir üyeyi soy (riskli!) ya da üye seçmeden sunucu çapında banka soygunu başlat.
@@ -221,6 +273,10 @@ pub async fn soy(
     if user.bot || user.id == ctx.author().id {
         return reply_private(ctx, "❌ Kendini veya botları soyamazsın.").await;
     }
+    if items::break_padlock(&ctx.data().redis, guild, user.id).await? {
+        let done = quest(ctx, guild, Quest::Rob).await.unwrap_or_default();
+        return send(ctx, embed("🔒 Soygun", format!("{} adlı üyenin cüzdanında **asma kilit** vardı! Kilit kırıldı ama soygun başarısız.{done}", user.id.mention()))).await;
+    }
     let text = match economy::rob(&ctx.data().db, guild, ctx.author().id, user.id).await? {
         Rob::Success(stolen) => format!("🦹 Başardın! {} adlı üyenin cüzdanından **{}** aşırdın.", user.id.mention(), cash(guild, stolen)),
         Rob::Caught(fine) => format!("🚓 Yakalandın! {} adlı üyeye **{}** ceza ödedin.", user.id.mention(), cash(guild, fine)),
@@ -228,7 +284,8 @@ pub async fn soy(
         Rob::TargetTooPoor => return reply_private(ctx, format!("🙄 {} adlı üyenin cüzdanında soymaya değecek para yok (en az {}).", user.id.mention(), cash(guild, economy::ROB_MIN_TARGET))).await,
         Rob::RobberTooPoor => return reply_private(ctx, format!("❌ Soygun için cüzdanında en az {} olmalı (yakalanırsan ceza ödersin).", cash(guild, economy::ROB_MIN_TARGET / 2))).await,
     };
-    send(ctx, embed("🦹 Soygun", text)).await
+    let done = quest(ctx, guild, Quest::Rob).await.unwrap_or_default();
+    send(ctx, embed("🦹 Soygun", format!("{text}{done}"))).await
 }
 
 /// En zengin 10 üye.
@@ -285,7 +342,8 @@ pub async fn yazi_tura(
         format!("🪙 Para havada döndü… **{result}!**\n🎉 Kazandın: **+{}**\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
     } else {
         let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
-        format!("🪙 Para havada döndü… **{result}!**\n😢 Kaybettin: **-{}**\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
+        let (wallet, lucky) = refund_loss(ctx, guild, bet).await?.unwrap_or((wallet, String::new()));
+        format!("🪙 Para havada döndü… **{result}!**\n😢 Kaybettin: **-{}**{lucky}\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
     };
     send(ctx, embed("🪙 Yazı-Tura", text)).await
 }
@@ -305,14 +363,15 @@ pub async fn slot(
     let reels = games::spin();
     let payout = i64::try_from(games::slot_payout(reels, u64::try_from(bet)?))?;
     let db = &ctx.data().db;
-    let wallet = if payout > 0 {
-        economy::add(db, guild, ctx.author().id, payout).await?
+    let (wallet, lucky) = if payout > 0 {
+        (economy::add(db, guild, ctx.author().id, payout).await?, String::new())
     } else {
-        economy::account(db, guild, ctx.author().id).await?.wallet
+        let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
+        refund_loss(ctx, guild, bet).await?.unwrap_or((wallet, String::new()))
     };
     let line = reels.map(games::slot_symbol).join(" | ");
     let result = match payout {
-        0 => format!("😢 Kaybettin: **-{}**", cash(guild, bet)),
+        0 => format!("😢 Kaybettin: **-{}**{lucky}", cash(guild, bet)),
         p if p >= bet * 10 => format!("🎰 **BÜYÜK İKRAMİYE!** **+{}**", cash(guild, p - bet)),
         p => format!("🎉 Kazandın: **+{}**", cash(guild, p - bet)),
     };
@@ -437,7 +496,9 @@ async fn pay(ctx: Context<'_>, guild: GuildId, outcome: Outcome, bet: i64) -> Re
     if payout > 0 {
         Ok(economy::add(db, guild, ctx.author().id, payout).await?)
     } else {
-        Ok(economy::account(db, guild, ctx.author().id).await?.wallet)
+        // Kayıp artışı varsa iade cüzdana eklenir (blackjack sonucunda ayrıca yazılmaz).
+        let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
+        Ok(refund_loss(ctx, guild, bet).await?.map_or(wallet, |(w, _)| w))
     }
 }
 
@@ -587,9 +648,10 @@ pub async fn satin_al(
         }
     }
     crate::achievements::bump(ctx.serenity_context(), ctx.data(), guild, ctx.author(), crate::achievements::Kind::Purchases, 1, Some(ctx.channel_id())).await;
+    let done = quest(ctx, guild, Quest::Buy).await.unwrap_or_default();
     let what = role_on_buy.map_or_else(|| format!("**{}** ×{quantity}", item.name), |r| format!("**{}** ({})", item.name, r.mention()));
     let custom = item.buy_message.as_deref().filter(|m| !m.trim().is_empty()).map(|m| format!("\n\n{}", economy::item_message(m, user, &item.name, i64::from(quantity))));
-    send(ctx, embed("🛍️ Satın alındı", format!("{what} satın aldın! -{}\nCüzdan: {}{}", cash(guild, total), cash(guild, wallet), custom.unwrap_or_default()))).await?;
+    send(ctx, embed("🛍️ Satın alındı", format!("{what} satın aldın! -{}\nCüzdan: {}{}{done}", cash(guild, total), cash(guild, wallet), custom.unwrap_or_default()))).await?;
     if item.auto_use {
         use_item(ctx, guild, &item).await?;
     }
@@ -616,11 +678,19 @@ async fn use_item(ctx: Context<'_>, guild: GuildId, item: &economy::ShopItem) ->
             return reply_private(ctx, "❌ Rol verilemedi, ürün envanterine geri kondu. (Botun rolü bu rolün üstünde olmalı.)").await;
         }
     }
-    let text = item
+    let mut text = item
         .use_message
         .as_deref()
         .filter(|m| !m.trim().is_empty())
         .map_or_else(|| format!("{} **{}** kullandı! ✨", user.mention(), item.name), |m| economy::item_message(m, user, &item.name, 1));
+    match items::apply(db, &ctx.data().redis, guild, user, item).await? {
+        Some(Applied::Potion { percent, hours }) => text.push_str(&format!("\n🧪 {hours} saat boyunca **%{percent}** ek XP.")),
+        Some(Applied::Padlock { hours }) => text.push_str(&format!("\n🔒 {hours} saat boyunca cüzdanın soyguna karşı kilitli (ilk denemede kırılır).")),
+        Some(Applied::Money(amount)) => text.push_str(&format!("\n💰 İçinden **{}** çıktı!", cash(guild, amount))),
+        Some(Applied::Item(name)) => text.push_str(&format!("\n🎁 İçinden **{name}** çıktı! (envanterinde)")),
+        None => {}
+    }
+    text.push_str(&quest(ctx, guild, Quest::Use).await.unwrap_or_default());
     ctx.send(CreateReply::default().content(text).allowed_mentions(serenity::CreateAllowedMentions::new().users([user]))).await?;
     Ok(())
 }
@@ -675,18 +745,6 @@ pub async fn hediye_et(
     send(ctx, embed("🎁 Hediye", format!("{} adlı üyeye **{}** hediye ettin!", user.id.mention(), item.name))).await
 }
 
-/// Suç işle: büyük kazanç ya da ceza (2 saatte bir).
-#[poise::command(slash_command, guild_only, rename = "suç", category = "Ekonomi")]
-pub async fn suc(ctx: Context<'_>) -> Result<(), Error> {
-    grind_command(ctx, Grind::Crime).await
-}
-
-/// Dilen: az ama garanti para (10 dakikada bir).
-#[poise::command(slash_command, guild_only, rename = "dilen", category = "Ekonomi")]
-pub async fn dilen(ctx: Context<'_>) -> Result<(), Error> {
-    grind_command(ctx, Grind::Beg).await
-}
-
 async fn grind_command(ctx: Context<'_>, kind: Grind) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
     let data = ctx.data();
@@ -694,9 +752,14 @@ async fn grind_command(ctx: Context<'_>, kind: Grind) -> Result<(), Error> {
     match perks::grind(&data.db, &data.redis, guild, ctx.author().id, kind, &settings).await? {
         GrindResult::Done(text, change, wallet) if change >= 0 => {
             let title = if kind == Grind::Crime { "🦹 Suç" } else { "🥺 Dilenme" };
-            send(ctx, embed(title, format!("{text} ve **{}** kazandın.\nCüzdan: {}", cash(guild, change), cash(guild, wallet)))).await
+            let (change, wallet, boost_text) = apply_boost(ctx, guild, change, wallet).await?;
+            let done = quest(ctx, guild, Quest::Work).await.unwrap_or_default();
+            send(ctx, embed(title, format!("{text} ve **{}** kazandın.{boost_text}\nCüzdan: {}{done}", cash(guild, change), cash(guild, wallet)))).await
         }
-        GrindResult::Done(text, change, wallet) => send(ctx, embed("🚓 Yakalandın", format!("{text}: **-{}**\nCüzdan: {}", cash(guild, -change), cash(guild, wallet)))).await,
+        GrindResult::Done(text, change, wallet) => {
+            let done = quest(ctx, guild, Quest::Work).await.unwrap_or_default();
+            send(ctx, embed("🚓 Yakalandın", format!("{text}: **-{}**\nCüzdan: {}{done}", cash(guild, -change), cash(guild, wallet)))).await
+        }
         GrindResult::Wait(seconds) => reply_private(ctx, format!("⏳ **{}** sonra tekrar deneyebilirsin.", economy::format_wait(Duration::from_secs(seconds)))).await,
     }
 }
@@ -855,6 +918,213 @@ async fn eko_al(
     reply_private(ctx, format!("✅ {} adlı üyenin cüzdanından para alındı. Cüzdanı: {}", user.id.mention(), cash(guild, wallet))).await
 }
 
+/// Tarifi olan ürünü envanterindeki malzemelerle üret.
+#[poise::command(slash_command, guild_only, rename = "üret", category = "Ekonomi")]
+pub async fn uret(
+    ctx: Context<'_>,
+    #[rename = "ürün"]
+    #[description = "Üretilecek ürün"]
+    #[autocomplete = "autocomplete_item"]
+    name: String,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let db = &ctx.data().db;
+    let Some(item) = economy::find_item(db, guild, &name).await? else {
+        return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
+    };
+    match items::craft(db, guild, ctx.author().id, item.id).await? {
+        Craft::Done => send(ctx, embed("🛠️ Üretildi", format!("**{}** üretildi ve envanterine eklendi.", item.name))).await,
+        Craft::NoRecipe => reply_private(ctx, format!("**{}** üretilemez; tarifi yok.", item.name)).await,
+        Craft::Missing(ingredient, need, have) => reply_private(ctx, format!("❌ **{ingredient}** yetmiyor: {need} gerekli, sende {have} var.")).await,
+    }
+}
+
+/// Saatlik piyango: bilet al ya da durumuna bak.
+#[poise::command(slash_command, guild_only, rename = "piyango", category = "Ekonomi")]
+pub async fn piyango(
+    ctx: Context<'_>,
+    #[rename = "bilet"]
+    #[description = "Kaç bilet alınsın (boşsa yalnız durum)"]
+    #[min = 1]
+    #[max = 1000]
+    count: Option<i32>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let data = ctx.data();
+    let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
+    let price = settings.lottery_ticket;
+    if price <= 0 {
+        return reply_private(ctx, "🎟️ Bu sunucuda piyango kapalı. (Yönetici panelden bilet fiyatı girerek açabilir.)").await;
+    }
+    if let Some(count) = count {
+        match progress::buy_tickets(&data.db, guild, ctx.author().id, count, price).await? {
+            Ticket::Ok => {}
+            Ticket::NoMoney { wallet } => return reply_private(ctx, format!("❌ {} gerekiyor, cüzdanında {} var.", cash(guild, price * i64::from(count)), cash(guild, wallet))).await,
+            Ticket::Limit => return reply_private(ctx, format!("❌ Bir çekilişte en fazla {} bilet alınabilir.", progress::MAX_TICKETS)).await,
+        }
+    }
+    let (total, mine) = progress::lottery_state(&data.db, guild, ctx.author().id).await?;
+    let chance = if total > 0 { mine * 100 / total } else { 0 };
+    let bought = count.map_or_else(String::new, |n| format!("✅ **{n}** bilet aldın.\n\n"));
+    send(
+        ctx,
+        embed(
+            "🎟️ Piyango",
+            format!(
+                "{bought}Bilet fiyatı: **{}**\nİkramiye: **{}** ({total} bilet)\nSenin biletin: **{mine}** (şansın ≈ %{chance})\n\nÇekiliş saatte bir yapılır; bütün para kazanana gider.",
+                cash(guild, price),
+                cash(guild, total * price)
+            ),
+        ),
+    )
+    .await
+}
+
+/// Bugünkü 3 görevin ve ilerlemen.
+#[poise::command(slash_command, guild_only, rename = "görevler", category = "Ekonomi")]
+pub async fn gorevler(ctx: Context<'_>) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let status = progress::quest_status(&ctx.data().redis, guild, ctx.author().id).await?;
+    let lines = status
+        .iter()
+        .map(|(quest, n)| {
+            let (label, target, reward) = quest.spec();
+            let mark = if *n >= target { "✅" } else { "▫️" };
+            format!("{mark} **{label}** — {}/{target} · ödül {}", (*n).min(target), cash(guild, reward))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    send(ctx, embed("📜 Günlük görevler", format!("{lines}\n\nGörevler gece yarısı (Türkiye saati) yenilenir; tamamlayınca ödül kendiliğinden verilir."))).await
+}
+
+/// Servetini sıfırlayıp prestij kazan (her seviye kazançlara %10 ekler).
+#[poise::command(slash_command, guild_only, rename = "prestij", category = "Ekonomi")]
+pub async fn prestij(
+    ctx: Context<'_>,
+    #[rename = "onay"]
+    #[description = "Cüzdan ve bankan sıfırlanır; emin misin?"]
+    confirm: bool,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let data = ctx.data();
+    let cost = economy::load_settings(&data.settings, &data.db, guild).await?.prestige_cost();
+    if !confirm {
+        return reply_private(ctx, format!("Prestij için cüzdan + bankanda en az **{}** olmalı; hepsi sıfırlanır, kalıcı olarak kazançların %{} artar. Onaylamak için `onay: True`.", cash(guild, cost), progress::PRESTIGE_BONUS_PERCENT)).await;
+    }
+    match progress::prestige(&data.db, guild, ctx.author().id, cost).await? {
+        Prestige::Done(level) => send(ctx, embed("⭐ Prestij!", format!("{} **{level}. prestije** ulaştı! Kazançlar artık **%{}** fazla.", ctx.author().id.mention(), i64::from(level) * progress::PRESTIGE_BONUS_PERCENT))).await,
+        Prestige::NotEnough { total, cost } => reply_private(ctx, format!("❌ {} gerekiyor, servetin {}.", cash(guild, cost), cash(guild, total))).await,
+        Prestige::Max => reply_private(ctx, format!("🏆 En yüksek prestijdesin ({}).", progress::MAX_PRESTIGE)).await,
+    }
+}
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum CareerChoice {
+    #[name = "Çaycı"]
+    Caycı,
+    #[name = "Kurye (10 vardiya)"]
+    Kurye,
+    #[name = "Barista (25 vardiya)"]
+    Barista,
+    #[name = "Yazılımcı (50 vardiya)"]
+    Yazilimci,
+    #[name = "Doktor (100 vardiya)"]
+    Doktor,
+    #[name = "Pilot (200 vardiya)"]
+    Pilot,
+}
+
+/// Meslekler: listele ya da seç (mesai ücreti mesleğe göre; her mesai bir vardiya).
+#[poise::command(slash_command, guild_only, rename = "meslek", category = "Ekonomi")]
+pub async fn meslek(
+    ctx: Context<'_>,
+    #[rename = "seç"]
+    #[description = "Geçilecek meslek (boşsa liste)"]
+    choice: Option<CareerChoice>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let db = &ctx.data().db;
+    let acc = economy::account(db, guild, ctx.author().id).await?;
+    if let Some(choice) = choice {
+        let Some(career) = progress::CAREERS.get(choice as usize) else {
+            return reply_private(ctx, "❌ Meslek bulunamadı.").await;
+        };
+        if acc.shifts < career.shifts {
+            return reply_private(ctx, format!("🔒 {} {} için **{}** vardiya gerekli; sende {} var. `/ekonomi çalış` ile vardiya topla.", career.emoji, career.name, career.shifts, acc.shifts)).await;
+        }
+        progress::set_career(db, guild, ctx.author().id, career.key).await?;
+        return send(ctx, embed("💼 Meslek", format!("Artık **{} {}** olarak çalışıyorsun. Mesai başına {}–{}.", career.emoji, career.name, cash(guild, i64::try_from(career.min)?), cash(guild, i64::try_from(career.max)?)))).await;
+    }
+    let current = acc.job.as_deref();
+    let lines = progress::CAREERS
+        .iter()
+        .map(|c| {
+            let state = if current == Some(c.key) { "👉" } else if acc.shifts >= c.shifts { "🔓" } else { "🔒" };
+            format!("{state} {} **{}** — {}–{} · {} vardiya", c.emoji, c.name, cash(guild, i64::try_from(c.min).unwrap_or(0)), cash(guild, i64::try_from(c.max).unwrap_or(0)), c.shifts)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    send(ctx, embed("💼 Meslekler", format!("{lines}\n\nToplam vardiyan: **{}**. Seçmek için `/ekonomi meslek seç:`", acc.shifts))).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
+pub enum BusinessAction {
+    #[name = "Durum"]
+    Status,
+    #[name = "Biriken kazancı topla"]
+    Collect,
+    #[name = "Kur / yükselt"]
+    Upgrade,
+}
+
+/// Boşta para kazanan işletmen (en fazla 8 saatlik kazanç birikir).
+#[poise::command(slash_command, guild_only, rename = "işletme", category = "Ekonomi")]
+pub async fn isletme(
+    ctx: Context<'_>,
+    #[rename = "işlem"]
+    #[description = "Ne yapılsın (boşsa durum)"]
+    action: Option<BusinessAction>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let db = &ctx.data().db;
+    let user = ctx.author().id;
+    let note = match action.unwrap_or(BusinessAction::Status) {
+        BusinessAction::Status => String::new(),
+        BusinessAction::Collect => match progress::collect(db, guild, user).await? {
+            Business::Collected(n, wallet) => format!("💰 **{}** topladın. Cüzdan: {}\n\n", cash(guild, n), cash(guild, wallet)),
+            _ => return reply_private(ctx, "Henüz işletmen yok. `/ekonomi işletme işlem: Kur / yükselt`").await,
+        },
+        BusinessAction::Upgrade => match progress::upgrade(db, guild, user).await? {
+            Business::Upgraded { level, cost, collected } => {
+                let got = if collected > 0 { format!(" (önce {} toplandı)", cash(guild, collected)) } else { String::new() };
+                format!("🏗️ İşletme **{level}. seviyeye** çıktı: -{}{got}\n\n", cash(guild, cost))
+            }
+            Business::NoMoney { cost } => return reply_private(ctx, format!("❌ Yükseltme {} tutuyor; cüzdanında yeterli para yok.", cash(guild, cost))).await,
+            Business::Max => return reply_private(ctx, format!("🏆 İşletmen en yüksek seviyede ({}).", progress::MAX_BUSINESS_LEVEL)).await,
+            _ => String::new(),
+        },
+    };
+    let acc = economy::account(db, guild, user).await?;
+    let status = if acc.business_level == 0 {
+        format!("Henüz işletmen yok. Kurmak **{}** tutar ve saatte {} kazandırır.", cash(guild, progress::business_cost(0)), cash(guild, progress::business_rate(1)))
+    } else {
+        let pending = progress::business_pending(acc.business_level, acc.business_since, chrono::Utc::now());
+        let next = if acc.business_level < progress::MAX_BUSINESS_LEVEL {
+            format!("\nSonraki seviye: **{}** (saatte {})", cash(guild, progress::business_cost(acc.business_level)), cash(guild, progress::business_rate(acc.business_level + 1)))
+        } else {
+            String::new()
+        };
+        format!(
+            "Seviye **{}** · saatte **{}**\nBiriken: **{}** (en fazla {} saatlik){next}",
+            acc.business_level,
+            cash(guild, progress::business_rate(acc.business_level)),
+            cash(guild, pending),
+            progress::BUSINESS_CAP_HOURS
+        )
+    };
+    send(ctx, embed("🏭 İşletme", format!("{note}{status}"))).await
+}
+
 /// Bir üyenin envanterine ürün koyar (stoktan düşmez).
 #[poise::command(slash_command, guild_only, rename = "ürün-ver")]
 async fn eko_urun_ver(
@@ -948,8 +1218,12 @@ async fn eko_sifirla(
         "kullan",
         "hediye_et",
         "envanter",
-        "suc",
-        "dilen",
+        "uret",
+        "piyango",
+        "gorevler",
+        "prestij",
+        "meslek",
+        "isletme",
         "super::stocks::borsa"
     ),
     subcommand_required,

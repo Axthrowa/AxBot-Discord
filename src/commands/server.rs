@@ -110,7 +110,7 @@ async fn sayac_ekle(
     #[description = "Para (sadece 'Kripto para fiyatı' için; ör. bitcoin, ethereum, dogecoin)"]
     #[max_length = 50]
     para: Option<String>,
-    #[description = "Bluesky adı (ad.bsky.social) ya da subreddit (r/rust); yalnız o türler için"]
+    #[description = "Bluesky adı, subreddit (r/rust), Steam oyun numarası/bağlantısı ya da oyun adı; yalnız o türler için"]
     #[max_length = 100]
     hesap: Option<String>,
     #[description = "Kanalın oluşturulacağı kategori"]
@@ -125,7 +125,7 @@ async fn sayac_ekle(
     if kind == StatKind::RoleMembers && rol.is_none() {
         return reply_private(ctx, "👥 'Roldeki üyeler' için `rol` seçmelisin.").await;
     }
-    if matches!(kind, StatKind::Online | StatKind::RecordOnline) && !statchannels::presence_intent() {
+    if matches!(kind, StatKind::Online | StatKind::RecordOnline | StatKind::Playing) && !statchannels::presence_intent() {
         return reply_private(
             ctx,
             "🟢 Çevrimiçi sayaçları için botun **Presence Intent** izni açık olmalı:\n\
@@ -139,6 +139,8 @@ async fn sayac_ekle(
         let hint = match kind {
             StatKind::Crypto => "💰 'Kripto para fiyatı' için `para` yaz (CoinGecko adıyla: `bitcoin`, `ethereum`, `dogecoin`…).",
             StatKind::Bluesky => "🦋 'Bluesky takipçileri' için `hesap` seçeneğine Bluesky adını yaz (ör. `ad.bsky.social`).",
+            StatKind::SteamPlayers => "🎮 Steam sayacı için `hesap` seçeneğine oyunun mağaza bağlantısını ya da numarasını yaz (ör. `730`).",
+            StatKind::Playing => "🎮 'Oyunu oynayan üyeler' için `hesap` seçeneğine oyun adını yaz (ör. `Minecraft`).",
             _ => "👽 'Reddit üyeleri' için `hesap` seçeneğine subreddit adını yaz (ör. `r/rust`).",
         };
         return reply_private(ctx, hint).await;
@@ -150,7 +152,7 @@ async fn sayac_ekle(
     let goal = if kind == StatKind::Goal { goal } else { None };
     let role = if kind == StatKind::RoleMembers { rol.map(|r| r.id) } else { None };
     let price = match source.as_deref() {
-        Some(source) if kind.is_external() => match statchannels::external_value(&data.http_client, kind, source).await {
+        Some(source) if kind.is_external() => match statchannels::source_value(&ctx.serenity_context().cache, &data.http_client, guild_id, kind, source).await {
             Ok(price) => Some((source, price)),
             Err(_) => return reply_private(ctx, "❌ Bulunamadı ya da servise ulaşılamadı. Adı kontrol edip yeniden dene.").await,
         },

@@ -65,6 +65,8 @@ pub struct Executor {
     pub http: Arc<Http>,
     pub modlog: Arc<ModLog>,
     pub bot_id: UserId,
+    pub leveling: Arc<crate::leveling::Leveling>,
+    pub redis: redis::aio::ConnectionManager,
 }
 
 impl Scheduler {
@@ -226,7 +228,10 @@ impl Scheduler {
 
 async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> {
     match task {
-        Task::GiveawayEnd { giveaway_id } => crate::giveaway::end(&ex.http, db, *giveaway_id).await,
+        Task::GiveawayEnd { giveaway_id } => {
+            let payout = crate::giveaway::Payout { leveling: &ex.leveling, redis: &ex.redis };
+            crate::giveaway::end(&ex.http, db, &payout, *giveaway_id).await
+        }
         Task::Reminder {
             user_id,
             channel_id,
