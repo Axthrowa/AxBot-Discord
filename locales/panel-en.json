@@ -1721,5 +1721,16 @@
  "Doluysa bilet açılmadan önce tek pencerelik form çıkar; cevaplar biletin ilk mesajına, dosyalar ona ek olarak düşer. En fazla 5 soru. Öneksiz satır yazılı cevap (45 karakter),": "If filled, a single-window form appears before the ticket opens; answers go to the ticket's first message and files are attached as a reply. At most 5 questions. A line without a prefix is a written answer (45 characters),",
  "onay kutusu,": "checkbox,",
  "dosya. Boş bırakırsan form yok.": "file. Leave empty for no form.",
- "Sorunu kısaca anlat\n[seç] Hangi platform? | PC | Mobil\n[dosya] Ekran görüntüsü": "Briefly describe your problem\n[seç] Which platform? | PC | Mobile\n[dosya] Screenshot"
+ "Sorunu kısaca anlat\n[seç] Hangi platform? | PC | Mobil\n[dosya] Ekran görüntüsü": "Briefly describe your problem\n[seç] Which platform? | PC | Mobile\n[dosya] Screenshot",
+ "Sihirbazı çalıştır": "Run the wizard",
+ "Yönetici araçları": "Admin tools",
+ "Yenilikler": "What's new",
+ "Kaydet ve yayınla": "Save and publish",
+ "Herkesi sıfırla": "Reset everyone",
+ "XP'yi ayarla": "Set XP",
+ "Afişi kaydet": "Save banner",
+ "Afişi kaldır": "Remove banner",
+ "Düğmeyi kaldır": "Remove button",
+ "Sunucuya katıl": "Join the server",
+ "Discord'da katıl": "Join on Discord"
 }
