@@ -214,6 +214,32 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         checkbox("public_leaderboard", settings.public_leaderboard, "Sıralama sayfası herkese açık olsun (bağlantıyı bilen giriş yapmadan görür)")
             + &public_link,
     ));
+
+    // Sunucunun varsayılan rütbe kartı ve seviye atlama kartı.
+    let mut fonts = String::from("<select name=\"card_font\">");
+    for (key, label) in crate::cards::FONTS {
+        let on = settings.card_font.as_deref().unwrap_or("noto") == *key;
+        let _ = write!(fonts, "<option value=\"{key}\"{}>{label}</option>", if on { " selected" } else { "" });
+    }
+    fonts.push_str("</select>");
+    tabs.add("Kartlar", &section(
+        "Sunucu rütbe kartı",
+        "<p class=\"note\">Kendi kartını <code>/kartım</code> ile ayarlamamış üyeler bu görünümü alır. Öncelik: üye → sunucu → bot.</p>".to_owned()
+            + &field("Vurgu rengi", &format!("<input type=\"color\" name=\"card_accent\" value=\"{}\">", escape(settings.card_accent.as_deref().unwrap_or("#5865F2"))), "")
+            + &field(
+                "Arka plan resmi",
+                &format!("<input type=\"url\" name=\"card_background\" maxlength=\"{}\" placeholder=\"https://…\" value=\"{}\">", crate::rankcard::MAX_URL_LEN, escape(settings.card_background.as_deref().unwrap_or_default())),
+                "Boşsa vurgu renginde ışıklı zemin. Resim koyulaştırılır ki yazılar okunsun.",
+            )
+            + &field("Yazı tipi", &fonts, "")
+            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=rutbe\" alt=\"Rütbe kartı önizlemesi\" loading=\"lazy\">")
+            + "<p class=\"note\">Önizleme kayıtlı ayarlarla çizilir; değiştirince önce kaydet.</p>",
+    ));
+    tabs.add("Kartlar", &section(
+        "Seviye atlama kartı",
+        checkbox("levelup_card", settings.levelup_card, "Seviye atlama duyurusuna resimli kart ekle (avatar, eski → yeni seviye, kazanılan rol)")
+            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=seviye-atladi\" alt=\"Seviye atlama kartı önizlemesi\" loading=\"lazy\">"),
+    ));
     Ok((tabs.render(), settings.enabled))
 }
 
@@ -267,6 +293,21 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         voice_ignore_afk: input.checked("voice_ignore_afk"),
         // Sıralama sayfasındaki yönetici araçlarından ayarlanır.
         join_invite: current.join_invite.clone(),
+        card_accent: match input.raw("card_accent") {
+            "" | "#5865F2" | "#5865f2" => None,
+            raw => Some(crate::cards::parse_hex(raw).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")?),
+        },
+        card_background: match input.raw("card_background").trim() {
+            "" => None,
+            url if url.starts_with("https://") && url.len() <= crate::rankcard::MAX_URL_LEN && !url.contains(char::is_whitespace) => Some(url.to_owned()),
+            _ => return Err("adres"),
+        },
+        card_font: match input.raw("card_font") {
+            "" | "noto" => None,
+            key if crate::cards::FONTS.iter().any(|(k, _)| *k == key) => Some(key.to_owned()),
+            _ => return Err("hata"),
+        },
+        levelup_card: input.checked("levelup_card"),
     };
 
     let mut channel_items = input.options.channels.clone();
