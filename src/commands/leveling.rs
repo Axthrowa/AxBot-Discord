@@ -29,8 +29,8 @@ pub async fn seviye(
 
     // Önce resimli rütbe kartı denenir; çizilemezse eski yazılı görünüme dönülür.
     let prepared = super::quick_or_defer(ctx, async {
-        // Üyenin kendi kart ayarı (renk, arka plan, yazı tipi); okunamazsa varsayılan.
-        let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
+        // Üyenin kendi kart ayarı, yoksa sunucunun varsayılanı (renk, arka plan, yazı tipi).
+        let style = crate::rankcard::style_for(&data.db, &data.settings, guild_id, user.id).await;
         let card = crate::cards::RankCard {
             name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
             level: progress.level,
@@ -38,11 +38,11 @@ pub async fn seviye(
             current: progress.current,
             needed: progress.needed,
             total: rank.total_xp,
-            accent: personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]),
-            font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
+            accent: style.accent,
+            font: style.font.clone(),
         };
         let backdrop = async {
-            match personal.background.as_deref() {
+            match style.background.as_deref() {
                 Some(url) => crate::cards::fetch_image(url).await,
                 None => None,
             }

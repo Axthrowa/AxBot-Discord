@@ -714,9 +714,18 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
         text.push_str(&format!(" Yeni rol: {roles}"));
     }
     // Şablon yönetici tarafından yazılır; yine de sadece seviye atlayan kişi etiketlenir.
-    let message = serenity::CreateMessage::new()
+    let mut message = serenity::CreateMessage::new()
         .content(text)
         .allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![msg.author.id]));
+    if settings.levelup_card {
+        let role = ctx.cache.guild(guild_id).and_then(|g| {
+            let names: Vec<String> = granted.iter().filter_map(|r| g.roles.get(r).map(|r| r.name.clone())).collect();
+            (!names.is_empty()).then(|| names.join(", "))
+        });
+        if let Some(jpeg) = levelup_card(data, guild_id, &msg.author, old, new, role).await {
+            message = message.add_file(serenity::CreateAttachment::bytes(jpeg, "seviye-atladi.jpg"));
+        }
+    }
     let sent = match settings.announce {
         Announce::Dm => msg.author.direct_message(ctx, message).await.map(|_| ()),
         Announce::Channel => {
@@ -728,6 +737,32 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     if let Err(e) = sent {
         debug!(channel = %msg.channel_id, error = %e, "Seviye duyurusu gönderilemedi");
     }
+}
+
+/// Seviye atlama kartı (üyenin / sunucunun kart görünümüyle); çizilemezse `None` ve duyuru kartsız gider.
+pub async fn levelup_card(data: &Data, guild_id: serenity::GuildId, user: &serenity::User, old: u32, new: u32, role: Option<String>) -> Option<Vec<u8>> {
+    let style = crate::rankcard::style_for(&data.db, &data.settings, guild_id, user.id).await;
+    let total = data.leveling.rank(&data.db, &data.redis, guild_id, user.id).await.map_or(0, |r| r.total_xp);
+    let progress = crate::leveling::formula::progress(total);
+    let card = crate::cards::LevelUpCard {
+        name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
+        old,
+        new,
+        role,
+        current: progress.current,
+        needed: progress.needed,
+        accent: style.accent,
+        font: style.font,
+    };
+    let backdrop = async {
+        match style.background.as_deref() {
+            Some(url) => crate::cards::fetch_image(url).await,
+            None => None,
+        }
+    };
+    let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(user), backdrop);
+    let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
+    tokio::task::spawn_blocking(move || crate::cards::render_levelup(&card, avatar.as_ref(), backdrop.as_ref())).await.ok()?.ok()
 }
 
 /// Müzik kartının sahibi çalar (yardımcı botun kartı yardımcıyı yönetir).

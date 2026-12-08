@@ -1,7 +1,7 @@
 //! Panel: "Hoş geldin & Veda" (mesajlar, resimli kart, özelden karşılama, roller) ve "Doğrulama"
 //! eklentilerinin formları, ayrıca karşılama kartı önizlemesi.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use poise::serenity_prelude::GuildId;
@@ -259,7 +259,14 @@ pub async fn verify_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
 }
 
 /// Kayıtlı ayarlarla, panele giren kişinin profiliyle çizilmiş karşılama kartı (JPEG).
-pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>) -> Response {
+#[derive(serde::Deserialize)]
+pub struct CardKind {
+    tur: Option<String>,
+}
+
+/// Kayıtlı ayarlarla, panele giren kişinin profiliyle çizilmiş kart (JPEG): karşılama (varsayılan), `tur=rutbe`
+/// (sunucunun varsayılan rütbe kartı) ya da `tur=seviye-atladi`.
+pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>, Query(kind): Query<CardKind>) -> Response {
     let Some(session) = auth::session(&state, &headers).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -272,6 +279,15 @@ pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Pat
     let Some((name, members)) = state.cache.guild(guild_id).map(|g| (g.name.clone(), g.member_count)) else {
         return forbidden();
     };
+    if let Some(kind) = kind.tur.as_deref().filter(|k| *k == "rutbe" || *k == "seviye-atladi") {
+        let Ok(user) = state.http.get_user(session.user).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        return match rank_preview(&state, guild_id, &user, kind == "rutbe").await {
+            Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     let (Ok(settings), Ok(user)) = (
         state.settings.get::<WelcomeSettings>(&state.db, guild_id).await,
         state.http.get_user(session.user).await,
@@ -282,6 +298,29 @@ pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Pat
         Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Sunucunun varsayılan kart görünümüyle (üyenin kendi ayarı yok sayılır) örnek rütbe / seviye atlama kartı.
+async fn rank_preview(state: &WebState, guild_id: GuildId, user: &poise::serenity_prelude::User, rank: bool) -> Option<Vec<u8>> {
+    let server = state.settings.get::<crate::leveling::settings::LevelSettings>(&state.db, guild_id).await.ok()?;
+    let style = crate::rankcard::style(&crate::rankcard::Personal::default(), &server);
+    let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
+    let backdrop = async {
+        match style.background.as_deref() {
+            Some(url) => crate::cards::fetch_image(url).await,
+            None => None,
+        }
+    };
+    let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(user), backdrop);
+    let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
+    let drawn = if rank {
+        let card = crate::cards::RankCard { name, level: 12, rank: Some(3), current: 429, needed: 1337, total: 15_000, accent: style.accent, font: style.font };
+        tokio::task::spawn_blocking(move || crate::cards::render_rank(&card, avatar.as_ref(), backdrop.as_ref())).await
+    } else {
+        let card = crate::cards::LevelUpCard { name, old: 11, new: 12, role: Some("Aktif Üye".to_owned()), current: 40, needed: 1400, accent: style.accent, font: style.font };
+        tokio::task::spawn_blocking(move || crate::cards::render_levelup(&card, avatar.as_ref(), backdrop.as_ref())).await
+    };
+    drawn.ok()?.ok()
 }
 
 #[cfg(test)]
