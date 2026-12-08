@@ -87,6 +87,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         planning::yedek(),
         context::cevir_mesaj(),
         context::bildir(),
+        context::resim_kara_liste(),
         context::ozetle(),
         context::cevap_taslagi(),
         context::starboard_ekle(),

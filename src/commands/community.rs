@@ -377,7 +377,8 @@ async fn koruma_kilit(
         LockChoice::Lock => {
             ctx.defer().await?;
             let reason = sebep.unwrap_or_else(|| "Sunucu kilidi".to_owned());
-            let (done, skipped, failed) = crate::lockdown::lock_all(serenity_ctx, &data.redis, guild_id, &reason).await?;
+            let exempt = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await.map(|s| s.lockdown_exempt.clone()).unwrap_or_default();
+            let (done, skipped, failed) = crate::lockdown::lock_all(serenity_ctx, &data.redis, guild_id, &reason, &exempt).await?;
             let mut text = format!("🔒 **Sunucu kilitlendi** — {done} kanalda üyeler artık yazamıyor.
 > {reason}");
             if skipped > 0 {

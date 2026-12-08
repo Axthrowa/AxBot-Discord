@@ -59,11 +59,15 @@ pub enum Rule {
     Spam,
     Phishing,
     FlaggedMedia,
+    CrossChannel,
+    Attachments,
+    Regex,
+    BlockedImages,
 }
 
 impl Rule {
     /// `(kural, form anahtarı, ad, açıklama)` — paneldeki sırayla.
-    pub const ALL: [(Self, &'static str, &'static str, &'static str); 12] = [
+    pub const ALL: [(Self, &'static str, &'static str, &'static str); 16] = [
         (
             Self::Phishing,
             "phishing",
@@ -86,6 +90,10 @@ impl Rule {
         (Self::Mentions, "mentions", "Aşırı bahsetme", "Tek mesajda çok fazla @etiket."),
         (Self::Zalgo, "zalgo", "Zalgo", "Üst üste binmiş işaretlerle bozulmuş (z̷a̷l̷g̷o̷) yazı."),
         (Self::Spam, "spam", "Spam koruması", "Kısa sürede çok fazla mesaj."),
+        (Self::CrossChannel, "cross_channel", "Kanallar arası spam", "Aynı mesajın kısa sürede birden çok kanala gönderilmesi (ele geçirilmiş hesapların tipik davranışı)."),
+        (Self::Attachments, "attachments", "Aşırı ek", "Tek mesajda çok fazla dosya / resim."),
+        (Self::Regex, "regex", "Özel kalıplar (regex)", "Aşağıya yazdığın düzenli ifadelerden biriyle eşleşen mesajlar."),
+        (Self::BlockedImages, "blocked_images", "Kara listedeki resimler", "Yetkililerin sağ tık → \"Resmi kara listeye al\" ile işaretlediği resimlerin yeniden yüklenmesi."),
     ];
 
     /// Eski ayar tablosunda (`automod_settings`) açma/kapama anahtarı olan kurallar.
@@ -109,6 +117,10 @@ pub struct RuleActions {
     pub spam: RuleAction,
     pub phishing: RuleAction,
     pub flagged_media: RuleAction,
+    pub cross_channel: RuleAction,
+    pub attachments: RuleAction,
+    pub regex: RuleAction,
+    pub blocked_images: RuleAction,
 }
 
 impl RuleActions {
@@ -126,6 +138,10 @@ impl RuleActions {
             Rule::Spam => self.spam,
             Rule::Phishing => self.phishing,
             Rule::FlaggedMedia => self.flagged_media,
+            Rule::CrossChannel => self.cross_channel,
+            Rule::Attachments => self.attachments,
+            Rule::Regex => self.regex,
+            Rule::BlockedImages => self.blocked_images,
         }
     }
 
@@ -143,6 +159,10 @@ impl RuleActions {
             Rule::Spam => &mut self.spam,
             Rule::Phishing => &mut self.phishing,
             Rule::FlaggedMedia => &mut self.flagged_media,
+            Rule::CrossChannel => &mut self.cross_channel,
+            Rule::Attachments => &mut self.attachments,
+            Rule::Regex => &mut self.regex,
+            Rule::BlockedImages => &mut self.blocked_images,
         };
         *slot = action;
     }
@@ -291,7 +311,69 @@ pub struct ModSettings {
     pub phishing_timeout_mins: u32,
     /// Kendine zarar içerikli işaretli medyada üyeye destek kaynaklarını içeren nazik bir DM gönder.
     pub self_harm_dm: bool,
+
+    // --- G9
+    /// Tuzak kanallar: buraya yazan (yetkili olmayan) üyeye `honeypot_action` uygulanır.
+    pub honeypot_channels: Vec<u64>,
+    pub honeypot_action: HoneypotAction,
+    /// Aynı metin `cross_channel_limit` farklı kanala `cross_channel_secs` içinde gönderilirse ihlal.
+    pub cross_channel_limit: u16,
+    pub cross_channel_secs: u16,
+    /// Tek mesajdaki en fazla ek sayısı.
+    pub attachment_limit: u16,
+    /// Özel süzgeç kalıpları (Rust regex; büyük/küçük harf duyarsız).
+    pub regex_patterns: Vec<String>,
+    /// Kelime içinde de aranan yasaklı parçalar ("kelime içi" liste; tam kelime listesi `automod_words`).
+    pub substring_words: Vec<String>,
+    /// Kara listedeki resimler.
+    pub blocked_images: Vec<BlockedImage>,
+    /// Önemi "yüksek" bildirimde etiketlenecek yetkili rolü.
+    pub report_role: Option<u64>,
+    /// Acil kilitte dokunulmayacak kanallar.
+    pub lockdown_exempt: Vec<u64>,
 }
+
+/// Tuzak kanala yazana yapılacak iş.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoneypotAction {
+    #[default]
+    Kick,
+    Ban,
+    Quarantine,
+    /// Yalnız mesajı sil ve kaydet.
+    Delete,
+}
+
+impl HoneypotAction {
+    pub const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Kick, "kick", "Sunucudan at"),
+        (Self::Ban, "ban", "Yasakla (son 1 saatin mesajları silinir)"),
+        (Self::Quarantine, "quarantine", "Karantinaya al"),
+        (Self::Delete, "delete", "Yalnız mesajı sil"),
+    ];
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, c, _)| *c == code).map(|(a, _, _)| *a)
+    }
+
+    pub fn code(self) -> &'static str {
+        Self::ALL.iter().find(|(a, _, _)| *a == self).map_or("kick", |(_, c, _)| c)
+    }
+}
+
+/// Kara listedeki bir resim: önce boyut + içerik türüyle elenir, yalnız eşleşmede indirilip özet karşılaştırılır.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedImage {
+    pub size: u32,
+    pub content_type: String,
+    /// SHA-256 (onaltılık).
+    pub hash: String,
+    pub name: String,
+}
+
+pub const MAX_BLOCKED_IMAGES: usize = 100;
+pub const MAX_REGEX_PATTERNS: usize = 20;
 
 impl Default for ModSettings {
     fn default() -> Self {
@@ -316,6 +398,16 @@ impl Default for ModSettings {
             reason_shortcuts: Vec::new(),
             phishing_timeout_mins: 60,
             self_harm_dm: false,
+            honeypot_channels: Vec::new(),
+            honeypot_action: HoneypotAction::Kick,
+            cross_channel_limit: 3,
+            cross_channel_secs: 30,
+            attachment_limit: 5,
+            regex_patterns: Vec::new(),
+            substring_words: Vec::new(),
+            blocked_images: Vec::new(),
+            report_role: None,
+            lockdown_exempt: Vec::new(),
         }
     }
 }

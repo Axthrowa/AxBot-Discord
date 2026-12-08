@@ -1,0 +1,274 @@
+//! G9 moderasyon kuralları: tuzak kanal, kanallar arası spam, ek sınırı, özel regex kalıpları,
+//! kelime içi yasaklı parçalar ve resim kara listesi.
+
+use std::collections::VecDeque;
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use poise::serenity_prelude::{self as serenity, Attachment, ChannelId, GuildId, Mentionable, UserId};
+use regex::{RegexSet, RegexSetBuilder};
+use sha2::{Digest as _, Sha256};
+use tracing::{debug, info, warn};
+
+use super::rules::{BlockedImage, HoneypotAction, ModSettings};
+use super::Candidate;
+use crate::data::Data;
+
+/// Üye başına tutulan son mesaj özetleri (kanallar arası spam için).
+const RECENT_PER_MEMBER: usize = 5;
+/// İndirilip özeti alınacak en büyük resim.
+pub const MAX_IMAGE_BYTES: u32 = 8 * 1024 * 1024;
+/// Özel regex kalıbının derlenmiş en büyük boyutu (aşırı büyük / yavaş kalıpları reddeder).
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+type Recent = VecDeque<(u64, ChannelId, Instant)>;
+static RECENT: LazyLock<DashMap<(GuildId, UserId), Recent>> = LazyLock::new(DashMap::new);
+/// Sunucu başına derlenmiş kalıplar: (kalıpların özeti, derleme sonucu).
+type Compiled = (u64, Option<Arc<RegexSet>>);
+static REGEXES: LazyLock<DashMap<GuildId, Compiled>> = LazyLock::new(DashMap::new);
+
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    super::filter::normalize(text.trim()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Aynı metin son `secs` saniyede en az `limit` farklı kanala gönderildi mi? (Bu mesaj da kaydedilir.)
+pub fn cross_channel(guild: GuildId, user: UserId, channel: ChannelId, content: &str, limit: u16, secs: u16) -> bool {
+    if content.trim().chars().count() < 4 {
+        return false;
+    }
+    if RECENT.len() > 20_000 {
+        RECENT.retain(|_, list| list.back().is_some_and(|(_, _, at)| at.elapsed() < Duration::from_secs(300)));
+    }
+    let hash = text_hash(content);
+    let window = Duration::from_secs(u64::from(secs.max(1)));
+    let mut list = RECENT.entry((guild, user)).or_default();
+    list.retain(|(_, _, at)| at.elapsed() < window);
+    list.push_back((hash, channel, Instant::now()));
+    while list.len() > RECENT_PER_MEMBER {
+        list.pop_front();
+    }
+    let mut channels: Vec<ChannelId> = list.iter().filter(|(h, _, _)| *h == hash).map(|(_, c, _)| *c).collect();
+    channels.sort_unstable();
+    channels.dedup();
+    channels.len() >= usize::from(limit.max(2))
+}
+
+/// Kalıpları derler; geçersiz ya da çok büyük kalıp hatadır (panel kaydederken de kullanır).
+pub fn compile(patterns: &[String]) -> Result<Option<RegexSet>, regex::Error> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    RegexSetBuilder::new(patterns).case_insensitive(true).size_limit(REGEX_SIZE_LIMIT).dfa_size_limit(REGEX_SIZE_LIMIT).build().map(Some)
+}
+
+/// Mesaj özel kalıplardan biriyle eşleşiyor mu? Derleme sunucu başına önbellekte tutulur.
+pub fn regex_hit(guild: GuildId, patterns: &[String], content: &str) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patterns.hash(&mut hasher);
+    let key = hasher.finish();
+    let cached = REGEXES.get(&guild).filter(|entry| entry.0 == key).map(|entry| entry.1.clone());
+    let set = match cached {
+        Some(set) => set,
+        None => {
+            let set = match compile(patterns) {
+                Ok(set) => set.map(Arc::new),
+                Err(e) => {
+                    warn!(guild = %guild, error = %e, "Özel regex kalıpları derlenemedi");
+                    None
+                }
+            };
+            REGEXES.insert(guild, (key, set.clone()));
+            set
+        }
+    };
+    set.is_some_and(|set| set.is_match(content))
+}
+
+/// Kelime içinde de aranan yasaklı parçalar (küçük harf, Türkçe ve leet düzeltmeli).
+pub fn substring_hit(words: &[String], content: &str) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let text = super::filter::normalize(content);
+    words.iter().map(|w| super::filter::normalize(w.trim())).any(|w| !w.is_empty() && text.contains(&w))
+}
+
+/// Tek mesajda sınırdan çok ek var mı?
+pub fn too_many_attachments(attachments: &[Attachment], limit: u16) -> bool {
+    limit > 0 && attachments.len() > usize::from(limit)
+}
+
+async fn sha256_of(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+    let response = client.get(url).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|len| len > u64::from(MAX_IMAGE_BYTES)) {
+        anyhow::bail!("resim çok büyük");
+    }
+    let bytes = response.bytes().await?;
+    if bytes.len() > MAX_IMAGE_BYTES as usize {
+        anyhow::bail!("resim çok büyük");
+    }
+    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_image(attachment: &Attachment) -> bool {
+    attachment.content_type.as_deref().is_some_and(|t| t.starts_with("image/"))
+}
+
+/// Kara liste kaydı için ekin özeti.
+pub async fn image_entry(client: &reqwest::Client, attachment: &Attachment) -> anyhow::Result<BlockedImage> {
+    if !is_image(attachment) {
+        anyhow::bail!("ek resim değil");
+    }
+    if attachment.size > MAX_IMAGE_BYTES {
+        anyhow::bail!("resim çok büyük");
+    }
+    Ok(BlockedImage {
+        size: attachment.size,
+        content_type: attachment.content_type.clone().unwrap_or_default(),
+        hash: sha256_of(client, &attachment.url).await?,
+        name: attachment.filename.chars().take(80).collect(),
+    })
+}
+
+/// Eklerden biri kara listede mi? Önce boyut + içerik türüyle elenir; yalnız eşleşen ek indirilir.
+pub async fn blocked_image(client: &reqwest::Client, list: &[BlockedImage], attachments: &[Attachment]) -> bool {
+    for attachment in attachments.iter().filter(|a| is_image(a)) {
+        let kind = attachment.content_type.as_deref().unwrap_or_default();
+        if !list.iter().any(|b| b.size == attachment.size && b.content_type == kind) {
+            continue;
+        }
+        match sha256_of(client, &attachment.url).await {
+            Ok(hash) if list.iter().any(|b| b.hash == hash) => return true,
+            Ok(_) => {}
+            Err(e) => debug!(error = %e, "Kara liste için resim indirilemedi"),
+        }
+    }
+    false
+}
+
+/// Tuzak kanala yazan üye: mesaj silinir, ayarlanan ceza uygulanır, vaka kaydı ve log tutulur.
+/// Kanal tuzak değilse `false`.
+pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings) -> bool {
+    if msg.is_edit || !settings.honeypot_channels.contains(&msg.channel_id.get()) {
+        return false;
+    }
+    let (guild_id, user) = (msg.guild_id, msg.author.id);
+    let reason = "Tuzak kanala yazdı (ele geçirilmiş hesap ya da bot şüphesi)";
+    if let Err(e) = ctx.http.delete_message(msg.channel_id, msg.message_id, Some(reason)).await {
+        debug!(guild = %guild_id, error = %e, "Tuzak kanal mesajı silinemedi");
+    }
+    let action = settings.honeypot_action;
+    let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    if action != HoneypotAction::Delete {
+        let dm = format!(
+            "🪤 **{guild_name}** sunucusunda yalnız botları yakalamak için açılmış bir kanala yazdın; bu yüzden {}. \
+             Hesabın ele geçirildiyse şifreni değiştir ve iki adımlı doğrulamayı aç.",
+            match action {
+                HoneypotAction::Ban => "sunucudan yasaklandın",
+                HoneypotAction::Quarantine => "karantinaya alındın",
+                _ => "sunucudan çıkarıldın",
+            }
+        );
+        if let Err(e) = msg.author.direct_message(ctx, serenity::CreateMessage::new().content(dm)).await {
+            debug!(user = %user, error = %e, "Tuzak kanal DM'i gönderilemedi");
+        }
+    }
+    let applied = match action {
+        HoneypotAction::Kick => guild_id.kick_with_reason(&ctx.http, user, reason).await.map(|()| Some(crate::moderation::ModAction::Kick)).map_err(anyhow::Error::from),
+        HoneypotAction::Ban => guild_id.ban_with_reason(&ctx.http, user, 1, reason).await.map(|()| Some(crate::moderation::ModAction::Ban)).map_err(anyhow::Error::from),
+        HoneypotAction::Quarantine => quarantine(ctx, data, guild_id, user, settings, reason).await,
+        HoneypotAction::Delete => Ok(None),
+    };
+    let case = match applied {
+        Ok(case) => case,
+        Err(e) => {
+            warn!(guild = %guild_id, user = %user, error = %e, "Tuzak kanal cezası uygulanamadı");
+            None
+        }
+    };
+    if let Some(case) = case {
+        let bot = ctx.cache.current_user().id;
+        if let Err(e) = crate::moderation::record_case(&data.db, guild_id, case, user, bot, Some(reason), None).await {
+            warn!(guild = %guild_id, error = ?e, "Tuzak kanal vakası kaydedilemedi");
+        }
+    }
+    info!(guild = %guild_id, user = %user, action = action.code(), "Tuzak kanal tetiklendi");
+    data.modlog
+        .automod(
+            &ctx.http,
+            &data.db,
+            guild_id,
+            crate::modlog::AutoModLog { channel_id: msg.channel_id, author: msg.author, reason: "tuzak kanal", content: msg.content, deleted: true },
+        )
+        .await;
+    crate::eventlog::alert(ctx, data, guild_id, "🪤 Tuzak kanal", format!("{} {} kanalına yazdı; uygulanan: **{}**.", user.mention(), msg.channel_id.mention(), HoneypotAction::ALL.iter().find(|(a, ..)| *a == action).map_or("", |(_, _, l)| l))).await;
+    true
+}
+
+async fn quarantine(
+    ctx: &serenity::Context,
+    data: &Data,
+    guild_id: GuildId,
+    user: UserId,
+    settings: &ModSettings,
+    reason: &str,
+) -> anyhow::Result<Option<crate::moderation::ModAction>> {
+    let Some(role) = settings.quarantine_role.filter(|r| *r != 0).map(serenity::RoleId::new) else {
+        // Karantina rolü seçilmemişse üye atılır (tuzak boşa çıkmasın).
+        guild_id.kick_with_reason(&ctx.http, user, reason).await?;
+        return Ok(Some(crate::moderation::ModAction::Kick));
+    };
+    let member = guild_id.member(ctx, user).await?;
+    match crate::quarantine::apply(&ctx.cache, &ctx.http, &data.db, guild_id, &member, role, reason).await {
+        Ok(true) => Ok(Some(crate::moderation::ModAction::Quarantine)),
+        Ok(false) => Ok(None),
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Tuzak kanal karantinası başarısız");
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_channel_needs_distinct_channels() {
+        let (g, u) = (GuildId::new(77), UserId::new(1));
+        assert!(!cross_channel(g, u, ChannelId::new(1), "ücretsiz nitro burada", 3, 30));
+        assert!(!cross_channel(g, u, ChannelId::new(1), "ücretsiz nitro burada", 3, 30));
+        assert!(!cross_channel(g, u, ChannelId::new(2), "Ücretsiz NITRO burada", 3, 30));
+        assert!(cross_channel(g, u, ChannelId::new(3), "ücretsiz nitro burada", 3, 30));
+        // Kısa mesajlar (selam, gg) sayılmaz.
+        let other = UserId::new(2);
+        for c in 1..=4 {
+            assert!(!cross_channel(g, other, ChannelId::new(c), "gg", 2, 30));
+        }
+    }
+
+    #[test]
+    fn regex_and_substring_filters() {
+        let g = GuildId::new(78);
+        let patterns = vec![r"free\s*nitro".to_owned(), r"\bsteam(community)?\.ru\b".to_owned()];
+        assert!(regex_hit(g, &patterns, "FREE   Nitro here"));
+        assert!(regex_hit(g, &patterns, "git steamcommunity.ru"));
+        assert!(!regex_hit(g, &patterns, "nitro boost aldım"));
+        assert!(compile(&["(".to_owned()]).is_err());
+        assert!(compile(&[]).is_ok_and(|s| s.is_none()));
+        // Bozuk kalıp kaydedilmiş olsa bile mesaj işlenir, kimse cezalandırılmaz.
+        assert!(!regex_hit(GuildId::new(79), &["(".to_owned()], "("));
+
+        let words = vec!["salak".to_owned()];
+        assert!(substring_hit(&words, "tamamen SALAKça bir fikir"));
+        assert!(!substring_hit(&words, "salata"));
+        assert!(!substring_hit(&[], "salak"));
+    }
+}
