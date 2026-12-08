@@ -211,7 +211,13 @@ pub async fn handle_button(
                 .fetch_one(db)
                 .await?;
             if let (true, Some(guild)) = (joined, interaction.guild_id) {
-                crate::achievements::bump(ctx, data, guild, &interaction.user, crate::achievements::Kind::Giveaways, 1, Some(interaction.channel_id)).await;
+                // Çekiliş başına bir kez sayılır: ayrılıp yeniden katılarak başarım sayacı şişirilemez.
+                let mut conn = data.redis.clone();
+                let first: Option<String> =
+                    redis::cmd("SET").arg(format!("ach:cekilis:{id}:{user}")).arg(1).arg("NX").arg("EX").arg(60 * 86_400).query_async(&mut conn).await.unwrap_or(None);
+                if first.is_some() {
+                    crate::achievements::bump(ctx, data, guild, &interaction.user, crate::achievements::Kind::Giveaways, 1, Some(interaction.channel_id)).await;
+                }
             }
             if joined && weight > 1 {
                 format!("🎉 Çekilişe katıldın — ek şans rolün sayesinde **{weight} kat** şanslısın! Toplam katılımcı: **{count}**")
