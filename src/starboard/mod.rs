@@ -55,6 +55,9 @@ pub struct Board {
     /// Standart (Unicode) emoji.
     pub emoji: String,
     pub threshold: u32,
+    /// Galeri: yalnız resim içeren mesajlar panoya düşer.
+    #[serde(default)]
+    pub images_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +222,11 @@ async fn sync_star_board(
     Ok(())
 }
 
+fn has_image(message: &Message) -> bool {
+    message.attachments.iter().any(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/")))
+        || message.embeds.iter().any(|e| e.image.is_some() || e.thumbnail.is_some())
+}
+
 async fn sync_extra_board(
     ctx: &serenity::Context,
     db: &PgPool,
@@ -226,6 +234,9 @@ async fn sync_extra_board(
     board: &Board,
     message: &Message,
 ) -> anyhow::Result<()> {
+    if board.images_only && !has_image(message) {
+        return Ok(());
+    }
     let target = ChannelId::new(board.channel);
     let count = count_reactors(ctx, message, &board.emoji).await?;
     let existing: Option<i64> = sqlx::query_scalar(
@@ -437,6 +448,7 @@ mod tests {
             channel: 123456789,
             emoji: "🔥".to_owned(),
             threshold: 5,
+            images_only: true,
         };
         let json = serde_json::to_string(&board)?;
         let parsed: Board = serde_json::from_str(&json)?;

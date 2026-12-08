@@ -171,6 +171,7 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
                 "",
             )
             + &checkbox("qotd_thread", settings.qotd_thread, "Her soruya tartışma alt başlığı aç")
+            + "<p class=\"note\">Saate göre cevap: otomatik cevap ve özel komutlarda <code>{saat}</code> ve <code>{gün}</code> kullanılabilir,                ör. <code>{eğer:{saat}&lt;12|Günaydın ☀️ https://…/sabah.gif|İyi akşamlar 🌙}</code>.</p>"
             + &field(
                 "Kendi soruların",
                 &format!("<textarea name=\"qotd_questions\" rows=\"5\" placeholder=\"Satır başına bir soru\">{}</textarea>", escape(&settings.qotd_questions.join("\n"))),
@@ -184,7 +185,9 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
                 "Haftanın üyesi rolü",
                 &Options::select("weekly_role", &options.roles, "@ ", settings.weekly_role, "— Yok —"),
                 "Haftanın XP birincisine verilir, bir sonraki hafta yeni birinciye geçer. Ödüller sekmesindeki sezon kanalı seçili olmalı.",
-            ),
+            )
+            + &checkbox("recap_ai", settings.recap_ai, "Özete yapay zekâ yorumu ekle (modele yalnız sayılar gider)")
+            + &checkbox("thanks_rep", settings.thanks_rep, "Teşekkür puanı: \"teşekkürler @üye\" yazılınca ya da teşekkürle yanıt verilince üyeye itibar ver (günde bir, 💖)"),
     ));
     tabs.add("Etkileşim", &section(
         "DISBOARD öne çıkarma hatırlatıcısı",
@@ -246,6 +249,8 @@ pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'
     settings.recap_channel = input.channel("recap_channel")?.map(ChannelId::get);
     settings.weekly_role = input.id("weekly_role", &input.options.roles, "rol")?;
     settings.bump_enabled = input.checked("bump_enabled");
+    settings.recap_ai = input.checked("recap_ai");
+    settings.thanks_rep = input.checked("thanks_rep");
     settings.bump_role = input.id("bump_role", &input.options.roles, "rol")?;
     settings.bump_reward = bump_reward;
     settings.bump_xp = bump_xp;

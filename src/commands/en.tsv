@@ -903,3 +903,27 @@ K | istatistik sıralama | tür | Ses | Voice
 P | istatistik sıralama | gün | period | Leaderboard time window
 K | istatistik sıralama | gün | Son 7 gün | Last 7 days
 K | istatistik sıralama | gün | Son 30 gün | Last 30 days
+C | kartım referans | vouch | Vouch for a member (1-5 stars + comment) or see their vouches.
+P | kartım referans | üye | member | Whose
+P | kartım referans | yıldız | stars | Your rating (empty = just show)
+P | kartım referans | yorum | comment | Short comment
+C | oyun takım-ara | find-team | Look for teammates: joiners are listed, everyone is pinged when the team is full.
+P | oyun takım-ara | oyun | game | Which game / activity
+P | oyun takım-ara | kişi | size | Team size including you
+P | oyun takım-ara | not | note | Extra info (rank, time, mode…)
+C | eğlence sıra | queue | Start a queue: members join / leave, the creator or staff calls the next one.
+P | eğlence sıra | başlık | title | What the queue is for
+C | eğlence geri-sayım | countdown | Start a countdown; announced when it ends, the creator can cancel.
+P | eğlence geri-sayım | süre | duration | How long (e.g. 10m, 2h, 3d)
+P | eğlence geri-sayım | başlık | title | What the countdown is for
+C | eğlence bekleme-hatırlat | cooldown-reminder | DM me when other bots' cooldowns end (on / off).
+P | eğlence bekleme-hatırlat | açık | on | Turn on?
+C | rol etiket-paneli | ping-panel | Set up a button panel that pings a role (with cooldown).
+P | rol etiket-paneli | rol | role | Role to ping
+P | rol etiket-paneli | bekleme | cooldown | Minutes between pings (default 30)
+P | rol etiket-paneli | açıklama | description | Text shown on the panel
+C | üye mesai | shift | Staff shift: clock in / out or see the last 7 days.
+P | üye mesai | işlem | action | What to do
+K | üye mesai | işlem | Giriş | Clock in
+K | üye mesai | işlem | Çıkış | Clock out
+K | üye mesai | işlem | Haftalık rapor | Weekly report

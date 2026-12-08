@@ -40,6 +40,7 @@ pub static STARBOARDS: Schema = Schema {
                 },
                 Field { key: "channel", label: "Pano kanalı", hint: "", kind: Kind::Channel },
                 Field { key: "threshold", label: "Gereken tepki", hint: "", kind: Kind::Number { min: 1, max: 50 } },
+                Field { key: "images_only", label: "Galeri: yalnız resimli mesajlar", hint: "", kind: Kind::Bool },
                 Field {
                     key: "",
                     label: "Bir mesaj seçtiğin emojiden yeterince alınca bu kanala kopyalanır; sayı düşerse kopya silinir. Mesaj sahibinin ve botların \

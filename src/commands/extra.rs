@@ -136,7 +136,7 @@ impl FontChoice {
 }
 
 /// Rütbe kartını özelleştir; profilini gör, itibar ver.
-#[poise::command(slash_command, rename = "kartım", subcommands("kart_ayarla", "kart_sifirla", "profil", "rep"), subcommand_required, category = "Seviye", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
+#[poise::command(slash_command, rename = "kartım", subcommands("kart_ayarla", "kart_sifirla", "profil", "rep", "super::teamup::referans"), subcommand_required, category = "Seviye", install_context = "Guild|User", interaction_context = "Guild|BotDm|PrivateChannel")]
 pub async fn kartim(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }

@@ -1903,5 +1903,8 @@
  "Öne çıkarana para": "Money for the bumper",
  "Öne çıkarana XP": "XP for the bumper",
  "0 = yok.": "0 = none.",
- "DISBOARD botu sunucuda olmalı. Hatırlatma, öne çıkarmanın yapıldığı kanala gönderilir.": "The DISBOARD bot must be in the server. The reminder is sent to the channel where the bump happened."
+ "DISBOARD botu sunucuda olmalı. Hatırlatma, öne çıkarmanın yapıldığı kanala gönderilir.": "The DISBOARD bot must be in the server. The reminder is sent to the channel where the bump happened.",
+ "Özete yapay zekâ yorumu ekle (modele yalnız sayılar gider)": "Add an AI comment to the recap (only numbers are sent to the model)",
+ "Teşekkür puanı: \"teşekkürler @üye\" yazılınca ya da teşekkürle yanıt verilince üyeye itibar ver (günde bir, 💖)": "Thanks points: give reputation when someone writes \"thanks @member\" or replies with thanks (once a day, 💖)",
+ "Galeri: yalnız resimli mesajlar": "Gallery: only messages with images"
 }

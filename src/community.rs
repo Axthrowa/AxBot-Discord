@@ -130,6 +130,10 @@ pub struct CommunitySettings {
     pub bump_role: Option<u64>,
     pub bump_reward: u32,
     pub bump_xp: u32,
+    /// "Teşekkürler @x" → x'e itibar.
+    pub thanks_rep: bool,
+    /// Haftalık özete yapay zekâ yorumu (yalnız sayılar gider).
+    pub recap_ai: bool,
 }
 
 impl PluginConfig for CommunitySettings {
@@ -142,6 +146,7 @@ impl CommunitySettings {
             || self.recap_channel.is_some()
             || self.qotd_channel.is_some()
             || self.bump_enabled
+            || self.thanks_rep
     }
 }
 

@@ -53,6 +53,17 @@ pub enum Task {
         user_id: u64,
         role_id: u64,
     },
+    /// `/eğlence geri-sayım` bitti.
+    CountdownEnd {
+        channel_id: u64,
+        message_id: u64,
+        title: String,
+    },
+    /// Üyeye DM (bekleme hatırlatıcısı).
+    DirectMessage {
+        user_id: u64,
+        text: String,
+    },
     /// DISBOARD öne çıkarma bekleme süresi doldu.
     BumpReminder {
         guild_id: u64,
@@ -261,6 +272,13 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
                     .await
                     .context("hatırlatma gönderilemedi")?;
             }
+            Ok(())
+        }
+        Task::CountdownEnd { channel_id, message_id, title } => crate::teamup::finish_countdown(&ex.http, &ex.redis, *channel_id, *message_id, title).await,
+        Task::DirectMessage { user_id, text } => {
+            let user = UserId::new(nonzero(*user_id)?);
+            let dm = user.create_dm_channel(&ex.http).await.context("DM açılamadı")?;
+            dm.send_message(&ex.http, CreateMessage::new().content(text)).await?;
             Ok(())
         }
         Task::BumpReminder { channel_id, role_id, .. } => crate::engage::remind_bump(&ex.http, *channel_id, *role_id).await,
