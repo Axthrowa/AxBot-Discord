@@ -110,6 +110,9 @@ async fn sayac_ekle(
     #[description = "Para (sadece 'Kripto para fiyatı' için; ör. bitcoin, ethereum, dogecoin)"]
     #[max_length = 50]
     para: Option<String>,
+    #[description = "Bluesky adı (ad.bsky.social) ya da subreddit (r/rust); yalnız o türler için"]
+    #[max_length = 100]
+    hesap: Option<String>,
     #[description = "Kanalın oluşturulacağı kategori"]
     #[channel_types("Category")]
     kategori: Option<serenity::GuildChannel>,
@@ -130,9 +133,15 @@ async fn sayac_ekle(
         )
         .await;
     }
-    let coin = para.map(|p| p.trim().to_lowercase().replace(' ', "-"));
-    if kind == StatKind::Crypto && !coin.as_deref().is_some_and(statchannels::valid_coin) {
-        return reply_private(ctx, "💰 'Kripto para fiyatı' için `para` yaz (CoinGecko adıyla: `bitcoin`, `ethereum`, `dogecoin`…).").await;
+    let source = if kind == StatKind::Crypto { para } else { hesap };
+    let source = source.and_then(|raw| kind.normalize_source(&raw));
+    if kind.is_external() && source.is_none() {
+        let hint = match kind {
+            StatKind::Crypto => "💰 'Kripto para fiyatı' için `para` yaz (CoinGecko adıyla: `bitcoin`, `ethereum`, `dogecoin`…).",
+            StatKind::Bluesky => "🦋 'Bluesky takipçileri' için `hesap` seçeneğine Bluesky adını yaz (ör. `ad.bsky.social`).",
+            _ => "👽 'Reddit üyeleri' için `hesap` seçeneğine subreddit adını yaz (ör. `r/rust`).",
+        };
+        return reply_private(ctx, hint).await;
     }
     if statchannels::count(&data.db, guild_id).await? >= statchannels::MAX_PER_GUILD {
         return reply_private(ctx, format!("En fazla {} sayaç kanalı olabilir.", statchannels::MAX_PER_GUILD)).await;
@@ -140,10 +149,10 @@ async fn sayac_ekle(
     ctx.defer_ephemeral().await?;
     let goal = if kind == StatKind::Goal { goal } else { None };
     let role = if kind == StatKind::RoleMembers { rol.map(|r| r.id) } else { None };
-    let price = match (kind, coin.as_deref()) {
-        (StatKind::Crypto, Some(coin)) => match statchannels::coin_price(&data.http_client, coin).await {
-            Ok(price) => Some((coin, price)),
-            Err(_) => return reply_private(ctx, "❌ Bu para bulunamadı ya da fiyat servisine ulaşılamadı. CoinGecko'daki adını yaz (ör. `bitcoin`).").await,
+    let price = match source.as_deref() {
+        Some(source) if kind.is_external() => match statchannels::external_value(&data.http_client, kind, source).await {
+            Ok(price) => Some((source, price)),
+            Err(_) => return reply_private(ctx, "❌ Bulunamadı ya da servise ulaşılamadı. Adı kontrol edip yeniden dene.").await,
         },
         _ => None,
     };
@@ -201,12 +210,25 @@ async fn sayac_liste(ctx: Context<'_>) -> Result<(), Error> {
     slash_command,
     guild_only,
     rename = "doğum-günü",
-    subcommands("dg_ayarla", "dg_sil", "dg_liste", "dg_kanal"),
+    subcommands("dg_ayarla", "dg_sil", "dg_liste", "dg_yaklasanlar", "dg_kanal"),
     subcommand_required,
     category = "Sunucu"
 )]
 pub async fn dogum_gunu(_ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
+}
+
+/// Yetkili (Sunucuyu Yönet) başkası adına işlem yapabilir mi? Kendisi için her zaman evet.
+async fn may_act_for(ctx: Context<'_>, target: serenity::UserId) -> bool {
+    if target == ctx.author().id {
+        return true;
+    }
+    match ctx.author_member().await {
+        Some(member) => ctx.guild().is_some_and(|g| {
+            g.owner_id == member.user.id || g.member_permissions(&member).intersects(serenity::Permissions::ADMINISTRATOR | serenity::Permissions::MANAGE_GUILD)
+        }),
+        None => false,
+    }
 }
 
 /// Doğum gününü kaydeder (yıl sorulmaz).
@@ -228,19 +250,38 @@ async fn dg_ayarla(
     #[min = 1900]
     #[max = 2100]
     year: Option<i32>,
+    #[rename = "üye"]
+    #[description = "Yetkililer için: başka bir üyenin doğum gününü gir"]
+    member: Option<serenity::User>,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     if !birthdays::is_valid(month, day) {
         return reply_private(ctx, format!("❌ {day}/{month} geçerli bir tarih değil.")).await;
     }
+    let target = member.as_ref().unwrap_or_else(|| ctx.author());
+    if !may_act_for(ctx, target.id).await {
+        return reply_private(ctx, "❌ Başkasının doğum gününü girmek için 'Sunucuyu Yönet' iznin olmalı.").await;
+    }
+    if target.bot {
+        return reply_private(ctx, "❌ Botların doğum günü olmaz. 🤖").await;
+    }
     let data = ctx.data();
-    let allow_year = data.settings.get::<birthdays::BirthdaySettings>(&data.db, guild_id).await?.allow_year;
+    let bday = data.settings.get::<birthdays::BirthdaySettings>(&data.db, guild_id).await?;
+    if bday.allow_year && bday.require_year && year.is_none() {
+        return reply_private(ctx, "❌ Bu sunucuda doğum yılı da zorunlu: `yıl` seçeneğini doldur.").await;
+    }
     // Sunucu yıl kullanımına izin vermiyorsa yıl hiç saklanmaz.
-    let stored_year = year.filter(|_| allow_year);
-    birthdays::set(&data.db, guild_id, ctx.author().id, month, day, stored_year).await?;
-    crate::achievements::bump(ctx.serenity_context(), data, guild_id, ctx.author(), crate::achievements::Kind::Birthday, 1, Some(ctx.channel_id())).await;
+    let stored_year = year.filter(|_| bday.allow_year);
+    birthdays::set(&data.db, guild_id, target.id, month, day, stored_year).await?;
+    if target.id == ctx.author().id {
+        crate::achievements::bump(ctx.serenity_context(), data, guild_id, ctx.author(), crate::achievements::Kind::Birthday, 1, Some(ctx.channel_id())).await;
+    }
     let cfg = data.guild_configs.get(&data.db, guild_id).await?;
-    let mut text = format!("🎂 Doğum günün **{}** olarak kaydedildi.", birthdays::format(month, day));
+    let mut text = if target.id == ctx.author().id {
+        format!("🎂 Doğum günün **{}** olarak kaydedildi.", birthdays::format(month, day))
+    } else {
+        format!("🎂 {} için doğum günü **{}** olarak kaydedildi.", target.mention(), birthdays::format(month, day))
+    };
     if cfg.birthday_channel.is_none() && cfg.birthday_role.is_none() {
         text.push_str("\n_Bu sunucuda kutlama henüz açık değil; bir yöneticinin `/doğum-günü kanal` ayarlaması gerekiyor._");
     }
@@ -249,28 +290,62 @@ async fn dg_ayarla(
 
 /// Kayıtlı doğum gününü siler.
 #[poise::command(slash_command, guild_only, rename = "sil")]
-async fn dg_sil(ctx: Context<'_>) -> Result<(), Error> {
+async fn dg_sil(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Yetkililer için: başka bir üyenin doğum gününü sil"]
+    member: Option<serenity::User>,
+) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
-    let text = if birthdays::remove(&ctx.data().db, guild_id, ctx.author().id).await? {
-        "🗑️ Doğum günün silindi."
-    } else {
-        "Kayıtlı bir doğum günün yok."
+    let target = member.as_ref().map_or(ctx.author().id, |u| u.id);
+    if !may_act_for(ctx, target).await {
+        return reply_private(ctx, "❌ Başkasının doğum gününü silmek için 'Sunucuyu Yönet' iznin olmalı.").await;
+    }
+    let own = target == ctx.author().id;
+    let text = match (birthdays::remove(&ctx.data().db, guild_id, target).await?, own) {
+        (true, true) => "🗑️ Doğum günün silindi.".to_owned(),
+        (true, false) => format!("🗑️ {} için kayıtlı doğum günü silindi.", target.mention()),
+        (false, true) => "Kayıtlı bir doğum günün yok.".to_owned(),
+        (false, false) => format!("{} için kayıtlı doğum günü yok.", target.mention()),
     };
     reply_private(ctx, text).await
 }
 
-/// Yaklaşan doğum günlerini listeler.
+/// Bütün doğum günlerini sıradaki tarihe göre listeler.
 #[poise::command(slash_command, guild_only, rename = "liste")]
 async fn dg_liste(ctx: Context<'_>) -> Result<(), Error> {
+    birthday_list(ctx, None).await
+}
+
+/// Önümüzdeki günlerdeki doğum günleri.
+#[poise::command(slash_command, guild_only, rename = "yaklaşanlar")]
+async fn dg_yaklasanlar(
+    ctx: Context<'_>,
+    #[rename = "gün"]
+    #[description = "Kaç gün ilerisi (varsayılan 30)"]
+    #[min = 1]
+    #[max = 366]
+    days: Option<i64>,
+) -> Result<(), Error> {
+    birthday_list(ctx, Some(days.unwrap_or(30))).await
+}
+
+async fn birthday_list(ctx: Context<'_>, within: Option<i64>) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let today = birthdays::today();
     let mut all = birthdays::all(&ctx.data().db, guild_id).await?;
     if let Some(guild) = ctx.guild() {
         all.retain(|(user, _, _)| guild.members.contains_key(user));
     }
+    if let Some(limit) = within {
+        all.retain(|(_, month, day)| birthdays::days_until(today, *month, *day) <= limit);
+    }
     all.sort_by_key(|(_, month, day)| birthdays::days_until(today, *month, *day));
     let description = if all.is_empty() {
-        "Henüz kimse doğum gününü kaydetmedi. `/doğum-günü ayarla` ile ekleyebilirsin! 🎂".to_owned()
+        match within {
+            Some(days) => format!("Önümüzdeki {days} günde doğum günü yok. 🎂"),
+            None => "Henüz kimse doğum gününü kaydetmedi. `/doğum-günü ayarla` ile ekleyebilirsin! 🎂".to_owned(),
+        }
     } else {
         all.iter()
             .take(15)

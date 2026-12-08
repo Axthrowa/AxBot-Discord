@@ -67,6 +67,7 @@ async fn apply(state: &WebState, guild_id: GuildId, key: &str, value: &Value, wr
         backup::BackupSettings,
         invites::InviteSettings,
         modules::ModuleSettings,
+        tempvoice::TempVoiceSettings,
     ])
 }
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use poise::serenity_prelude::{
     self as serenity, ChannelId, CreateAllowedMentions, CreateMessage, GetMessages, GuildId, MessageId,
 };
@@ -48,7 +48,7 @@ pub fn active_guild_count() -> usize {
     ACTIVE_GUILDS.len()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timer {
     /// Sunucu içinde benzersiz numara.
     pub id: u32,
@@ -60,6 +60,109 @@ pub struct Timer {
     /// Otomatik temizleme: zamanı gelince önce kanaldaki mesajlar silinir (sabitlenenler kalır), mesaj boş değilse ardından gönderilir.
     #[serde(default)]
     pub purge: bool,
+    /// Günün saatleri ("SS:DD", Türkiye saati). Doluysa aralık yerine bu saatlerde gönderilir.
+    #[serde(default)]
+    pub times: Vec<String>,
+    /// Hafta günleri (1 = Pazartesi … 7 = Pazar); boşsa her gün. Yalnız saatli zamanlayıcıda.
+    #[serde(default)]
+    pub days: Vec<u8>,
+    /// Bu zamandan önce gönderilmez / sonra durur (Unix saniyesi).
+    #[serde(default)]
+    pub start_unix: Option<i64>,
+    #[serde(default)]
+    pub end_unix: Option<i64>,
+}
+
+/// Türkiye saati (UTC+3, yaz saati yok).
+const TZ_OFFSET: i64 = 3 * 3600;
+/// Bitiş tarihi geçmiş zamanlayıcının "sıradaki zamanı" (hiç gelmez).
+pub const NEVER: i64 = i64::MAX;
+pub const MAX_TIMES: usize = 12;
+const DAY_NAMES: [&str; 7] = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+
+/// Son gönderim hataları (panelde gösterilir): (sunucu, zamanlayıcı) → neden.
+static ERRORS: LazyLock<DashMap<(GuildId, u32), String>> = LazyLock::new(DashMap::new);
+
+pub fn last_error(guild_id: GuildId, id: u32) -> Option<String> {
+    ERRORS.get(&(guild_id, id)).map(|e| e.clone())
+}
+
+/// Discord hatasını yöneticinin anlayacağı nedene çevirir.
+pub fn explain(error: &serenity::Error) -> String {
+    if let serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(response)) = error {
+        return match response.status_code.as_u16() {
+            404 => "Kanal silinmiş ya da bot göremiyor.".to_owned(),
+            403 => "Botun bu kanalda mesaj gönderme izni yok.".to_owned(),
+            _ => format!("Discord hatası: {}", response.error.message),
+        };
+    }
+    format!("Gönderilemedi: {error}")
+}
+
+/// "SS:DD" → gün içindeki saniye.
+pub fn parse_time(raw: &str) -> Option<i64> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 3600 + m * 60)
+}
+
+impl Timer {
+    /// `after` anından sonraki gönderim zamanı (başlangıç ve bitişe göre). Bitiş geçtiyse `NEVER`.
+    pub fn next_after(&self, after: i64) -> i64 {
+        let after = after.max(self.start_unix.map_or(i64::MIN, |s| s - 1));
+        let next = if self.times.is_empty() {
+            let step = i64::from(self.interval_mins.max(MIN_INTERVAL_MINS)) * 60;
+            if self.next_unix > after {
+                self.next_unix
+            } else {
+                let missed = (after - self.next_unix) / step;
+                self.next_unix + (missed + 1) * step
+            }
+        } else {
+            let mut seconds: Vec<i64> = self.times.iter().filter_map(|t| parse_time(t)).collect();
+            seconds.sort_unstable();
+            let local = after + TZ_OFFSET;
+            let day_start = local - local.rem_euclid(86_400);
+            // 1970-01-01 Perşembe (4).
+            let weekday = |day: i64| u8::try_from((day / 86_400 + 3).rem_euclid(7) + 1).unwrap_or(1);
+            (0..=7)
+                .map(|d| day_start + d * 86_400)
+                .filter(|day| self.days.is_empty() || self.days.contains(&weekday(*day)))
+                .flat_map(|day| seconds.iter().map(move |s| day + s - TZ_OFFSET))
+                .find(|at| *at > after)
+                .unwrap_or(NEVER)
+        };
+        if self.end_unix.is_some_and(|end| next > end) {
+            NEVER
+        } else {
+            next
+        }
+    }
+
+    /// Panelde gösterilen sıklık özeti.
+    pub fn summary(&self) -> String {
+        let mut out = if self.times.is_empty() {
+            let mins = self.interval_mins;
+            if mins.is_multiple_of(1440) {
+                format!("{} günde bir", mins / 1440)
+            } else if mins.is_multiple_of(60) {
+                format!("{} saatte bir", mins / 60)
+            } else {
+                format!("{mins} dakikada bir")
+            }
+        } else {
+            let days = if self.days.is_empty() || self.days.len() == 7 {
+                "her gün".to_owned()
+            } else {
+                self.days.iter().filter_map(|d| DAY_NAMES.get(usize::from(*d).wrapping_sub(1))).copied().collect::<Vec<_>>().join(", ")
+            };
+            format!("Günde {} kez ({}): {}", self.times.len(), days, self.times.join(", "))
+        };
+        if self.next_unix == NEVER {
+            out.push_str(" · bitti");
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,10 +187,10 @@ pub fn take_due(settings: &mut TimerSettings, now: i64) -> Vec<Timer> {
     let mut due = Vec::new();
     for timer in &mut settings.timers {
         if timer.next_unix <= now {
-            due.push(timer.clone());
-            let step = i64::from(timer.interval_mins.max(MIN_INTERVAL_MINS)) * 60;
-            let missed = (now - timer.next_unix) / step;
-            timer.next_unix += (missed + 1) * step;
+            if timer.start_unix.is_none_or(|start| now >= start) {
+                due.push(timer.clone());
+            }
+            timer.next_unix = timer.next_after(now);
         }
     }
     due
@@ -155,18 +258,32 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                                 continue;
                             }
                         }
-                        // Tekrarlı mesajlar kimseyi etiketlemez (@everyone dahil).
-                        let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
-                        match ChannelId::new(channel.max(1)).send_message(&ctx.http, message).await {
-                            Ok(_) => info!(guild = %guild_id, channel, "Tekrarlı mesaj gönderildi"),
-                            Err(e) => warn!(guild = %guild_id, channel, error = %e, "Tekrarlı mesaj gönderilemedi"),
-                        }
+                        let _ = send(&ctx.http, guild_id, timer.id, channel, text).await;
                     }
                 }
             })
             .await;
         }
     });
+}
+
+/// Tekrarlı mesajı gönderir; hata nedenini panel için saklar (başarıda siler).
+pub async fn send(http: &serenity::Http, guild_id: GuildId, id: u32, channel: u64, text: String) -> Result<(), String> {
+    // Tekrarlı mesajlar kimseyi etiketlemez (@everyone dahil).
+    let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
+    match ChannelId::new(channel.max(1)).send_message(http, message).await {
+        Ok(_) => {
+            info!(guild = %guild_id, channel, "Tekrarlı mesaj gönderildi");
+            ERRORS.remove(&(guild_id, id));
+            Ok(())
+        }
+        Err(e) => {
+            warn!(guild = %guild_id, channel, error = %e, "Tekrarlı mesaj gönderilemedi");
+            let reason = explain(&e);
+            ERRORS.insert((guild_id, id), reason.clone());
+            Err(reason)
+        }
+    }
 }
 
 /// Kanaldaki son 14 gün içindeki mesajları siler (Discord daha eskileri toplu silmez); sabitlenenler kalır.
@@ -208,7 +325,27 @@ mod tests {
     use super::*;
 
     fn timer(id: u32, interval_mins: u32, next_unix: i64) -> Timer {
-        Timer { id, channel: 1, message: format!("m{id}"), interval_mins, next_unix, purge: false }
+        Timer { id, channel: 1, message: format!("m{id}"), interval_mins, next_unix, purge: false, ..Timer::default() }
+    }
+
+    #[test]
+    fn times_of_day_and_weekdays() {
+        // 2026-12-07 Pazartesi 00:00 Türkiye = 2026-12-06 21:00 UTC.
+        let monday = 1_796_590_800;
+        let t = Timer { times: vec!["21:00".to_owned(), "09:00".to_owned()], ..timer(1, 60, 0) };
+        assert_eq!(t.next_after(monday), monday + 9 * 3600);
+        assert_eq!(t.next_after(monday + 9 * 3600), monday + 21 * 3600);
+        assert_eq!(t.next_after(monday + 22 * 3600), monday + 86_400 + 9 * 3600);
+        // Yalnız Çarşamba (3).
+        let wed = Timer { days: vec![3], ..t.clone() };
+        assert_eq!(wed.next_after(monday), monday + 2 * 86_400 + 9 * 3600);
+        // Bitiş geçince durur; başlangıçtan önce gönderilmez.
+        assert_eq!(Timer { end_unix: Some(monday + 3600), ..t.clone() }.next_after(monday), NEVER);
+        assert_eq!(Timer { start_unix: Some(monday + 86_400), ..t.clone() }.next_after(monday), monday + 86_400 + 9 * 3600);
+        assert_eq!(t.summary(), "Günde 2 kez (her gün): 21:00, 09:00");
+        assert_eq!(wed.summary(), "Günde 2 kez (Çar): 21:00, 09:00");
+        assert_eq!(timer(1, 120, 0).summary(), "2 saatte bir");
+        assert_eq!(parse_time("24:00"), None);
     }
 
     #[test]

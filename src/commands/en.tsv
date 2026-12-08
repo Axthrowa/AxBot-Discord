@@ -526,9 +526,12 @@ K | sayaç ekle | tür | Roldeki üyeler | Members in a role
 K | sayaç ekle | tür | Çevrimiçi üyeler | Online members
 K | sayaç ekle | tür | Çevrimiçi rekoru | Online record
 K | sayaç ekle | tür | Kripto para fiyatı | Crypto price
+K | sayaç ekle | tür | Bluesky takipçileri | Bluesky followers
+K | sayaç ekle | tür | Reddit üyeleri (subreddit) | Reddit members (subreddit)
 P | sayaç ekle | hedef | goal | Member goal (only for the member goal type)
 P | sayaç ekle | rol | role | Role to count (only for the members in a role type)
 P | sayaç ekle | para | coin | Coin (only for crypto price; e.g. bitcoin, ethereum, dogecoin)
+P | sayaç ekle | hesap | account | Bluesky handle (name.bsky.social) or subreddit (r/rust); only for those types
 P | sayaç ekle | kategori | category | Category for the channel
 C | sayaç sil | delete | Deletes a counter channel.
 P | sayaç sil | kanal | channel | Counter channel to delete
@@ -538,8 +541,12 @@ C | doğum-günü ayarla | set | Saves your birthday (the year is optional).
 P | doğum-günü ayarla | gün | day | Day (1-31)
 P | doğum-günü ayarla | ay | month | Month (1-12)
 P | doğum-günü ayarla | yıl | year | Birth year (optional; if the server allows, you are celebrated with your age)
+P | doğum-günü ayarla | üye | member | For staff: enter another member's birthday
 C | doğum-günü sil | delete | Deletes your saved birthday.
-C | doğum-günü liste | list | Lists upcoming birthdays.
+P | doğum-günü sil | üye | member | For staff: delete another member's birthday
+C | doğum-günü liste | list | Lists all birthdays by the next date.
+C | doğum-günü yaklaşanlar | upcoming | Birthdays in the coming days.
+P | doğum-günü yaklaşanlar | gün | days | How many days ahead (default 30)
 C | doğum-günü kanal | channel | Sets the celebration channel and birthday role (both empty = off).
 P | doğum-günü kanal | kanal | channel | Channel for celebration messages
 P | doğum-günü kanal | rol | role | Role given for the birthday (removed the next day)
@@ -588,6 +595,7 @@ K | akış ekle | tür | X / Twitter (kullanıcı adı; RSS köprüsü gerekir) 
 K | akış ekle | tür | Instagram (kullanıcı adı; RSS köprüsü gerekir) | Instagram (username; needs an RSS bridge)
 K | akış ekle | tür | TikTok (kullanıcı adı; RSS köprüsü gerekir) | TikTok (username; needs an RSS bridge)
 K | akış ekle | tür | Rumble (kanal adı; video ve canlı yayınlar) | Rumble (channel name; videos and live streams)
+K | akış ekle | tür | Oyun güncellemeleri (Steam uygulama kimliği ya da mağaza bağlantısı) | Game updates (Steam app ID or store link)
 P | akış ekle | kaynak | source | Subreddit name, Bluesky handle, Rumble channel name or https feed URL
 P | akış ekle | kanal | channel | Channel for the announcements
 P | akış ekle | rol | role | Role to mention in the announcement

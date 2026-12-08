@@ -283,6 +283,8 @@ const STAT_KINDS: &[(StatKind, &str)] = &[
     (StatKind::Online, "Çevrimiçi üyeler (Presence Intent gerekir)"),
     (StatKind::RecordOnline, "Çevrimiçi rekoru (Presence Intent gerekir)"),
     (StatKind::Crypto, "Kripto para fiyatı (para adı gerekir)"),
+    (StatKind::Bluesky, "Bluesky takipçileri (hesap gerekir)"),
+    (StatKind::Reddit, "Reddit üyeleri (subreddit gerekir)"),
 ];
 
 pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
@@ -315,7 +317,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
                 + &field("Kategori", &Options::select("stat_category", &options.categories, "", None, "— Kategorisiz —"), "")
                 + &field("Üye hedefi", &number_input("stat_goal", 100, 1, 10_000_000), "Yalnızca “Üye hedefi” türünde kullanılır.")
                 + &field("Rol", &Options::select("stat_role", &options.all_roles, "@ ", None, "— Yok —"), "Yalnızca “Roldeki üyeler” türünde kullanılır.")
-                + &field("Para", &text_input("stat_coin", "", "bitcoin", 50), "Yalnızca “Kripto para fiyatı” türünde; CoinGecko adıyla (bitcoin, ethereum, dogecoin…)."),
+                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · r/rust", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Reddit: subreddit."),
         );
     Ok((out, !current.is_empty()))
 }
@@ -338,12 +340,9 @@ pub async fn stat_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
             if matches!(kind, StatKind::Online | StatKind::RecordOnline) && !statchannels::presence_intent() {
                 return Err("presence");
             }
-            let coin = if kind == StatKind::Crypto {
-                let coin = input.raw("stat_coin").to_lowercase().replace(' ', "-");
-                if !statchannels::valid_coin(&coin) {
-                    return Err("bos");
-                }
-                let price = statchannels::coin_price(&state.http_client, &coin).await.map_err(|_| "kaynak")?;
+            let coin = if kind.is_external() {
+                let coin = kind.normalize_source(input.raw("stat_coin")).ok_or("bos")?;
+                let price = statchannels::external_value(&state.http_client, kind, &coin).await.map_err(|_| "kaynak")?;
                 Some((coin, price))
             } else {
                 None
@@ -377,6 +376,7 @@ pub async fn stat_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
 pub async fn tempvoice_fields(state: &WebState, guild_id: GuildId) -> anyhow::Result<(String, bool)> {
     let cfg = state.configs.get(&state.db, guild_id).await?;
     let hub = cfg.tempvoice_hub.map(ChannelId::get);
+    let defaults = state.settings.get::<crate::tempvoice::TempVoiceSettings>(&state.db, guild_id).await?;
     let out = section(
         "Oda oluşturma kanalı",
         field(
@@ -385,13 +385,35 @@ pub async fn tempvoice_fields(state: &WebState, guild_id: GuildId) -> anyhow::Re
             "Bu kanala giren üyeye kendi adına bir ses odası açılır ve üye oraya taşınır; oda boşalınca silinir. Botun 'Kanalları Yönet' ve 'Üyeleri Taşı' izni olmalı.",
         ) + "<p class=\"note\">Oda sahibi komutları: <code>/oda isim · limit · kilitle · aç · gizle · göster · yasakla · yasağı-kaldır · at · devret · sahiplen · sahip</code>. \
              Yöneticiler için: <code>/oda temizle</code>.</p>",
+    ) + &section(
+        "Yeni odaların varsayılanları",
+        field(
+            "Oda adı",
+            &text_input("room_name", &defaults.name_template, crate::tempvoice::DEFAULT_NAME, 90),
+            "Değişkenler: <code>{kullanıcı}</code> (oda sahibinin adı), <code>{sayı}</code> (açık oda sırası). Boşsa hazır ad.",
+        ) + &field("Kişi sınırı", &number_input("room_limit", defaults.user_limit, 0, 99), "0 = sınırsız. Oda sahibi sonradan değiştirebilir.")
+            + &field("Ses kalitesi (kbps)", &number_input("room_bitrate", defaults.bitrate_kbps, 0, 384), "0 = Discord varsayılanı (64). Takviyesiz sunucuda en fazla 96; fazlası takviye seviyesine indirilir."),
     );
     Ok((out, hub.is_some()))
 }
 
 pub async fn tempvoice_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
     let hub = input.id("hub", &voice_channels(state, guild_id), "kanal")?.map(ChannelId::new);
-    state.configs.set(&state.db, guild_id, Setting::TempVoiceHub(hub)).await.map_err(failed(guild_id, "geçici oda"))
+    let name_template = input.raw("room_name").trim().to_owned();
+    if name_template.chars().count() > 90 {
+        return Err("metin");
+    }
+    let defaults = crate::tempvoice::TempVoiceSettings {
+        name_template,
+        user_limit: input.number("room_limit", 0, 99)?,
+        bitrate_kbps: input.number("room_bitrate", 0, 384)?,
+    };
+    if (1..8).contains(&defaults.bitrate_kbps) {
+        return Err("sayi");
+    }
+    let failed = failed(guild_id, "geçici oda");
+    state.configs.set(&state.db, guild_id, Setting::TempVoiceHub(hub)).await.map_err(&failed)?;
+    state.settings.set(&state.db, guild_id, defaults).await.map_err(&failed)
 }
 
 // ---------------------------------------------------------------- Anket
