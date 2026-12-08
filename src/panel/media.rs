@@ -180,6 +180,20 @@ const AUTOMATION_TEMPLATES: &[Template] = &[
     ("💬 Yeni konuya selam", &[("a_name", "Konu karşılama"), ("a_trigger", "thread_created"), ("a_message", "Yeni konu açıldı, iyi sohbetler! 💬")]),
     ("🔴 Yayın duyurusu", &[("a_name", "Yayın duyurusu"), ("a_trigger", "stream_went_live"), ("a_message", "Yayın başladı! 🔴 Kaçırma.")]),
     ("👋 Rol bırakana veda", &[("a_name", "Rol bırakıldı"), ("a_trigger", "role_removed"), ("a_dm", "{isim}, {sunucu} sunucusunda bir rolün kaldırıldı. İstersen rol menüsünden tekrar alabilirsin.")]),
+    // Otomasyon 2.0 (G8.4): Bot Maker'ın çok kurulan modüllerinin karşılıkları.
+    ("🎉 gg yazana XP", &[("a_name", "gg XP"), ("a_trigger", "message"), ("a_keyword", "gg"), ("a_keyword_mode", "exact"), ("a_xp", "25"), ("a_react", "🎉")]),
+    ("🧵 Her mesaja alt başlık", &[("a_name", "Otomatik alt başlık"), ("a_trigger", "message"), ("a_thread", "{isim} — sohbet")]),
+    ("🖼️ Yalnız medya kanalı", &[("a_name", "Yalnız medya"), ("a_trigger", "message"), ("a_attachment", "text"), ("a_delete", "1"), ("a_dm", "{isim}, bu kanala yalnız resim / video gönderilebilir; sohbet için diğer kanalları kullan.")]),
+    ("⏰ Ertesi gün hatırlatma", &[("a_name", "Gecikmeli karşılama"), ("a_trigger", "member_join"), ("a_delay", "1440"), ("a_dm", "{isim}, {sunucu} sunucusunda ilk günün nasıl geçti? Sorun olursa yetkililere yazabilirsin.")]),
+    ("🎙️ Seste rol ver", &[("a_name", "Seste rolü"), ("a_trigger", "voice_join")]),
+    ("🔇 Sesten çıkınca rolü al", &[("a_name", "Sesten çıkınca"), ("a_trigger", "voice_leave")]),
+    ("🏷️ Rol alana takma ad öneki", &[("a_name", "Rol öneki"), ("a_trigger", "role_added"), ("a_nick_add", "[VIP] ")]),
+    ("📌 Oyla sabitle", &[("a_name", "Sabitleme oylaması"), ("a_trigger", "reaction"), ("a_emoji", "📌"), ("a_reaction_cmp", "gt"), ("a_reaction_count", "4"), ("a_pin", "1")]),
+    ("🔖 Yer imi (mesajı DM'e)", &[("a_name", "Yer imi"), ("a_trigger", "reaction"), ("a_emoji", "🔖"), ("a_unreact", "1"), ("a_dm", "🔖 Kaydettiğin mesaj:\n{mesaj}")]),
+    ("🔘 Düğmeyle rol al", &[("a_name", "Düğme rolü"), ("a_trigger", "button_press"), ("a_keyword", "Rolü al"), ("a_keyword_mode", "exact"), ("a_ephemeral", "Rolün verildi! 🎉")]),
+    ("📅 Her sabah duyuru", &[("a_name", "Günaydın"), ("a_trigger", "scheduled"), ("a_time", "09:00"), ("a_message", "Günaydın {sunucu}! ☀️ Bugün ne yapıyoruz?"), ("a_button", "Rolü al")]),
+    ("🆙 Seviye tebriği", &[("a_name", "Seviye tebriği"), ("a_trigger", "level_up"), ("a_reply", "Tebrikler {kullanıcı}, {mesaj}. seviyeye ulaştın! 🆙")]),
+    ("✏️ Düzenlenen mesaja uyarı", &[("a_name", "Düzenleme uyarısı"), ("a_trigger", "message_edited"), ("a_keyword", "discord.gg/"), ("a_delete", "1")]),
 ];
 
 const ROLE_MENU_TEMPLATES: &[Template] = &[
