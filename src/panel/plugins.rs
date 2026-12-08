@@ -632,7 +632,7 @@ pub async fn page(
     };
     let custom = match (plugin.schema, plugin.slug) {
         (Some(schema), _) => Some(super::schema::fields(schema, &state, guild_id, &options).await),
-        (_, "karsilama") => Some(super::welcome::fields(&state, guild_id, &options).await),
+        (_, "karsilama") => Some(super::welcome::fields(&state, guild_id, &options).await.map(|(html, on)| (html + &super::welcome_channel::link(guild_id), on))),
         (_, "dogrulama") => Some(super::welcome::verify_fields(&state, guild_id, &options).await),
         (_, "seviye") => Some(super::levels::fields(&state, guild_id, &options).await),
         (_, "moderasyon") => Some(super::moderation::fields(&state, guild_id, &options).await),
@@ -763,7 +763,7 @@ fn picker_meta(state: &WebState, guild_id: GuildId, en: bool) -> String {
 }
 
 /// Sağ sütundaki Discord önizlemesi; içeriğini shell.js son seçilen mesaj kutusundan çizer.
-async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId, slug: &str) -> String {
+pub(super) async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId, slug: &str) -> String {
     let user = state.cache.user(session.user).map_or_else(|| "Üye".to_owned(), |u| u.global_name.clone().unwrap_or_else(|| u.name.clone()));
     let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
     let colour = state.settings.get::<crate::presence::Brand>(&state.db, guild_id).await.map(|b| b.hex()).unwrap_or_default();

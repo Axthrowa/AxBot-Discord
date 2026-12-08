@@ -33,6 +33,7 @@ mod recordings;
 mod board_admin;
 mod notices;
 mod role_invite;
+mod welcome_channel;
 mod verify_wizard;
 mod slash;
 mod transcripts;
@@ -219,6 +220,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/sablon-disa-aktar", get(templates::export_json))
         .route("/panel/sunucu/{guild}/saglik", get(health::page))
         .route("/panel/bildirimler", get(notices::page))
+        .route("/panel/sunucu/{guild}/karsilama-kanali", get(welcome_channel::page).post(welcome_channel::save))
         .route("/panel/sunucu/{guild}/kurulum", get(wizard::page))
         .route("/panel/sunucu/{guild}/ayarlar-disa-aktar", get(transfer::export))
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))

@@ -342,6 +342,28 @@
     return e && e.value && e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].textContent.replace(/^@\s*/, "") : "";
   }
   var FORMS = {
+    "karsilama-kanali": function () {
+      var titles = { karsilama: "👋 " + (en ? "Welcome!" : "Hoş geldin!"), kurallar: "📜 " + (en ? "Server rules" : "Sunucu kuralları"),
+        yetkililer: "🛡️ " + (en ? "Staff team" : "Yetkili ekibi"), baglantilar: "🔗 " + (en ? "Our links" : "Bağlantılarımız"),
+        davet: "✉️ " + (en ? "Invite your friends" : "Arkadaşlarını davet et"), serbest: "" };
+      var multi = [];
+      for (var i = 0; i < 6; i++) {
+        var kind = val("wc_kind_" + i);
+        if (!kind) continue;
+        var text = val("wc_text_" + i).split("{sunucu}").join(guild), buttons = [];
+        if (kind === "baglantilar") {
+          text = text.split("\n").filter(function (line) {
+            var m = line.match(/^(.+?)\s*\|\s*(https:\/\/\S+)\s*$/);
+            if (m && buttons.length < 5) buttons.push({ label: m[1], style: "link" });
+            return !m;
+          }).join("\n");
+        }
+        if (kind === "yetkililer" && label("wc_role_" + i)) text += (text ? "\n\n" : "") + "• {kullanıcı}\n• {kullanıcı}";
+        if (kind === "davet") { text += (text ? "\n\n" : "") + "https://discord.gg/…"; buttons.push({ label: "✉ " + (en ? "Invite link" : "Davet bağlantısı"), style: "link" }); }
+        multi.push({ embeds: [{ colour: box.dataset.colour, title: val("wc_title_" + i) || titles[kind] || "", description: text, image: !!val("wc_image_" + i) }], components: buttons });
+      }
+      return multi.length ? { multi: multi } : { muted: true, content: en ? "Add an item." : "Bir öğe ekle." };
+    },
     anket: function () {
       var answers = val("poll_answers").split("\n").map(function (a) { return a.trim(); }).filter(Boolean).slice(0, 10);
       return { poll: { question: val("poll_question") || (en ? "Your question" : "Sorun"), answers: answers.length ? answers : ["…"], multi: val("poll_multi"), hours: val("poll_hours") || "24" } };
@@ -381,8 +403,8 @@
   };
   function renderForm() {
     var model = FORMS[formKind]();
-    model.author = bot;
-    AxDiscord.render(out, model, ctx);
+    // `multi`: art arda birden çok bot mesajı (karşılama kanalı).
+    (model.multi || [model]).forEach(function (m, i) { m.author = bot; AxDiscord.render(out, m, ctx, i > 0); });
     note.textContent = "";
   }
   if (FORMS[formKind] && !current) {
