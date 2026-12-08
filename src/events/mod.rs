@@ -88,6 +88,7 @@ async fn handle_inner(
                 crate::community::on_clip(ctx, data, guild_id, msg).await;
             }
             if msg.author.bot || msg.webhook_id.is_some() {
+                crate::engage::on_bot_message(ctx, data, guild_id, msg).await;
                 return Ok(());
             }
             let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());

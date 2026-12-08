@@ -268,9 +268,20 @@ C | oyun adam-asmaca | hangman | Hangman: everyone in the channel guesses by typ
 C | oyun bilgi-yarışması | trivia | Trivia: pick the right answer in 20 seconds (anyone can join).
 C | oyun müzik-yarışması | music-quiz | Music quiz: plays songs in voice; first to type the title or artist scores.
 P | oyun müzik-yarışması | tur | rounds | How many songs (default 5)
-C | eğlence | fun | Small fun things: 8ball, dice, choose, truth or dare, poll.
+C | eğlence | fun | Small fun things: 8ball, dice, choose, truth or dare, poll, interactions.
 C | eğlence 8top | 8ball | Ask the magic 8 ball a yes/no question.
 P | eğlence 8top | soru | question | Yes/no question
+C | eğlence etkileşim | interact | Send someone a GIF interaction (hug, pat, slap…).
+P | eğlence etkileşim | tür | type | What to do
+K | eğlence etkileşim | tür | Sarıl | Hug
+K | eğlence etkileşim | tür | Okşa | Pat
+K | eğlence etkileşim | tür | Tokat at | Slap
+K | eğlence etkileşim | tür | Dürt | Poke
+K | eğlence etkileşim | tür | El salla | Wave
+K | eğlence etkileşim | tür | Beşlik çak | High five
+K | eğlence etkileşim | tür | Dans et | Dance
+K | eğlence etkileşim | tür | Kucakla | Cuddle
+P | eğlence etkileşim | üye | member | Who
 C | eğlence zar | dice | Roll dice.
 P | eğlence zar | adet | count | How many dice (1-10, default 1)
 P | eğlence zar | yüz | sides | Sides per die (2-100, default 6)
