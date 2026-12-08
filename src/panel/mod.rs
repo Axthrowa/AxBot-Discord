@@ -13,6 +13,7 @@ mod analytics;
 mod auth;
 mod automation;
 mod botpage;
+mod emoji;
 pub(crate) mod community;
 mod components;
 mod extras;

@@ -418,6 +418,15 @@ pub const MODULES: &[Module] = &[
         schema: None,
     },
     Module {
+        slug: "emoji",
+        icon: "😀",
+        name: "Emoji stüdyosu",
+        about: "Sunucu emojileri ve çıkartmaları: yükle, adlandır, role kısıtla, sil; parçalardan emoji oluştur, hazır galeriden ekle.",
+        group: "ayarlar",
+        commands: &[],
+        schema: None,
+    },
+    Module {
         slug: "bot",
         icon: "🪪",
         name: "Bot profili",

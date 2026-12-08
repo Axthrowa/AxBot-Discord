@@ -62,6 +62,7 @@ pub fn module(slug: &str) -> &'static str {
         "etiketler" => "tag",
         "yz" => "sparkles",
         "bot" => "bot",
+        "emoji" => "palette",
         "ayarlar" => "key-round",
         _ => "blocks",
     }
