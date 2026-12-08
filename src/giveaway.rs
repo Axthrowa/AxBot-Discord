@@ -80,7 +80,12 @@ pub struct NewGiveaway<'a> {
     pub winners: u32,
     pub duration: Duration,
     pub requirements: Requirements,
+    /// Her kazananın cüzdanına eklenecek para (0 = yok).
+    pub money: i64,
 }
+
+/// En yüksek para ödülü (kazanan başına).
+pub const MAX_MONEY_PRIZE: u32 = 100_000_000;
 
 fn role_col(role: Option<RoleId>) -> anyhow::Result<Option<i64>> {
     role.map(|r| snowflake(r.get())).transpose()
@@ -92,8 +97,8 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
     let ends_at = chrono::DateTime::<chrono::Utc>::from_timestamp(ends_unix, 0).ok_or_else(|| anyhow!("geçersiz süre"))?;
 
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO giveaways (guild_id, channel_id, host_id, prize, winner_count, ends_at, required_role, min_level, min_account_days, bonus_role)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+        "INSERT INTO giveaways (guild_id, channel_id, host_id, prize, winner_count, ends_at, required_role, min_level, min_account_days, bonus_role, money_prize)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
     )
     .bind(snowflake(g.guild_id.get())?)
     .bind(snowflake(g.channel_id.get())?)
@@ -105,6 +110,7 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
     .bind(i32::try_from(g.requirements.min_level)?)
     .bind(i32::try_from(g.requirements.min_account_days)?)
     .bind(role_col(g.requirements.bonus_role)?)
+    .bind(g.money.max(0))
     .fetch_one(db)
     .await?;
 
@@ -113,7 +119,7 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
         .send_message(
             http,
             CreateMessage::new()
-                .embed(active_embed(id, g.prize, g.host, g.winners, ends_unix, &g.requirements))
+                .embed(active_embed(id, g.prize, g.host, g.winners, ends_unix, &g.requirements, g.money, g.guild_id))
                 .components(vec![button(id, false)]),
         )
         .await;
@@ -247,6 +253,7 @@ struct Row {
     prize: String,
     winner_count: i32,
     ends_unix: i64,
+    money_prize: i64,
 }
 
 /// Çekilişi bitirir (zamanlayıcıdan veya `/çekiliş bitir` ile). Zaten bittiyse bir şey yapmaz.
@@ -254,7 +261,7 @@ pub async fn end(http: &Http, db: &PgPool, id: i64) -> anyhow::Result<()> {
     let row: Option<Row> = sqlx::query_as(
         "UPDATE giveaways SET ended = TRUE WHERE id = $1 AND NOT ended
          RETURNING guild_id, channel_id, message_id, host_id, prize, winner_count,
-                   EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix",
+                   EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix, money_prize",
     )
     .bind(id)
     .fetch_optional(db)
@@ -286,6 +293,14 @@ pub async fn end(http: &Http, db: &PgPool, id: i64) -> anyhow::Result<()> {
         let _ = channel.edit_message(http, message_id, edit).await;
     }
     announce(http, channel, id, &row.prize, &winners, false).await?;
+    // Para ödülü yalnız ilk çekişte verilir (yeniden çekmede verilmez).
+    if row.money_prize > 0 && !winners.is_empty() {
+        let guild_id = GuildId::new(to_id(Some(row.guild_id)).ok_or_else(|| anyhow!("geçersiz sunucu"))?);
+        for winner in &winners {
+            crate::economy::add(db, guild_id, *winner, row.money_prize).await?;
+        }
+        let _ = channel.say(http, format!("💰 Kazananların cüzdanına **{}** eklendi.", crate::economy::cash(guild_id, row.money_prize))).await;
+    }
     info!(guild = row.guild_id, giveaway = id, winners = winners.len(), "Çekiliş bitti");
     Ok(())
 }
@@ -394,13 +409,15 @@ fn button(id: i64, ended: bool) -> CreateActionRow {
     CreateActionRow::Buttons(vec![button])
 }
 
-fn active_embed(id: i64, prize: &str, host: UserId, winners: u32, ends_unix: i64, req: &Requirements) -> CreateEmbed {
+#[allow(clippy::too_many_arguments)]
+fn active_embed(id: i64, prize: &str, host: UserId, winners: u32, ends_unix: i64, req: &Requirements, money: i64, guild_id: GuildId) -> CreateEmbed {
+    let money_line = if money > 0 { format!("\n💰 Kazanan başına: **{}**", crate::economy::cash(guild_id, money)) } else { String::new() };
     CreateEmbed::new()
         .title(format!("🎉 {prize}"))
         .description(format!(
             "Katılmak için **Katıl** butonuna bas!\n\n\
              ⏰ Bitiş: <t:{ends_unix}:R> (<t:{ends_unix}:f>)\n\
-             🏆 Kazanan sayısı: **{winners}**\n\
+             🏆 Kazanan sayısı: **{winners}**{money_line}\n\
              👤 Düzenleyen: {}{}",
             host.mention(),
             req.describe()

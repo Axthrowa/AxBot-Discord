@@ -96,6 +96,8 @@ pub struct LevelSettings {
     pub card_font: Option<String>,
     /// Seviye atlama duyurusuna resimli kart eklenir.
     pub levelup_card: bool,
+    /// Hafta sonu (Cumartesi-Pazar, Türkiye saati) XP yüzdesi (100 = artış yok).
+    pub weekend_percent: u16,
 }
 
 impl Default for LevelSettings {
@@ -124,6 +126,7 @@ impl Default for LevelSettings {
             card_background: None,
             card_font: None,
             levelup_card: false,
+            weekend_percent: 100,
         }
     }
 }
@@ -135,8 +138,15 @@ impl PluginConfig for LevelSettings {
 impl LevelSettings {
     /// Üyenin rollerine göre geçerli XP oranı: genel oran × en yüksek rol çarpanı.
     pub fn effective_rate(&self, roles: &[u64]) -> u16 {
+        let now = chrono::Utc::now() + chrono::Duration::hours(3);
+        self.rate_at(roles, chrono::Datelike::weekday(&now).number_from_monday() >= 6)
+    }
+
+    /// `effective_rate`, hafta sonu olup olmadığı dışarıdan verilerek (test edilebilir).
+    pub fn rate_at(&self, roles: &[u64], weekend: bool) -> u16 {
         let boost = self.role_boosts.iter().filter(|b| roles.contains(&b.role)).map(|b| b.percent).max().unwrap_or(100).max(100);
-        u16::try_from(u32::from(self.xp_rate) * u32::from(boost) / 100).unwrap_or(u16::MAX)
+        let weekend = if weekend { u32::from(self.weekend_percent.clamp(100, 500)) } else { 100 };
+        u16::try_from(u32::from(self.xp_rate) * u32::from(boost) / 100 * weekend / 100).unwrap_or(u16::MAX)
     }
 
     pub fn template(&self) -> &str {
@@ -225,6 +235,9 @@ mod tests {
         assert_eq!(settings.effective_rate(&[]), 150);
         assert_eq!(settings.effective_rate(&[1]), 300);
         assert_eq!(settings.effective_rate(&[1, 2, 9]), 450);
+        let weekend = LevelSettings { weekend_percent: 200, ..settings };
+        assert_eq!(weekend.rate_at(&[1], true), 600);
+        assert_eq!(weekend.rate_at(&[1], false), 300);
     }
 
     #[test]
