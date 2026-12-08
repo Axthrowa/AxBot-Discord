@@ -12,7 +12,8 @@ use poise::CreateReply;
 use super::moderation::{guild_id, reply_private};
 use crate::data::Context;
 use crate::economy::games::{self, Card, Outcome};
-use crate::economy::{self, cash, Claim, Rob, Work, MAX_BET, MIN_BET};
+use crate::economy::perks::{self, Grind, GrindResult};
+use crate::economy::{self, cash, Buy, Claim, Rob, Work, MIN_BET};
 use crate::error::Error;
 
 const COLOUR: serenity::Colour = serenity::Colour::from_rgb(241, 196, 15);
@@ -30,8 +31,15 @@ async fn send(ctx: Context<'_>, embed: CreateEmbed) -> Result<(), Error> {
 /// Bahsi okur, sınırları kontrol eder ve cüzdandan düşer. Olmadıysa kullanıcıya söyler.
 async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Option<i64>, Error> {
     let db = &ctx.data().db;
+    let settings = economy::load_settings(&ctx.data().settings, db, guild).await?;
+    if !settings.game_channels.is_empty() && !settings.game_channels.contains(&ctx.channel_id().get()) {
+        let list = settings.game_channels.iter().map(|c| format!("<#{c}>")).collect::<Vec<_>>().join(", ");
+        reply_private(ctx, format!("🎰 Bu sunucuda oyunlar yalnız şu kanallarda oynanır: {list}")).await?;
+        return Ok(None);
+    }
+    let max_bet = settings.bet_limit();
     let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
-    let available = wallet.min(i64::try_from(MAX_BET)?);
+    let available = wallet.min(i64::try_from(max_bet)?);
     let bet = match economy::parse_amount(input, available) {
         Ok(bet) => bet,
         Err(message) => {
@@ -39,8 +47,8 @@ async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Optio
             return Ok(None);
         }
     };
-    if bet < i64::try_from(MIN_BET)? || bet > i64::try_from(MAX_BET)? {
-        reply_private(ctx, format!("❌ Bahis {} ile {} arasında olmalı.", cash(guild, MIN_BET as i64), cash(guild, MAX_BET as i64))).await?;
+    if bet < i64::try_from(MIN_BET)? || bet > i64::try_from(max_bet)? {
+        reply_private(ctx, format!("❌ Bahis {} ile {} arasında olmalı.", cash(guild, MIN_BET as i64), cash(guild, i64::try_from(max_bet)?))).await?;
         return Ok(None);
     }
     if economy::spend(db, guild, ctx.author().id, bet).await?.is_none() {
@@ -48,6 +56,18 @@ async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Optio
         return Ok(None);
     }
     Ok(Some(bet))
+}
+
+/// Kazanç artışı varsa farkı ekler: (toplam kazanç, yeni cüzdan, açıklama).
+async fn apply_boost(ctx: Context<'_>, guild: GuildId, amount: i64, wallet: i64) -> Result<(i64, i64, String), Error> {
+    let data = ctx.data();
+    let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
+    let (extra, percent) = perks::boost_extra(&settings, amount);
+    if extra == 0 {
+        return Ok((amount, wallet, String::new()));
+    }
+    let wallet = economy::add(&data.db, guild, ctx.author().id, extra).await?;
+    Ok((amount + extra, wallet, format!(" ⚡ (%{percent} kazanç artışı)")))
 }
 
 // ===================== Temel =====================
@@ -79,8 +99,9 @@ pub async fn gunluk(ctx: Context<'_>) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
     match economy::claim_daily(&ctx.data().db, guild, ctx.author().id).await? {
         Claim::Ok { amount, wallet, streak } => {
+            let (amount, wallet, boost_text) = apply_boost(ctx, guild, amount, wallet).await?;
             let streak_text = if streak > 1 { format!("\n🔥 **{streak} günlük seri!** Yarın da gelirsen bonus artar.") } else { String::new() };
-            send(ctx, embed("🎁 Günlük ödül", format!("**{}** kazandın!{streak_text}\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
+            send(ctx, embed("🎁 Günlük ödül", format!("**{}** kazandın!{boost_text}{streak_text}\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
         }
         Claim::Wait(wait) => reply_private(ctx, format!("⏳ Günlük ödülünü zaten aldın. **{}** sonra tekrar gel.", economy::format_wait(wait))).await,
     }
@@ -108,7 +129,8 @@ pub async fn calis(
     }
     match economy::work(&ctx.data().db, guild, ctx.author().id).await? {
         Work::Ok { job, amount, wallet } => {
-            send(ctx, embed("💼 Mesai bitti", format!("{job} ve **{}** kazandın.\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
+            let (amount, wallet, boost_text) = apply_boost(ctx, guild, amount, wallet).await?;
+            send(ctx, embed("💼 Mesai bitti", format!("{job} ve **{}** kazandın.{boost_text}\nCüzdan: {}", cash(guild, amount), cash(guild, wallet)))).await
         }
         Work::Wait(wait) => reply_private(ctx, format!("😮‍💨 Biraz dinlen; **{}** sonra tekrar çalışabilirsin.", economy::format_wait(wait))).await,
     }
@@ -476,7 +498,20 @@ pub async fn magaza(ctx: Context<'_>) -> Result<(), Error> {
             .map(|item| {
                 let role = item.role().map_or_else(String::new, |r| format!(" → {}", r.mention()));
                 let desc = item.description.as_deref().map_or_else(String::new, |d| format!("\n  _{d}_"));
-                format!("**{}** — {}{role}{desc}", item.name, cash(guild, item.price))
+                let mut tags = Vec::new();
+                if item.usable {
+                    tags.push("kullanılabilir".to_owned());
+                }
+                match item.stock {
+                    Some(0) => tags.push("tükendi".to_owned()),
+                    Some(n) => tags.push(format!("stok {n}")),
+                    None => {}
+                }
+                if let Some(max) = item.max_per_user {
+                    tags.push(format!("kişi başı {max}"));
+                }
+                let tags = if tags.is_empty() { String::new() } else { format!(" · _{}_", tags.join(", ")) };
+                format!("**{}** — {}{role}{tags}{desc}", item.name, cash(guild, item.price))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -511,6 +546,11 @@ pub async fn satin_al(
     #[description = "Ürün adı"]
     #[autocomplete = "autocomplete_item"]
     name: String,
+    #[rename = "adet"]
+    #[description = "Kaç tane (kullanılabilir ürünlerde; varsayılan 1)"]
+    #[min = 1]
+    #[max = 100]
+    quantity: Option<i32>,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
     let db = &ctx.data().db;
@@ -518,28 +558,147 @@ pub async fn satin_al(
         return reply_private(ctx, format!("❌ Mağazada **{name}** adında ürün yok.")).await;
     };
     let user = ctx.author().id;
-    if let Some(role) = item.role() {
+    // Rol ürünü (kullanılamaz) bir kez alınır.
+    let role_on_buy = item.role().filter(|_| !item.usable);
+    let quantity = if role_on_buy.is_some() || item.auto_use { 1 } else { quantity.unwrap_or(1) };
+    if let Some(role) = role_on_buy {
         let has = ctx.author_member().await.is_some_and(|m| m.roles.contains(&role));
         if has {
             return reply_private(ctx, format!("Zaten {} rolün var.", role.mention())).await;
         }
     }
-    let Some(wallet) = economy::spend(db, guild, user, item.price).await? else {
-        let wallet = economy::account(db, guild, user).await?.wallet;
-        return reply_private(ctx, format!("❌ Yeterli paran yok. Fiyat: {}, cüzdan: {}.", cash(guild, item.price), cash(guild, wallet))).await;
+    let total = item.price.saturating_mul(i64::from(quantity));
+    let wallet = match economy::buy(db, guild, user, &item, quantity).await? {
+        Buy::Ok { wallet } => wallet,
+        Buy::NoMoney { wallet } => return reply_private(ctx, format!("❌ Yeterli paran yok. Tutar: {}, cüzdan: {}.", cash(guild, total), cash(guild, wallet))).await,
+        Buy::NoStock { left: 0 } => return reply_private(ctx, format!("❌ **{}** tükendi.", item.name)).await,
+        Buy::NoStock { left } => return reply_private(ctx, format!("❌ Stokta yalnız **{left}** tane **{}** kaldı.", item.name)).await,
+        Buy::Limit { max, have } => return reply_private(ctx, format!("❌ Bu üründen en fazla **{max}** tane tutabilirsin (envanterinde {have} var).")).await,
     };
-    if let Some(role) = item.role() {
+    if let Some(role) = role_on_buy {
         if let Err(e) = ctx.http().add_member_role(guild, user, role, Some("Mağaza satın alımı")).await {
-            economy::add(db, guild, user, item.price).await?;
+            economy::add(db, guild, user, total).await?;
+            if item.stock.is_some() {
+                // Stok da geri verilir.
+                let _ = sqlx::query("UPDATE shop_items SET stock = stock + $2 WHERE id = $1").bind(item.id).bind(quantity).execute(db).await;
+            }
             tracing::warn!(guild = %guild, role = %role, error = %e, "Mağaza rolü verilemedi");
             return reply_private(ctx, "❌ Rol verilemedi, paran iade edildi. (Botun rolü bu rolün üstünde olmalı.)").await;
         }
-    } else {
-        economy::add_to_inventory(db, guild, user, item.id).await?;
     }
     crate::achievements::bump(ctx.serenity_context(), ctx.data(), guild, ctx.author(), crate::achievements::Kind::Purchases, 1, Some(ctx.channel_id())).await;
-    let what = item.role().map_or_else(|| format!("**{}**", item.name), |r| format!("**{}** ({})", item.name, r.mention()));
-    send(ctx, embed("🛍️ Satın alındı", format!("{what} satın aldın! -{}\nCüzdan: {}", cash(guild, item.price), cash(guild, wallet)))).await
+    let what = role_on_buy.map_or_else(|| format!("**{}** ×{quantity}", item.name), |r| format!("**{}** ({})", item.name, r.mention()));
+    let custom = item.buy_message.as_deref().filter(|m| !m.trim().is_empty()).map(|m| format!("\n\n{}", economy::item_message(m, user, &item.name, i64::from(quantity))));
+    send(ctx, embed("🛍️ Satın alındı", format!("{what} satın aldın! -{}\nCüzdan: {}{}", cash(guild, total), cash(guild, wallet), custom.unwrap_or_default()))).await?;
+    if item.auto_use {
+        use_item(ctx, guild, &item).await?;
+    }
+    Ok(())
+}
+
+/// Envanterdeki ürünü kullanır: rolü varsa verilir, kullanma mesajı gönderilir, gerekirse ürün düşer.
+async fn use_item(ctx: Context<'_>, guild: GuildId, item: &economy::ShopItem) -> Result<(), Error> {
+    let db = &ctx.data().db;
+    let user = ctx.author().id;
+    if item.consume {
+        if economy::take_items(db, guild, user, item.id, 1).await?.is_none() {
+            return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
+        }
+    } else if economy::owned(db, guild, user, item.id).await? == 0 {
+        return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
+    }
+    if let Some(role) = item.role() {
+        if let Err(e) = ctx.http().add_member_role(guild, user, role, Some("Mağaza ürünü kullanıldı")).await {
+            if item.consume {
+                economy::give_items(db, guild, user, item.id, 1).await?;
+            }
+            tracing::warn!(guild = %guild, role = %role, error = %e, "Ürün rolü verilemedi");
+            return reply_private(ctx, "❌ Rol verilemedi, ürün envanterine geri kondu. (Botun rolü bu rolün üstünde olmalı.)").await;
+        }
+    }
+    let text = item
+        .use_message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map_or_else(|| format!("{} **{}** kullandı! ✨", user.mention(), item.name), |m| economy::item_message(m, user, &item.name, 1));
+    ctx.send(CreateReply::default().content(text).allowed_mentions(serenity::CreateAllowedMentions::new().users([user]))).await?;
+    Ok(())
+}
+
+/// Envanterindeki bir ürünü kullan.
+#[poise::command(slash_command, guild_only, rename = "kullan", category = "Ekonomi")]
+pub async fn kullan(
+    ctx: Context<'_>,
+    #[rename = "ürün"]
+    #[description = "Ürün adı"]
+    #[autocomplete = "autocomplete_item"]
+    name: String,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let Some(item) = economy::find_item(&ctx.data().db, guild, &name).await? else {
+        return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
+    };
+    if !item.usable {
+        return reply_private(ctx, format!("**{}** kullanılabilen bir ürün değil.", item.name)).await;
+    }
+    use_item(ctx, guild, &item).await
+}
+
+/// Envanterindeki bir ürünü başka üyeye hediye et.
+#[poise::command(slash_command, guild_only, rename = "hediye-et", category = "Ekonomi")]
+pub async fn hediye_et(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Kime"]
+    user: serenity::User,
+    #[rename = "ürün"]
+    #[description = "Ürün adı"]
+    #[autocomplete = "autocomplete_item"]
+    name: String,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    if user.bot || user.id == ctx.author().id {
+        return reply_private(ctx, "❌ Kendine ya da bir bota hediye veremezsin.").await;
+    }
+    let db = &ctx.data().db;
+    let Some(item) = economy::find_item(db, guild, &name).await? else {
+        return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
+    };
+    if let Some(max) = item.max_per_user {
+        if economy::owned(db, guild, user.id, item.id).await? >= max {
+            return reply_private(ctx, format!("❌ {} bu üründen tutabileceği en fazla adede ({max}) ulaştı.", user.id.mention())).await;
+        }
+    }
+    if !economy::gift(db, guild, ctx.author().id, user.id, item.id).await? {
+        return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
+    }
+    send(ctx, embed("🎁 Hediye", format!("{} adlı üyeye **{}** hediye ettin!", user.id.mention(), item.name))).await
+}
+
+/// Suç işle: büyük kazanç ya da ceza (2 saatte bir).
+#[poise::command(slash_command, guild_only, rename = "suç", category = "Ekonomi")]
+pub async fn suc(ctx: Context<'_>) -> Result<(), Error> {
+    grind_command(ctx, Grind::Crime).await
+}
+
+/// Dilen: az ama garanti para (10 dakikada bir).
+#[poise::command(slash_command, guild_only, rename = "dilen", category = "Ekonomi")]
+pub async fn dilen(ctx: Context<'_>) -> Result<(), Error> {
+    grind_command(ctx, Grind::Beg).await
+}
+
+async fn grind_command(ctx: Context<'_>, kind: Grind) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let data = ctx.data();
+    let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
+    match perks::grind(&data.db, &data.redis, guild, ctx.author().id, kind, &settings).await? {
+        GrindResult::Done(text, change, wallet) if change >= 0 => {
+            let title = if kind == Grind::Crime { "🦹 Suç" } else { "🥺 Dilenme" };
+            send(ctx, embed(title, format!("{text} ve **{}** kazandın.\nCüzdan: {}", cash(guild, change), cash(guild, wallet)))).await
+        }
+        GrindResult::Done(text, change, wallet) => send(ctx, embed("🚓 Yakalandın", format!("{text}: **-{}**\nCüzdan: {}", cash(guild, -change), cash(guild, wallet)))).await,
+        GrindResult::Wait(seconds) => reply_private(ctx, format!("⏳ **{}** sonra tekrar deneyebilirsin.", economy::format_wait(Duration::from_secs(seconds)))).await,
+    }
 }
 
 /// Satın aldığın ürünler.
@@ -577,6 +736,7 @@ pub async fn magaza_yonet(_ctx: Context<'_>) -> Result<(), Error> {
 
 /// Mağazaya ürün veya satılık rol ekler (aynı adla eklersen günceller).
 #[poise::command(slash_command, guild_only, rename = "ekle")]
+#[allow(clippy::too_many_arguments)]
 async fn magaza_ekle(
     ctx: Context<'_>,
     #[rename = "ad"]
@@ -592,6 +752,19 @@ async fn magaza_ekle(
     #[description = "Kısa açıklama"]
     #[max_length = 150]
     description: Option<String>,
+    #[rename = "kullanılabilir"]
+    #[description = "Envantere girsin, /ekonomi kullan ile kullanılsın (rol varsa kullanınca verilir)"]
+    usable: Option<bool>,
+    #[rename = "stok"]
+    #[description = "Satılacak toplam adet (boşsa sınırsız)"]
+    #[min = 0]
+    #[max = 1000000]
+    stock: Option<i32>,
+    #[rename = "kişi-başı"]
+    #[description = "Bir üyenin en fazla tutabileceği adet"]
+    #[min = 1]
+    #[max = 1000]
+    max_per_user: Option<i32>,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
     if let Some(role) = &rol {
@@ -599,7 +772,18 @@ async fn magaza_ekle(
             return reply_private(ctx, format!("❌ {reason}")).await;
         }
     }
-    if let Err(e) = economy::add_item(&ctx.data().db, guild, &name, i64::from(price), rol.as_ref().map(|r| r.id), description.as_deref()).await {
+    let item = economy::NewItem {
+        name: &name,
+        price: i64::from(price),
+        role: rol.as_ref().map(|r| r.id),
+        description: description.as_deref(),
+        usable: usable.unwrap_or(false),
+        consume: true,
+        stock,
+        max_per_user,
+        ..economy::NewItem::default()
+    };
+    if let Err(e) = economy::add_item(&ctx.data().db, guild, &item).await {
         return reply_private(ctx, format!("❌ {e}")).await;
     }
     reply_private(ctx, format!("✅ **{}** mağazada: {}", name.trim(), cash(guild, i64::from(price)))).await
@@ -629,7 +813,7 @@ async fn magaza_sil(
     guild_only,
     rename = "ekonomi-yönet",
     default_member_permissions = "MANAGE_GUILD",
-    subcommands("eko_ver", "eko_al", "eko_sifirla"),
+    subcommands("eko_ver", "eko_al", "eko_urun_ver", "eko_urun_al", "eko_sifirla"),
     subcommand_required,
     category = "Ekonomi"
 )]
@@ -671,6 +855,63 @@ async fn eko_al(
     reply_private(ctx, format!("✅ {} adlı üyenin cüzdanından para alındı. Cüzdanı: {}", user.id.mention(), cash(guild, wallet))).await
 }
 
+/// Bir üyenin envanterine ürün koyar (stoktan düşmez).
+#[poise::command(slash_command, guild_only, rename = "ürün-ver")]
+async fn eko_urun_ver(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Üye"]
+    user: serenity::User,
+    #[rename = "ürün"]
+    #[description = "Ürün adı"]
+    #[autocomplete = "autocomplete_item"]
+    name: String,
+    #[rename = "adet"]
+    #[description = "Kaç tane (varsayılan 1)"]
+    #[min = 1]
+    #[max = 1000]
+    quantity: Option<i32>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let db = &ctx.data().db;
+    let Some(item) = economy::find_item(db, guild, &name).await? else {
+        return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
+    };
+    let n = quantity.unwrap_or(1);
+    economy::give_items(db, guild, user.id, item.id, n).await?;
+    reply_private(ctx, format!("✅ {} adlı üyeye **{}** ×{n} verildi.", user.id.mention(), item.name)).await
+}
+
+/// Bir üyenin envanterinden ürün alır.
+#[poise::command(slash_command, guild_only, rename = "ürün-al")]
+async fn eko_urun_al(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Üye"]
+    user: serenity::User,
+    #[rename = "ürün"]
+    #[description = "Ürün adı"]
+    #[autocomplete = "autocomplete_item"]
+    name: String,
+    #[rename = "adet"]
+    #[description = "Kaç tane (varsayılan 1)"]
+    #[min = 1]
+    #[max = 1000]
+    quantity: Option<i32>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let db = &ctx.data().db;
+    let Some(item) = economy::find_item(db, guild, &name).await? else {
+        return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
+    };
+    let n = quantity.unwrap_or(1);
+    let text = match economy::take_items(db, guild, user.id, item.id, n).await? {
+        Some(left) => format!("✅ {} adlı üyeden **{}** ×{n} alındı (kalan {left}).", user.id.mention(), item.name),
+        None => format!("❌ {} adlı üyede {n} tane **{}** yok.", user.id.mention(), item.name),
+    };
+    reply_private(ctx, text).await
+}
+
 /// Bir üyenin tüm parasını ve envanterini sıfırlar.
 #[poise::command(slash_command, guild_only, rename = "sıfırla")]
 async fn eko_sifirla(
@@ -704,7 +945,11 @@ async fn eko_sifirla(
         "blackjack",
         "magaza",
         "satin_al",
+        "kullan",
+        "hediye_et",
         "envanter",
+        "suc",
+        "dilen",
         "super::stocks::borsa"
     ),
     subcommand_required,

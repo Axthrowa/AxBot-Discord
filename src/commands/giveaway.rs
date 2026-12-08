@@ -58,6 +58,11 @@ async fn baslat(
     #[rename = "ek_şans_rolü"]
     #[description = "Bu roldekiler 2 kat şanslı (ör. takviyeciler)"]
     bonus_role: Option<serenity::Role>,
+    #[rename = "para_ödülü"]
+    #[description = "Her kazananın cüzdanına eklenecek ekonomi parası"]
+    #[min = 1]
+    #[max = 100000000]
+    money: Option<u32>,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let length = match duration::parse(&length) {
@@ -86,6 +91,7 @@ async fn baslat(
                 min_account_days: min_account_days.unwrap_or(0).min(giveaway::MAX_ACCOUNT_DAYS),
                 bonus_role: bonus_role.map(|r| r.id).filter(|r| *r != guild_id.everyone_role()),
             },
+            money: i64::from(money.unwrap_or(0)),
         },
     )
     .await?;

@@ -486,6 +486,7 @@ P | çekiliş başlat | gereken_rol | required_role | Only members with this rol
 P | çekiliş başlat | en_az_seviye | min_level | Lowest level needed to join
 P | çekiliş başlat | hesap_yaşı | account_age | Minimum account age in days (against fake accounts)
 P | çekiliş başlat | ek_şans_rolü | bonus_role | Members with this role get double chance (e.g. boosters)
+P | çekiliş başlat | para_ödülü | money_prize | Economy money added to each winner's wallet
 C | çekiliş bitir | end | Ends the giveaway now and picks the winners.
 P | çekiliş bitir | numara | number | Giveaway number (shown under the message)
 C | çekiliş yeniden-çek | reroll | Picks new winners for a finished giveaway.
@@ -659,6 +660,14 @@ P | ekonomi blackjack | bahis | bet | Bet (e.g. 100, 1k, hepsi = all)
 C | ekonomi mağaza | shop | Server shop.
 C | ekonomi satın-al | buy | Buy an item from the shop.
 P | ekonomi satın-al | ürün | item | Item name
+P | ekonomi satın-al | adet | quantity | How many (for usable items; default 1)
+C | ekonomi kullan | use | Use an item from your inventory.
+P | ekonomi kullan | ürün | item | Item name
+C | ekonomi hediye-et | gift | Gift an item from your inventory to another member.
+P | ekonomi hediye-et | üye | member | To whom
+P | ekonomi hediye-et | ürün | item | Item name
+C | ekonomi suç | crime | Commit a crime: big win or a fine (every 2 hours).
+C | ekonomi dilen | beg | Beg: a little but guaranteed money (every 10 minutes).
 C | ekonomi envanter | inventory | Items you bought.
 P | ekonomi envanter | kullanıcı | user | Member to look at (empty = you)
 C | ekonomi borsa | stocks | Fake stock market: buy and sell shares of made-up companies.
@@ -813,6 +822,9 @@ P | mağaza-yönet ekle | ad | name | Item name
 P | mağaza-yönet ekle | fiyat | price | Price
 P | mağaza-yönet ekle | rol | role | Role given to the buyer (optional)
 P | mağaza-yönet ekle | açıklama | description | Short description
+P | mağaza-yönet ekle | kullanılabilir | usable | Goes to the inventory and is used with /ekonomi kullan (a role is given on use)
+P | mağaza-yönet ekle | stok | stock | Total amount for sale (empty = unlimited)
+P | mağaza-yönet ekle | kişi-başı | per-member | Most a member can hold
 C | mağaza-yönet sil | remove | Removes an item from the shop.
 P | mağaza-yönet sil | ürün | item | Item name
 C | ekonomi-yönet | economy-admin | Manage members' money (admins).
@@ -822,6 +834,14 @@ P | ekonomi-yönet ver | miktar | amount | Amount
 C | ekonomi-yönet al | take | Takes money from a member's wallet.
 P | ekonomi-yönet al | üye | member | Member
 P | ekonomi-yönet al | miktar | amount | Amount
+C | ekonomi-yönet ürün-ver | give-item | Puts an item in a member's inventory (does not use stock).
+P | ekonomi-yönet ürün-ver | üye | member | Member
+P | ekonomi-yönet ürün-ver | ürün | item | Item name
+P | ekonomi-yönet ürün-ver | adet | quantity | How many (default 1)
+C | ekonomi-yönet ürün-al | take-item | Takes an item from a member's inventory.
+P | ekonomi-yönet ürün-al | üye | member | Member
+P | ekonomi-yönet ürün-al | ürün | item | Item name
+P | ekonomi-yönet ürün-al | adet | quantity | How many (default 1)
 C | ekonomi-yönet sıfırla | reset | Resets all of a member's money and inventory.
 P | ekonomi-yönet sıfırla | üye | member | Member
 C | istatistik | stats | Server activity, message, voice, and leaderboard statistics.

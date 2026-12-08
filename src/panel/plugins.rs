@@ -562,6 +562,8 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("sayi") => "<div class=\"flash err\">❌ Sayı izin verilen aralıkta değil.</div>",
         Some("tarih") => "<div class=\"flash err\">❌ Tarih okunamadı ya da bitiş başlangıçtan önce.</div>",
         Some("deneme") => "<div class=\"flash err\">❌ Deneme mesajı gönderilemedi; nedeni listede zamanlayıcının altında yazıyor.</div>",
+        Some("artis") => "<div class=\"flash err\">❌ Kazanç artışlarından biri okunamadı. Biçim: <code>cmt,paz 0-24 100</code> (günler, saat aralığı, yüzde 1-500).</div>",
+        Some("onay") => "<div class=\"flash err\">❌ Ekonomiyi sıfırlamak için onay kutusuna <code>SIFIRLA</code> yazmalısın. Hiçbir şey kaydedilmedi.</div>",
         Some("kalip") => "<div class=\"flash err\">❌ Özel kalıplardan biri geçersiz ya da çok büyük; kaydedilmedi.</div>",
         Some("saat") => "<div class=\"flash err\">❌ Saat okunamadı: <code>SS:DD</code> biçiminde yaz (ör. 09:00).</div>",
         Some("uye") => "<div class=\"flash err\">❌ Üye listesi okunamadı: kullanıcı kimliklerini ya da etiketlerini virgülle ayır.</div>",
