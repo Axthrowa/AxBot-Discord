@@ -51,10 +51,12 @@ pub enum Kind {
     Tiktok,
     #[name = "Rumble (kanal adı; video ve canlı yayınlar)"]
     Rumble,
+    #[name = "Oyun güncellemeleri (Steam uygulama kimliği ya da mağaza bağlantısı)"]
+    Steam,
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [Self::Reddit, Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok, Self::Rumble];
+    pub const ALL: [Self; 9] = [Self::Reddit, Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok, Self::Rumble, Self::Steam];
 
     /// Köprü üzerindeki yol (RSSHub adresleme düzeni); köprü gerektirmeyen türlerde `None`.
     fn bridge_path(self, name: &str) -> Option<String> {
@@ -76,6 +78,7 @@ impl Kind {
             Self::Instagram => "instagram",
             Self::Tiktok => "tiktok",
             Self::Rumble => "rumble",
+            Self::Steam => "steam",
         }
     }
 
@@ -93,6 +96,7 @@ impl Kind {
             Self::Instagram => "Instagram",
             Self::Tiktok => "TikTok",
             Self::Rumble => "Rumble",
+            Self::Steam => "Steam",
         }
     }
 
@@ -106,6 +110,7 @@ impl Kind {
             Self::Instagram => "📸",
             Self::Tiktok => "🎵",
             Self::Rumble => "🟢",
+            Self::Steam => "🎮",
         }
     }
 
@@ -117,6 +122,7 @@ impl Kind {
             Self::Podcast => "**{kaynak}** yeni bölüm yayınladı: **{başlık}**\n{bağlantı}",
             Self::X | Self::Instagram | Self::Tiktok => "**{kaynak}** yeni bir paylaşım yaptı:\n{bağlantı}",
             Self::Rumble => "**{kaynak}** Rumble'da: **{başlık}**\n{bağlantı}",
+            Self::Steam => "🎮 **{kaynak}** güncellemesi: **{başlık}**\n{bağlantı}",
         }
     }
 }
@@ -237,6 +243,11 @@ fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<
             }
             Ok((format!("https://bsky.app/profile/{handle}/rss"), format!("@{handle}")))
         }
+        Kind::Steam => {
+            let app = steam_app_id(input).ok_or("Steam uygulama kimliğini (ör. `730`) ya da mağaza bağlantısını (`store.steampowered.com/app/730/...`) yaz.")?;
+            // Akış başlığı ("Counter-Strike 2 - Steam News") görünen ad olur.
+            Ok((format!("https://store.steampowered.com/feeds/news/app/{app}/?l=turkish"), String::new()))
+        }
         Kind::Rss | Kind::Podcast => {
             let ok = input.starts_with("https://") && input.len() <= 400 && url::Url::parse(input).is_ok_and(|u| u.host_str().is_some());
             if !ok {
@@ -245,6 +256,16 @@ fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<
             Ok((input.to_owned(), String::new()))
         }
     }
+}
+
+/// "730" ya da "https://store.steampowered.com/app/730/Counter_Strike_2/" → 730.
+pub fn steam_app_id(input: &str) -> Option<u32> {
+    let input = input.trim();
+    let raw = match input.find("/app/") {
+        Some(i) => input[i + "/app/".len()..].split(['/', '?', '#']).next().unwrap_or_default(),
+        None => input,
+    };
+    raw.parse::<u32>().ok().filter(|id| *id > 0)
 }
 
 pub fn extract_reddit_sub(url: &str) -> Option<String> {
@@ -963,6 +984,12 @@ mod tests {
         assert_eq!(resolve_source(Kind::Rumble, "https://rumble.com/user/ad_soyad/").map(|r| r.0), Ok("https://rumble.com/user/ad_soyad".to_owned()));
         assert!(resolve_source(Kind::Rumble, "a b").is_err());
         assert!(resolve_source(Kind::Rumble, "ad.soyad").is_err());
+        assert_eq!(steam_app_id("730"), Some(730));
+        assert_eq!(steam_app_id("https://store.steampowered.com/app/570/Dota_2/?l=turkish"), Some(570));
+        assert_eq!(steam_app_id("abc"), None);
+        assert_eq!(steam_app_id("0"), None);
+        assert_eq!(resolve_source(Kind::Steam, "730").map(|r| r.0), Ok("https://store.steampowered.com/feeds/news/app/730/?l=turkish".to_owned()));
+        assert!(resolve_source(Kind::Steam, "counter strike").is_err());
     }
 
     #[test]
@@ -1104,6 +1131,7 @@ mod tests {
             (Kind::Rss, "https://blog.rust-lang.org/feed.xml"),
             (Kind::Podcast, "https://feeds.npr.org/510289/podcast.xml"),
             (Kind::Rumble, "Bongino"),
+            (Kind::Steam, "730"),
         ] {
             let started = std::time::Instant::now();
             match prepare(kind, source, 1, None, None, 1).await {
