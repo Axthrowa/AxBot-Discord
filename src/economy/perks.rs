@@ -27,6 +27,8 @@ pub struct EarnBoost {
     pub start_hour: u8,
     pub end_hour: u8,
     pub percent: u32,
+    /// `true`: kazanca değil kayba uygulanır (kaybedilen bahsin / cezanın yüzdesi geri verilir, en fazla %100).
+    pub losses: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -43,9 +45,10 @@ fn local_now() -> (u8, u8) {
 }
 
 /// O anda geçerli en yüksek artış yüzdesi (artışlar toplanmaz).
-pub fn active_percent(boosts: &[EarnBoost], weekday: u8, hour: u8) -> u32 {
+pub fn active_percent(boosts: &[EarnBoost], weekday: u8, hour: u8, losses: bool) -> u32 {
     boosts
         .iter()
+        .filter(|b| b.losses == losses)
         .filter(|b| b.days.is_empty() || b.days.contains(&weekday))
         .filter(|b| b.start_hour <= hour && hour < b.end_hour)
         .map(|b| b.percent.min(MAX_BOOST_PERCENT))
@@ -56,17 +59,28 @@ pub fn active_percent(boosts: &[EarnBoost], weekday: u8, hour: u8) -> u32 {
 /// Kazanca eklenecek miktar (şu an için).
 pub fn boost_extra(settings: &EconomySettings, amount: i64) -> (i64, u32) {
     let (weekday, hour) = local_now();
-    let percent = active_percent(&settings.boosts, weekday, hour);
+    let percent = active_percent(&settings.boosts, weekday, hour, false);
     (amount.max(0).saturating_mul(i64::from(percent)) / 100, percent)
+}
+
+/// Kayıp artışı: kaybedilen miktarın geri verilecek kısmı (en fazla tamamı).
+pub fn loss_refund(settings: &EconomySettings, lost: i64) -> i64 {
+    let (weekday, hour) = local_now();
+    let percent = active_percent(&settings.boosts, weekday, hour, true).min(100);
+    lost.max(0).saturating_mul(i64::from(percent)) / 100
 }
 
 /// Panel metni: her satır `günler saat yüzde`, ör. `cmt,paz 0-24 100` ya da `her 20-22 50`.
 pub fn parse_boosts(text: &str) -> Result<Vec<EarnBoost>, String> {
     let mut out = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let mut parts: Vec<&str> = line.split_whitespace().collect();
+        let losses = parts.last().is_some_and(|p| p.to_lowercase() == "kayıp" || p.to_lowercase() == "kayip");
+        if losses {
+            parts.pop();
+        }
         let [days, hours, percent] = parts.as_slice() else {
-            return Err(format!("“{line}”: üç parça olmalı (günler, saat aralığı, yüzde)."));
+            return Err(format!("“{line}”: üç parça olmalı (günler, saat aralığı, yüzde; kayba uygulanacaksa sona `kayıp`)."));
         };
         let days: Vec<u8> = if days.eq_ignore_ascii_case("her") {
             Vec::new()
@@ -85,7 +99,7 @@ pub fn parse_boosts(text: &str) -> Result<Vec<EarnBoost>, String> {
         if !(1..=MAX_BOOST_PERCENT).contains(&percent) {
             return Err(format!("Yüzde 1 ile {MAX_BOOST_PERCENT} arasında olmalı."));
         }
-        out.push(EarnBoost { days, start_hour, end_hour, percent });
+        out.push(EarnBoost { days, start_hour, end_hour, percent, losses });
     }
     if out.len() > MAX_BOOSTS {
         return Err(format!("En fazla {MAX_BOOSTS} artış."));
@@ -102,7 +116,7 @@ pub fn boosts_text(boosts: &[EarnBoost]) -> String {
             } else {
                 b.days.iter().filter_map(|d| DAY_NAMES.get(usize::from(*d).wrapping_sub(1))).copied().collect::<Vec<_>>().join(",")
             };
-            format!("{days} {}-{} {}", b.start_hour, b.end_hour, b.percent)
+            format!("{days} {}-{} {}{}", b.start_hour, b.end_hour, b.percent, if b.losses { " kayıp" } else { "" })
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -251,7 +265,10 @@ pub async fn grind(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id:
     }
     let (text, change) = match kind {
         Grind::Crime if rand_util::below(100) < 55 => (pick(CRIMES), i64::try_from(200 + rand_util::below(601))?),
-        Grind::Crime => ("Polis seni suçüstü yakaladı, ceza ödedin", -i64::try_from(100 + rand_util::below(301))?),
+        Grind::Crime => {
+            let fine = i64::try_from(100 + rand_util::below(301))?;
+            ("Polis seni suçüstü yakaladı, ceza ödedin", -(fine - loss_refund(settings, fine)))
+        }
         Grind::Beg => (pick(BEGS), i64::try_from(rand_util::below(61))?),
     };
     let change = if change > 0 { change + boost_extra(settings, change).0 } else { change };
@@ -265,12 +282,13 @@ mod tests {
 
     #[test]
     fn boosts_parse_and_apply() {
-        let boosts = parse_boosts("cmt,paz 0-24 100\nher 20-22 50").unwrap_or_default();
-        assert_eq!(boosts.len(), 2);
-        assert_eq!(active_percent(&boosts, 6, 10), 100);
-        assert_eq!(active_percent(&boosts, 1, 21), 50);
-        assert_eq!(active_percent(&boosts, 1, 22), 0);
-        assert_eq!(boosts_text(&boosts), "cmt,paz 0-24 100\nher 20-22 50");
+        let boosts = parse_boosts("cmt,paz 0-24 100\nher 20-22 50\nher 0-24 25 kayıp").unwrap_or_default();
+        assert_eq!(boosts.len(), 3);
+        assert_eq!(active_percent(&boosts, 6, 10, false), 100);
+        assert_eq!(active_percent(&boosts, 1, 21, false), 50);
+        assert_eq!(active_percent(&boosts, 1, 22, false), 0);
+        assert_eq!(active_percent(&boosts, 1, 22, true), 25);
+        assert_eq!(boosts_text(&boosts), "cmt,paz 0-24 100\nher 20-22 50\nher 0-24 25 kayıp");
         assert!(parse_boosts("cuma 0-24 10").is_err());
         assert!(parse_boosts("her 22-20 10").is_err());
         assert!(parse_boosts("her 0-24 900").is_err());

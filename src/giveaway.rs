@@ -82,6 +82,17 @@ pub struct NewGiveaway<'a> {
     pub requirements: Requirements,
     /// Her kazananın cüzdanına eklenecek para (0 = yok).
     pub money: i64,
+    /// Her kazanana verilecek XP (0 = yok).
+    pub xp: i64,
+}
+
+/// En yüksek XP ödülü (kazanan başına).
+pub const MAX_XP_PRIZE: u32 = 1_000_000;
+
+/// Ödül dağıtmak için gerekenler (XP Redis'te tutulur).
+pub struct Payout<'a> {
+    pub leveling: &'a crate::leveling::Leveling,
+    pub redis: &'a redis::aio::ConnectionManager,
 }
 
 /// En yüksek para ödülü (kazanan başına).
@@ -97,8 +108,8 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
     let ends_at = chrono::DateTime::<chrono::Utc>::from_timestamp(ends_unix, 0).ok_or_else(|| anyhow!("geçersiz süre"))?;
 
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO giveaways (guild_id, channel_id, host_id, prize, winner_count, ends_at, required_role, min_level, min_account_days, bonus_role, money_prize)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        "INSERT INTO giveaways (guild_id, channel_id, host_id, prize, winner_count, ends_at, required_role, min_level, min_account_days, bonus_role, money_prize, xp_prize)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
     )
     .bind(snowflake(g.guild_id.get())?)
     .bind(snowflake(g.channel_id.get())?)
@@ -111,6 +122,7 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
     .bind(i32::try_from(g.requirements.min_account_days)?)
     .bind(role_col(g.requirements.bonus_role)?)
     .bind(g.money.max(0))
+    .bind(g.xp.max(0))
     .fetch_one(db)
     .await?;
 
@@ -119,7 +131,7 @@ pub async fn create(http: &Http, db: &PgPool, scheduler: &Scheduler, g: NewGivea
         .send_message(
             http,
             CreateMessage::new()
-                .embed(active_embed(id, g.prize, g.host, g.winners, ends_unix, &g.requirements, g.money, g.guild_id))
+                .embed(active_embed(id, g.prize, g.host, g.winners, ends_unix, &g.requirements, (g.money, g.xp), g.guild_id))
                 .components(vec![button(id, false)]),
         )
         .await;
@@ -254,14 +266,15 @@ struct Row {
     winner_count: i32,
     ends_unix: i64,
     money_prize: i64,
+    xp_prize: i64,
 }
 
 /// Çekilişi bitirir (zamanlayıcıdan veya `/çekiliş bitir` ile). Zaten bittiyse bir şey yapmaz.
-pub async fn end(http: &Http, db: &PgPool, id: i64) -> anyhow::Result<()> {
+pub async fn end(http: &Http, db: &PgPool, payout: &Payout<'_>, id: i64) -> anyhow::Result<()> {
     let row: Option<Row> = sqlx::query_as(
         "UPDATE giveaways SET ended = TRUE WHERE id = $1 AND NOT ended
          RETURNING guild_id, channel_id, message_id, host_id, prize, winner_count,
-                   EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix, money_prize",
+                   EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix, money_prize, xp_prize",
     )
     .bind(id)
     .fetch_optional(db)
@@ -293,28 +306,22 @@ pub async fn end(http: &Http, db: &PgPool, id: i64) -> anyhow::Result<()> {
         let _ = channel.edit_message(http, message_id, edit).await;
     }
     announce(http, channel, id, &row.prize, &winners, false).await?;
-    // Para ödülü yalnız ilk çekişte verilir (yeniden çekmede verilmez).
-    if row.money_prize > 0 && !winners.is_empty() {
-        let guild_id = GuildId::new(to_id(Some(row.guild_id)).ok_or_else(|| anyhow!("geçersiz sunucu"))?);
-        for winner in &winners {
-            crate::economy::add(db, guild_id, *winner, row.money_prize).await?;
-        }
-        let _ = channel.say(http, format!("💰 Kazananların cüzdanına **{}** eklendi.", crate::economy::cash(guild_id, row.money_prize))).await;
-    }
+    let guild_id = GuildId::new(to_id(Some(row.guild_id)).ok_or_else(|| anyhow!("geçersiz sunucu"))?);
+    pay(http, db, payout, guild_id, channel, &winners, (row.money_prize, row.xp_prize)).await?;
     info!(guild = row.guild_id, giveaway = id, winners = winners.len(), "Çekiliş bitti");
     Ok(())
 }
 
 /// Bitmiş çekiliş için yeni kazanan(lar) seçer; önceki kazananlar hariç tutulur.
-pub async fn reroll(http: &Http, db: &PgPool, guild_id: GuildId, id: i64, count: u32) -> anyhow::Result<Vec<UserId>> {
-    let row: Option<(i64, String, bool, Vec<i64>)> = sqlx::query_as(
-        "SELECT channel_id, prize, ended, winners FROM giveaways WHERE id = $1 AND guild_id = $2",
+pub async fn reroll(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, id: i64, count: u32) -> anyhow::Result<Vec<UserId>> {
+    let row: Option<(i64, String, bool, Vec<i64>, i64, i64)> = sqlx::query_as(
+        "SELECT channel_id, prize, ended, winners, money_prize, xp_prize FROM giveaways WHERE id = $1 AND guild_id = $2",
     )
     .bind(id)
     .bind(snowflake(guild_id.get())?)
     .fetch_optional(db)
     .await?;
-    let Some((channel, prize, ended, previous)) = row else {
+    let Some((channel, prize, ended, previous, money, xp)) = row else {
         bail!("çekiliş bulunamadı");
     };
     if !ended {
@@ -325,7 +332,35 @@ pub async fn reroll(http: &Http, db: &PgPool, guild_id: GuildId, id: i64, count:
     let winners = draw(db, id, usize::try_from(count).unwrap_or(1), &previous).await?;
     let channel = ChannelId::new(to_id(Some(channel)).ok_or_else(|| anyhow!("geçersiz kanal"))?);
     announce(http, channel, id, &prize, &winners, true).await?;
+    // Yeni kazananlar da ödülü alır; sonraki yeniden çekmede tekrar seçilmesinler diye listeye eklenir.
+    let all: Vec<i64> = previous.iter().chain(&winners).map(|w| snowflake(w.get())).collect::<Result<_, _>>()?;
+    sqlx::query("UPDATE giveaways SET winners = $1 WHERE id = $2").bind(&all).bind(id).execute(db).await?;
+    pay(http, db, payout, guild_id, channel, &winners, (money, xp)).await?;
     Ok(winners)
+}
+
+/// Kazananlara para ve XP ödülünü verir, kanala tek satır yazar.
+async fn pay(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, channel: ChannelId, winners: &[UserId], (money, xp): (i64, i64)) -> anyhow::Result<()> {
+    if winners.is_empty() || (money <= 0 && xp <= 0) {
+        return Ok(());
+    }
+    for winner in winners {
+        if money > 0 {
+            crate::economy::add(db, guild_id, *winner, money).await?;
+        }
+        if xp > 0 {
+            payout.leveling.add_xp(db, payout.redis, guild_id, *winner, xp).await?;
+        }
+    }
+    let mut parts = Vec::new();
+    if money > 0 {
+        parts.push(format!("💰 **{}**", crate::economy::cash(guild_id, money)));
+    }
+    if xp > 0 {
+        parts.push(format!("✨ **{xp} XP**"));
+    }
+    let _ = channel.say(http, format!("Kazananlara verildi: {}", parts.join(" + "))).await;
+    Ok(())
 }
 
 /// Bu sunucudaki bitmemiş çekilişin numarası geçerli mi?
@@ -410,8 +445,11 @@ fn button(id: i64, ended: bool) -> CreateActionRow {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn active_embed(id: i64, prize: &str, host: UserId, winners: u32, ends_unix: i64, req: &Requirements, money: i64, guild_id: GuildId) -> CreateEmbed {
-    let money_line = if money > 0 { format!("\n💰 Kazanan başına: **{}**", crate::economy::cash(guild_id, money)) } else { String::new() };
+fn active_embed(id: i64, prize: &str, host: UserId, winners: u32, ends_unix: i64, req: &Requirements, (money, xp): (i64, i64), guild_id: GuildId) -> CreateEmbed {
+    let mut money_line = if money > 0 { format!("\n💰 Kazanan başına: **{}**", crate::economy::cash(guild_id, money)) } else { String::new() };
+    if xp > 0 {
+        money_line.push_str(&format!("\n✨ Kazanan başına: **{xp} XP**"));
+    }
     CreateEmbed::new()
         .title(format!("🎉 {prize}"))
         .description(format!(

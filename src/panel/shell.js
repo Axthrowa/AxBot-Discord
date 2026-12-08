@@ -814,3 +814,31 @@
     }
   });
 })();
+
+/* Küçük görsel yükleme: dosya, gizli alana data URL olarak yazılır (ör. para ikonu). */
+(function () {
+  const en = document.documentElement.lang === "en";
+  document.querySelectorAll("input[type=file][data-into]").forEach(function (input) {
+    input.addEventListener("change", function () {
+      const target = input.form && input.form.querySelector('input[name="' + input.dataset.into + '"]');
+      const file = input.files && input.files[0];
+      if (!target) return;
+      target.value = "";
+      input.setCustomValidity("");
+      if (!file) return;
+      const max = Number(input.dataset.max || 0);
+      if (max && file.size > max) {
+        input.setCustomValidity(en ? "The file is too large." : "Dosya çok büyük.");
+        input.reportValidity();
+        input.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = function () {
+        target.value = String(reader.result || "");
+        target.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      reader.readAsDataURL(file);
+    });
+  });
+})();

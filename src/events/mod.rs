@@ -127,6 +127,10 @@ async fn handle_inner(
                         data.animals.on_message(ctx, msg.channel_id).await;
                     }
                 }
+                // Ekonomi sohbet sandığı (ayar önbellekte; kapalıysa hemen döner).
+                if let Ok(eco) = crate::economy::load_settings(&data.settings, &data.db, guild_id).await {
+                    crate::economy::progress::on_message(ctx, guild_id, msg.channel_id, &eco).await;
+                }
                 // Rol yapma karakteri olarak yazıldıysa mesaj webhook ile yeniden gönderildi, asıl mesaj silindi.
                 if crate::proxy::handle(ctx, data, guild_id, msg).await {
                     return Ok(());
@@ -276,6 +280,8 @@ async fn handle_inner(
                 appeals::handle_button(ctx, data, component).await?;
             } else if id.starts_with(applications::PREFIX) {
                 applications::handle_button(ctx, data, component).await?;
+            } else if id.starts_with(crate::economy::progress::CRATE_PREFIX) {
+                crate::economy::progress::on_button(ctx, &data.db, component).await?;
             } else if id.starts_with(crate::games::animals::PREFIX) {
                 data.animals.handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::music::card::PREFIX) {
@@ -682,7 +688,7 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
 
     let level_up = match data
         .leveling
-        .on_message(&data.db, &data.redis, guild_id, msg.author.id, settings.effective_rate(&roles.iter().map(|r| r.get()).collect::<Vec<_>>()))
+        .on_message(&data.db, &data.redis, guild_id, msg.author.id, crate::economy::items::boosted_rate(guild_id, msg.author.id, settings.effective_rate(&roles.iter().map(|r| r.get()).collect::<Vec<_>>())))
         .await
     {
         Ok(Some(level_up)) => level_up,
