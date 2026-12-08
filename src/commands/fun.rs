@@ -718,16 +718,81 @@ async fn bilgi_yarismasi(ctx: Context<'_>) -> Result<(), Error> {
 
 // ===================== /eğlence =====================
 
-/// Küçük eğlenceler: 8top, zar, seç, doğruluk-cesaret, anket.
+/// Küçük eğlenceler: 8top, zar, seç, doğruluk-cesaret, anket, etkileşim.
 #[poise::command(
     slash_command,
     guild_only,
     rename = "eğlence",
-    subcommands("sekiz_top", "zar", "sec", "dogruluk_cesaret", "anket", "klipler"),
+    subcommands("sekiz_top", "zar", "sec", "dogruluk_cesaret", "anket", "klipler", "etkilesim"),
     subcommand_required,
     category = "Eğlence"
 )]
 pub async fn eglence(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum Gesture {
+    #[name = "Sarıl"]
+    Hug,
+    #[name = "Okşa"]
+    Pat,
+    #[name = "Tokat at"]
+    Slap,
+    #[name = "Dürt"]
+    Poke,
+    #[name = "El salla"]
+    Wave,
+    #[name = "Beşlik çak"]
+    HighFive,
+    #[name = "Dans et"]
+    Dance,
+    #[name = "Kucakla"]
+    Cuddle,
+}
+
+impl Gesture {
+    /// (nekos.best uç noktası, cümle: {a} yapan, {b} hedef)
+    fn spec(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Hug => ("hug", "🤗 {a}, {b} kişisine sarıldı!"),
+            Self::Pat => ("pat", "🫳 {a}, {b} kişisinin başını okşadı."),
+            Self::Slap => ("slap", "👋 {a}, {b} kişisine tokat attı!"),
+            Self::Poke => ("poke", "👉 {a}, {b} kişisini dürttü."),
+            Self::Wave => ("wave", "👋 {a}, {b} kişisine el salladı."),
+            Self::HighFive => ("highfive", "🙌 {a} ile {b} beşlik çaktı!"),
+            Self::Dance => ("dance", "💃 {a}, {b} ile dans ediyor!"),
+            Self::Cuddle => ("cuddle", "🫂 {a}, {b} kişisini kucakladı."),
+        }
+    }
+}
+
+/// Birine GIF'li etkileşim gönder (sarıl, okşa, tokat…).
+#[poise::command(slash_command, guild_only, rename = "etkileşim", user_cooldown = 5)]
+async fn etkilesim(
+    ctx: Context<'_>,
+    #[rename = "tür"]
+    #[description = "Ne yapılsın"]
+    kind: Gesture,
+    #[rename = "üye"]
+    #[description = "Kime"]
+    member: serenity::User,
+) -> Result<(), Error> {
+    let (endpoint, sentence) = kind.spec();
+    let text = sentence.replace("{a}", &ctx.author().mention().to_string()).replace("{b}", &member.mention().to_string());
+    // Herkese açık, anahtarsız GIF servisi; ulaşılamazsa yalnız metin gider.
+    let gif = async {
+        let json: serde_json::Value = ctx.data().http_client.get(format!("https://nekos.best/api/v2/{endpoint}")).timeout(Duration::from_secs(8)).send().await?.error_for_status()?.json().await?;
+        anyhow::Ok(json.pointer("/results/0/url").and_then(serde_json::Value::as_str).map(str::to_owned))
+    }
+    .await
+    .ok()
+    .flatten();
+    let mut embed = CreateEmbed::new().description(text).colour(serenity::Colour::from_rgb(255, 160, 200));
+    if let Some(url) = gif {
+        embed = embed.image(url).footer(CreateEmbedFooter::new("GIF: nekos.best"));
+    }
+    ctx.send(CreateReply::default().embed(embed).allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![member.id]))).await?;
     Ok(())
 }
 

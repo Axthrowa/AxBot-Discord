@@ -53,6 +53,12 @@ pub enum Task {
         user_id: u64,
         role_id: u64,
     },
+    /// DISBOARD öne çıkarma bekleme süresi doldu.
+    BumpReminder {
+        guild_id: u64,
+        channel_id: u64,
+        role_id: Option<u64>,
+    },
 }
 
 pub struct Scheduler {
@@ -257,6 +263,7 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             }
             Ok(())
         }
+        Task::BumpReminder { channel_id, role_id, .. } => crate::engage::remind_bump(&ex.http, *channel_id, *role_id).await,
         Task::TempRoleEnd { guild_id, user_id, role_id } => {
             let guild = GuildId::new(nonzero(*guild_id)?);
             let user = UserId::new(nonzero(*user_id)?);

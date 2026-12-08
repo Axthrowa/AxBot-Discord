@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-08", "Topluluk etkileşimi", "Günün sorusu ve “hangisini seçerdin?” anketi, haftalık sunucu özeti, haftanın üyesi rolü, DISBOARD öne çıkarma hatırlatıcısı ve GIF'li etkileşim komutları."),
     ("2026-12-08", "Ekonomi 2.0", "Kullanılabilir ürünler, stok ve kişi başı sınır, hediye, kazanç artışları, oyun kanalları ve bahis sınırı, haftalık maaş, servet rolleri, suç / dilen, piyango, sohbet sandığı, XP iksiri, asma kilit, ganimet kutusu ve üretim, günlük görevler, prestij, meslekler, işletme, para ikonu yükleme, çekilişte para ve XP ödülü, hafta sonu XP."),
     ("2026-12-08", "Zamanlama ve bildirimler", "Tekrarlı mesajlarda saat, gün ve tarih aralığı; Steam akışı; Bluesky, Reddit, Steam oyuncu ve “oyunu oynayan üyeler” sayaçları; doğum günü yaklaşanlar ve yıldönümü kutlaması; geçici oda varsayılanları."),
     ("2026-12-08", "Moderasyon eklemeleri", "Tuzak kanal, kanallar arası spam, ek sınırı, özel regex kalıpları, resim kara listesi, kelime içi yasaklı liste, bildirim önemi, acil kilit istisnaları ve kurallara bakan yapay zekâ moderasyonu."),

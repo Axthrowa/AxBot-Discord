@@ -111,6 +111,25 @@ pub struct CommunitySettings {
     pub boost_message: String,
     /// Takviye yapana ek olarak verilecek rol (Discord'un kendi takviye rolüne ek; isteğe bağlı).
     pub boost_role: Option<u64>,
+    /// Haftanın birincisine bir haftalığına verilecek rol (sezon kanalı gerekir).
+    pub weekly_role: Option<u64>,
+    /// Her Pazartesi geçen haftanın özetinin yazılacağı kanal.
+    pub recap_channel: Option<u64>,
+    /// Günün sorusu kanalı (boşsa kapalı).
+    pub qotd_channel: Option<u64>,
+    /// Türkiye saatiyle gönderim saati (boşsa 12).
+    pub qotd_hour: Option<u8>,
+    /// `soru`, `hangisi` ya da `karisik`.
+    pub qotd_mode: String,
+    /// Sunucunun kendi soruları (hazır listenin önüne geçer).
+    pub qotd_questions: Vec<String>,
+    /// Her soruya tartışma alt başlığı açılsın.
+    pub qotd_thread: bool,
+    /// DISBOARD öne çıkarma hatırlatıcısı.
+    pub bump_enabled: bool,
+    pub bump_role: Option<u64>,
+    pub bump_reward: u32,
+    pub bump_xp: u32,
 }
 
 impl PluginConfig for CommunitySettings {
@@ -120,6 +139,9 @@ impl PluginConfig for CommunitySettings {
 impl CommunitySettings {
     pub fn is_active(&self) -> bool {
         !self.sticky.is_empty() || self.counting_channel.is_some() || self.word_chain_channel.is_some() || self.confession_channel.is_some() || self.persist_roles || self.voice_xp_per_min > 0 || self.season_channel.is_some() || self.clip_channel.is_some() || self.boost_channel.is_some()
+            || self.recap_channel.is_some()
+            || self.qotd_channel.is_some()
+            || self.bump_enabled
     }
 }
 
@@ -743,6 +765,12 @@ pub fn spawn_seasons(ctx: serenity::Context, db: sqlx::PgPool, redis: Connection
                             .title(format!("🏆 {label} en aktifleri"))
                             .description(format!("{}\n\nYeni dönem başladı; sıralama için `/seviye sıralama dönem:`", lines.join("\n")))
                             .colour(serenity::Colour::GOLD);
+                        if period == Period::Week {
+                            if let (Some(role), Some((user, _))) = (current.weekly_role.filter(|r| *r != 0), winners.first().filter(|(u, _)| *u != 0)) {
+                                crate::engage::move_weekly_role(&ctx, &redis, guild_id, serenity::RoleId::new(role), UserId::new(*user)).await;
+                                lines.push(format!("\n🎖️ <@{user}> bu hafta <@&{role}> rolünü taşıyor."));
+                            }
+                        }
                         let users: Vec<UserId> = winners.iter().filter(|(u, _)| *u != 0).map(|(u, _)| UserId::new(*u)).collect();
                         let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().users(users));
                         match channel.send_message(&ctx.http, message).await {
