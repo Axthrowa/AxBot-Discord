@@ -93,7 +93,7 @@ async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> String {
 #[poise::command(
     slash_command,
     guild_only,
-    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi"),
+    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara"),
     subcommand_required,
     category = "Eğlence"
 )]
@@ -723,7 +723,7 @@ async fn bilgi_yarismasi(ctx: Context<'_>) -> Result<(), Error> {
     slash_command,
     guild_only,
     rename = "eğlence",
-    subcommands("sekiz_top", "zar", "sec", "dogruluk_cesaret", "anket", "klipler", "etkilesim"),
+    subcommands("sekiz_top", "zar", "sec", "dogruluk_cesaret", "anket", "klipler", "etkilesim", "super::teamup::sira", "super::teamup::geri_sayim", "super::teamup::bekleme_hatirlat"),
     subcommand_required,
     category = "Eğlence"
 )]

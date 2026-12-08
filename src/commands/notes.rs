@@ -22,7 +22,8 @@ pub const MAX_NOTES_PER_USER: i64 = 50;
         "super::registration::kayitsiz",
         "not_ekle",
         "not_liste",
-        "not_sil"
+        "not_sil",
+        "super::teamup::mesai"
     ),
     subcommand_required,
     default_member_permissions = "MANAGE_NICKNAMES",

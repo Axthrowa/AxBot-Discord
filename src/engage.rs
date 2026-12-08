@@ -1,10 +1,14 @@
 //! Zamanlı topluluk etkileşimi: günün sorusu / "hangisini seçerdin?", haftalık sunucu özeti,
-//! DISBOARD öne çıkarma hatırlatıcısı ve "haftanın üyesi" rolü.
+//! DISBOARD öne çıkarma hatırlatıcısı, "haftanın üyesi" rolü, teşekkürle itibar ve başka botların
+//! bekleme sürelerini okuyan hatırlatıcı.
 //!
 //! Ayarlar `CommunitySettings` içinde (bellekte önbellekli). Günlük / haftalık gönderimler Redis `SET NX`
 //! ile bir kez yapılır; saatler Türkiye saatidir (UTC+3), sezon duyurularıyla aynı.
 
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use dashmap::DashSet;
 
 use poise::serenity_prelude::{
     self as serenity, ChannelId, CreateAllowedMentions, CreateEmbed, CreateMessage, CreatePoll, CreatePollAnswer, CreateThread, GuildId, Mentionable, Message,
@@ -170,7 +174,7 @@ async fn first_time(redis: &ConnectionManager, key: &str, ttl_secs: u64) -> bool
 }
 
 /// Günün sorusu ve haftalık özet döngüsü.
-pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, settings: crate::settings::PluginSettings) {
+pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, settings: crate::settings::PluginSettings, ai: Arc<crate::ai::Ai>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(5 * 60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -193,7 +197,8 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, setti
                         let week_start = crate::community::period_start(crate::leveling::Period::Week, now);
                         // Pazartesi ilk 3 gün içinde; bot uzun süre kapalı kaldıysa eski hafta yazılmaz.
                         if now - week_start < 3 * 86_400 && first_time(&redis, &format!("haftalik-ozet:{guild_id}:{week_start}"), 10 * 86_400).await {
-                            if let Err(e) = post_recap(&ctx, &db, guild_id, channel, week_start).await {
+                            let ai = current.recap_ai.then_some(ai.as_ref());
+                            if let Err(e) = post_recap(&ctx, &db, guild_id, channel, week_start, ai).await {
                                 warn!(guild = %guild_id, error = ?e, "Haftalık özet gönderilemedi");
                             }
                         }
@@ -235,7 +240,7 @@ struct RecapTotals {
 }
 
 /// Biten haftanın özeti: mesaj, ses, giriş / çıkış, en aktif kanallar ve üyeler.
-async fn post_recap(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, channel: ChannelId, week_start: i64) -> anyhow::Result<()> {
+async fn post_recap(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, channel: ChannelId, week_start: i64, ai: Option<&crate::ai::Ai>) -> anyhow::Result<()> {
     let to = chrono::DateTime::from_timestamp(week_start + TZ_OFFSET_SECS, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow::anyhow!("tarih"))?;
     let from = to - chrono::Duration::days(7);
     let g = snowflake(guild_id.get())?;
@@ -273,6 +278,16 @@ async fn post_recap(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, cha
     .bind(to)
     .fetch_all(db)
     .await?;
+    // En çok tepki alanlar: ⭐ panosuna düşen mesajlar (mesaj kimliği zamanı taşır).
+    let starred: Vec<(i64, i64, i32)> = sqlx::query_as(
+        "SELECT channel_id, message_id, stars FROM starboard_posts
+         WHERE guild_id = $1 AND message_id >= $2 AND message_id < $3 ORDER BY stars DESC LIMIT 3",
+    )
+    .bind(g)
+    .bind(snowflake_at(week_start - 7 * 86_400))
+    .bind(snowflake_at(week_start))
+    .fetch_all(db)
+    .await?;
     let medal = |i: usize| ["🥇", "🥈", "🥉"].get(i).copied().unwrap_or("•");
     let channel_lines: Vec<String> = channels.iter().enumerate().filter(|(_, (_, n))| *n > 0).map(|(i, (id, n))| format!("{} <#{id}> — {}", medal(i), crate::statchannels::format_count(n.unsigned_abs()))).collect();
     let member_lines: Vec<String> = members.iter().enumerate().filter(|(_, (_, n))| *n > 0).map(|(i, (id, n))| format!("{} <@{id}> — {}", medal(i), crate::statchannels::format_count(n.unsigned_abs()))).collect();
@@ -289,10 +304,36 @@ async fn post_recap(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, cha
     if !member_lines.is_empty() {
         embed = embed.field("En çok yazanlar", member_lines.join("\n"), false);
     }
+    let links: Vec<String> = starred.iter().map(|(c, m, stars)| format!("⭐ {stars} — https://discord.com/channels/{guild_id}/{c}/{m}")).collect();
+    if !links.is_empty() {
+        embed = embed.field("En çok tepki alanlar", links.join("\n"), false);
+    }
+    if let Some(ai) = ai {
+        // Modele yalnız sayılar ve bağlantılar gider; mesaj içerikleri gitmez.
+        let request = format!(
+            "Bir Discord sunucusunun geçen haftasını 2-3 cümlelik samimi bir Türkçe yorumla özetle. Sayılar: {messages} mesaj, {} saat ses, {} yeni üye, {} ayrılan. \
+             En aktif kanal sayısı {}, en çok tepki alan {} mesaj var. Kimseyi etiketleme, sayı uydurma.",
+            totals.voice_seconds.unwrap_or(0) / 3600,
+            totals.joined.unwrap_or(0),
+            totals.left.unwrap_or(0),
+            channel_lines.len(),
+            links.len()
+        );
+        let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+        if let Some(Ok(text)) = crate::ai::write_once_ai(ai, &guild_name, None, &request, None).await {
+            embed = embed.field("🤖 Yorum", text.chars().take(1000).collect::<String>(), false);
+        }
+    }
     // Özette etiket bildirimi gitmez.
     channel.send_message(&ctx.http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await?;
     info!(guild = %guild_id, "Haftalık özet gönderildi");
     Ok(())
+}
+
+/// Bu Unix saniyesindeki en küçük Discord kimliği.
+fn snowflake_at(unix: i64) -> i64 {
+    const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+    (unix * 1000 - DISCORD_EPOCH_MS).max(0) << 22
 }
 
 /// "Haftanın üyesi" rolünü yeni birinciye geçirir (öncekinden alınır).
@@ -337,7 +378,10 @@ pub fn bump_user(msg: &Message) -> Option<UserId> {
 
 /// DISBOARD öne çıkarma yanıtı: teşekkür + ödül, 2 saat sonra hatırlatma.
 pub async fn on_bot_message(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) {
-    let Some(user) = bump_user(msg) else { return };
+    let Some(user) = bump_user(msg) else {
+        read_cooldown(data, msg).await;
+        return;
+    };
     let Ok(settings) = data.settings.get::<CommunitySettings>(&data.db, guild_id).await else { return };
     if !settings.bump_enabled {
         return;
@@ -377,9 +421,132 @@ pub async fn remind_bump(http: &serenity::Http, channel_id: u64, role_id: Option
     Ok(())
 }
 
+// ---------------------------------------------------------------- Bekleme hatırlatıcısı
+
+/// Başka botların bekleme süresini okumak isteyen üyeler (Redis kümesi + bellek kopyası).
+static COOLDOWN_READERS: LazyLock<DashSet<u64>> = LazyLock::new(DashSet::new);
+static READERS_LOADED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+const READERS_KEY: &str = "bekleme-oku";
+const MAX_COOLDOWN_SECS: i64 = 24 * 3600;
+
+async fn load_readers(redis: &ConnectionManager) {
+    READERS_LOADED
+        .get_or_init(|| async {
+            let mut conn = redis.clone();
+            let ids: Vec<u64> = redis::cmd("SMEMBERS").arg(READERS_KEY).query_async(&mut conn).await.unwrap_or_default();
+            for id in ids {
+                COOLDOWN_READERS.insert(id);
+            }
+        })
+        .await;
+}
+
+pub async fn set_cooldown_reader(redis: &ConnectionManager, user: UserId, on: bool) -> anyhow::Result<()> {
+    load_readers(redis).await;
+    let mut conn = redis.clone();
+    redis::cmd(if on { "SADD" } else { "SREM" }).arg(READERS_KEY).arg(user.get()).query_async::<()>(&mut conn).await?;
+    if on {
+        COOLDOWN_READERS.insert(user.get());
+    } else {
+        COOLDOWN_READERS.remove(&user.get());
+    }
+    Ok(())
+}
+
+/// Metindeki ilk gelecekteki Discord zaman damgası (`<t:1700000000:R>`), 24 saat içindeyse.
+pub fn future_timestamp(text: &str, now: i64) -> Option<i64> {
+    text.split("<t:")
+        .skip(1)
+        .filter_map(|rest| rest.split(['>', ':']).next()?.parse::<i64>().ok())
+        .find(|at| *at > now + 30 && *at <= now + MAX_COOLDOWN_SECS)
+}
+
+/// Açan üyenin çalıştırdığı bot komutunun cevabında bekleme süresi varsa süre dolunca DM.
+/// shortcut: yalnız Discord zaman damgası okunur ("2 saat 3 dk" gibi düz metin okunmaz); bot düzenlediği mesajda süre verirse kaçar.
+async fn read_cooldown(data: &Data, msg: &Message) {
+    let Some(serenity::MessageInteractionMetadata::Command(meta)) = msg.interaction_metadata.as_deref() else { return };
+    load_readers(&data.redis).await;
+    if !COOLDOWN_READERS.contains(&meta.user.id.get()) {
+        return;
+    }
+    let mut text = msg.content.clone();
+    for embed in &msg.embeds {
+        text.extend(embed.title.iter().chain(embed.description.iter()).map(|t| format!(" {t}")));
+        text.extend(embed.fields.iter().map(|f| format!(" {}", f.value)));
+    }
+    let now = serenity::Timestamp::now().unix_timestamp();
+    let Some(at) = future_timestamp(&text, now) else { return };
+    let task = crate::scheduler::Task::DirectMessage {
+        user_id: meta.user.id.get(),
+        text: format!("⏰ **{}** bekleme süren doldu ({}).", msg.author.name, msg.link()),
+    };
+    if let Err(e) = data.scheduler.schedule(at, &task).await {
+        warn!(error = ?e, "Bekleme hatırlatıcısı kurulamadı");
+    }
+}
+
+// ---------------------------------------------------------------- Teşekkürle itibar
+
+const THANKS: [&str; 8] = ["teşekkür", "tesekkur", "sağol", "sağ ol", "eyvallah", "tşk", "thanks", "thx"];
+
+/// Mesaj bir teşekkür mü? (Büyük / küçük harf fark etmez.)
+pub fn is_thanks(content: &str) -> bool {
+    let lower = crate::games::hangman::tr_lower(content);
+    THANKS.iter().any(|w| lower.contains(w))
+}
+
+/// "Teşekkürler @x" ya da teşekkür yanıtı → x'e bir itibar (günde bir, `/kartım rep` ile aynı sınır).
+pub async fn on_thanks(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) {
+    if !is_thanks(&msg.content) {
+        return;
+    }
+    let Ok(settings) = data.settings.get::<CommunitySettings>(&data.db, guild_id).await else { return };
+    if !settings.thanks_rep {
+        return;
+    }
+    let target = msg
+        .mentions
+        .iter()
+        .chain(msg.referenced_message.as_deref().map(|m| &m.author))
+        .find(|u| !u.bot && u.id != msg.author.id)
+        .map(|u| u.id);
+    let Some(target) = target else { return };
+    match crate::profile::give_rep(&data.db, &data.redis, guild_id, msg.author.id, target).await {
+        Ok(crate::profile::RepOutcome::Given(_)) => {
+            let _ = msg.react(&ctx.http, serenity::ReactionType::Unicode("💖".to_owned())).await;
+        }
+        Ok(crate::profile::RepOutcome::Wait(_)) => {}
+        Err(e) => warn!(guild = %guild_id, error = ?e, "Teşekkür itibarı verilemedi"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_future_timestamps() {
+        let now = 1_000_000;
+        assert_eq!(future_timestamp("Tekrar <t:1003600:R> dene", now), Some(1_003_600));
+        assert_eq!(future_timestamp("<t:999000:R> ve <t:1000600>", now), Some(1_000_600));
+        assert_eq!(future_timestamp("<t:1000010:R>", now), None, "30 sn'den kısa");
+        assert_eq!(future_timestamp("<t:2000000:R>", now), None, "24 saatten uzun");
+        assert_eq!(future_timestamp("zaman yok", now), None);
+    }
+
+    #[test]
+    fn thanks_words() {
+        assert!(is_thanks("Çok TEŞEKKÜRLER @ali"));
+        assert!(is_thanks("sağ ol kanka"));
+        assert!(!is_thanks("merhaba"));
+    }
+
+    #[test]
+    fn snowflake_from_time() {
+        // 2015-01-01 (Discord başlangıcı) → 0; bir saniye sonra 1000 << 22.
+        assert_eq!(snowflake_at(1_420_070_400), 0);
+        assert_eq!(snowflake_at(1_420_070_401), 1000 << 22);
+    }
 
     #[test]
     fn daily_rotates_without_repeats() {
