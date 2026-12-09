@@ -560,6 +560,7 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("rol") => "<div class=\"flash err\">❌ Seçilen rol verilemez (silinmiş, yetkili ya da botun rolünün üstünde).</div>",
         Some("metin") => "<div class=\"flash err\">❌ Mesaj en fazla 1500 karakter olabilir.</div>",
         Some("sayi") => "<div class=\"flash err\">❌ Sayı izin verilen aralıkta değil.</div>",
+        Some("kalip") => "<div class=\"flash err\">❌ Özel kalıplardan biri geçersiz ya da çok büyük; kaydedilmedi.</div>",
         Some("saat") => "<div class=\"flash err\">❌ Saat okunamadı: zamanlı otomasyon için <code>SS:DD</code> biçiminde bir saat gir.</div>",
         Some("uye") => "<div class=\"flash err\">❌ Üye listesi okunamadı: kullanıcı kimliklerini ya da etiketlerini virgülle ayır.</div>",
         Some("ice") => "<div class=\"flash err\">❌ İçe aktarılan dosya okunamadı: AxBot'un ayar dosyası değil ya da içinde geçersiz bir ayar var. Hiçbir şey değiştirilmedi.</div>",

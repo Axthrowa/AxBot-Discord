@@ -13,7 +13,8 @@ use tracing::warn;
 use super::plugins::{checkbox, checklist, field, section, Input, Options, Tabs};
 use crate::automod::config::{self, WordList, MAX_CUSTOM_WORDS};
 use super::schema::{self, Field, Kind};
-use crate::automod::rules::{clean_domains, ModSettings, RestrictKind, Rule, RuleAction, LOG_EVENTS, LOG_GROUPS};
+use crate::automod::extra;
+use crate::automod::rules::{clean_domains, HoneypotAction, ModSettings, RestrictKind, Rule, RuleAction, LOG_EVENTS, LOG_GROUPS, MAX_REGEX_PATTERNS};
 use crate::guild_config::Setting;
 use crate::moderation::{self, duration, Punishment, PunishmentRule};
 use crate::web::{escape, WebState};
@@ -63,6 +64,14 @@ fn words_area(name: &str, words: &[String], placeholder: &str) -> String {
     )
 }
 
+/// Kelime listelerinin "nasıl çalışır" örnekleri.
+const WORD_EXAMPLES: &str = "<details><summary>Nasıl çalışır?</summary><table>\
+    <tr><th>Liste</th><th>Yazılan</th><th>Yakalar</th><th>Yakalamaz</th></tr>\
+    <tr><td>Yasaklı (tam kelime)</td><td><code>salak</code></td><td>sen salak mısın, S4L4K</td><td>salakça, salata</td></tr>\
+    <tr><td>Yasaklı (başlayan)</td><td><code>salak*</code></td><td>salak, salakça</td><td>kasalak</td></tr>\
+    <tr><td>Kelime içi</td><td><code>salak</code></td><td>salak, salakça, kasalak</td><td>salata</td></tr>\
+    </table><p class=\"note\">Büyük / küçük harf, Türkçe harfler (ı/i) ve 4→a, 1→i gibi değişiklikler fark etmez.</p></details>";
+
 /// Moderasyon sayfasının form alanları ve otomatik moderasyonun açık olup olmadığı.
 pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let legacy = config::load_from_db(&state.db, guild_id).await?;
@@ -101,7 +110,10 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &field("Bahsetme sınırı", &number_input("mention_limit", settings.mention_limit, 1, 50), "")
             + &field("Tekrar sınırı", &number_input("repeat_limit", settings.repeat_limit, 2, 20), "Aynı mesaj bir dakikada bu kadar kez gönderilirse.")
             + &field("Spam: ısı sınırı", &number_input("spam_max_messages", s.spam_max_messages, 2, 30), "Düz mesaj 1 puan; etiket, bağlantı ve ek dosya puanı artırır (mesaj başına en çok 5). Süre içinde sınırı aşan spam sayılır.")
-            + &field("Spam: süre (saniye)", &number_input("spam_window_secs", s.spam_window_secs, 2, 60), "Isı bu süre sonunda sıfırlanır."),
+            + &field("Spam: süre (saniye)", &number_input("spam_window_secs", s.spam_window_secs, 2, 60), "Isı bu süre sonunda sıfırlanır.")
+            + &field("Kanallar arası spam: kanal sayısı", &number_input("cross_channel_limit", settings.cross_channel_limit, 2, 10), "Aynı mesaj bu kadar farklı kanala gönderilirse.")
+            + &field("Kanallar arası spam: süre (saniye)", &number_input("cross_channel_secs", settings.cross_channel_secs, 5, 300), "")
+            + &field("Ek sınırı", &number_input("attachment_limit", settings.attachment_limit, 1, 25), "Tek mesajda bundan fazla dosya / resim olursa."),
     ));
 
     tabs.add("Kurallar", &section(
@@ -112,10 +124,55 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             "Hazır Türkçe ve İngilizce küfür listesine ek olarak. <code>kelime</code> tam kelime, <code>kelime*</code> ile başlayan, \
              <code>*kelime*</code> içinde geçen.",
         ) + &field(
+            "Kelime içinde de aranan parçalar (her satıra bir tane)",
+            &words_area("substring_words", &settings.substring_words, "salak"),
+            "Bu listedekiler kelimenin içinde geçse de yakalanır.",
+        ) + &field(
             "İstisnalar (her satıra bir tane)",
             &words_area("allowed_words", &legacy.allowed_words, "masum kelime"),
             "Filtreye takılan ama serbest olması gereken kelimeler.",
+        ) + WORD_EXAMPLES,
+    ));
+
+    tabs.add("Kurallar", &section(
+        "Özel kalıplar (regex)",
+        field(
+            "Kalıplar (her satıra bir tane, en fazla 20)",
+            &words_area("regex_patterns", &settings.regex_patterns, "free\\s*nitro\n\\bsteam(community)?\\.ru\\b"),
+            "Büyük / küçük harf fark etmez. \"Özel kalıplar\" kuralının eylemi uygulanır. Geçersiz ya da çok büyük kalıp kaydedilmez.",
         ),
+    ));
+
+    let mut images = String::new();
+    if settings.blocked_images.is_empty() {
+        images.push_str("<p class=\"note\">Liste boş. Discord'da bir resme sağ tık → Uygulamalar → <b>Resmi kara listeye al</b>.</p>");
+    } else {
+        images.push_str("<table><tr><th>Dosya</th><th>Boyut</th><th>Kaldır</th></tr>");
+        for image in &settings.blocked_images {
+            let _ = write!(
+                images,
+                "<tr><td>{}</td><td>{} KB</td><td><input type=\"checkbox\" name=\"image_del\" value=\"{}\"></td></tr>",
+                escape(&image.name),
+                image.size / 1024,
+                escape(&image.hash)
+            );
+        }
+        images.push_str("</table>");
+    }
+    tabs.add("Kurallar", &section("Kara listedeki resimler", images));
+
+    let mut honeypot = String::from("<select name=\"honeypot_action\">");
+    for (action, code, label) in HoneypotAction::ALL {
+        let _ = write!(honeypot, "<option value=\"{code}\"{}>{label}</option>", if action == settings.honeypot_action { " selected" } else { "" });
+    }
+    honeypot.push_str("</select>");
+    tabs.add("Kurallar", &section(
+        "Tuzak kanal",
+        "<p class=\"note\" style=\"margin:0 0 8px\">Kimsenin yazmaması gereken bir kanal aç (ör. #yazma-buraya, \"Bu kanala yazan atılır\" açıklamasıyla). \
+         Ele geçirilmiş hesaplar ve botlar her kanala yazdığı için buraya da yazar; yetkililer ve muaf roller etkilenmez.</p>"
+            .to_owned()
+            + &checklist("honeypot_channel", &options.channels, "# ", &settings.honeypot_channels)
+            + &field("Yazana ne yapılsın?", &honeypot, "Üyeye önce özelden haber verilir; vaka kaydı ve olay kaydı tutulur."),
     ));
 
     tabs.add("Kurallar", &section(
@@ -144,6 +201,16 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         "Muaf roller",
         "<p class=\"note\" style=\"margin:0 0 8px\">Bu rollerden birine sahip üyeler otomatik moderasyondan etkilenmez.</p>".to_owned()
             + &checklist("exempt_role", &options.all_roles, "@ ", &settings.exempt_roles),
+    ));
+
+    tabs.add("Cezalar", &section(
+        "Bildirimler ve acil kilit",
+        field(
+            "Önemi yüksek bildirimde etiketlenecek rol",
+            &options.role_select("report_role", settings.report_role.map(RoleId::new)),
+            "Sağ tık → Yetkiliye bildir'de üye önemi seçer; \"Yüksek\" seçilince bu rol etiketlenir.",
+        ) + "<h4>Acil kilitte dokunulmayacak kanallar</h4>"
+            + &checklist("lockdown_exempt", &options.channels, "# ", &settings.lockdown_exempt),
     ));
 
     tabs.add("Cezalar", &section(
@@ -305,6 +372,24 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     settings.mention_limit = small("mention_limit", 1, 50)?;
     settings.repeat_limit = small("repeat_limit", 2, 20)?;
     settings.phishing_timeout_mins = input.number("phishing_timeout_mins", 0, 10080)?;
+    settings.cross_channel_limit = small("cross_channel_limit", 2, 10)?;
+    settings.cross_channel_secs = small("cross_channel_secs", 5, 300)?;
+    settings.attachment_limit = small("attachment_limit", 1, 25)?;
+    settings.substring_words = input.raw("substring_words").lines().map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect();
+    if settings.substring_words.len() > 200 || settings.substring_words.iter().any(|w| w.chars().count() > 50) {
+        return Err("limit");
+    }
+    settings.regex_patterns = input.raw("regex_patterns").lines().map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect();
+    if settings.regex_patterns.len() > MAX_REGEX_PATTERNS {
+        return Err("limit");
+    }
+    extra::compile(&settings.regex_patterns).map_err(|_| "kalip")?;
+    let images_removed = input.all("image_del");
+    settings.blocked_images.retain(|image| !images_removed.contains(&image.hash.as_str()));
+    settings.honeypot_channels = input.ids("honeypot_channel", &input.options.channels, "kanal")?;
+    settings.honeypot_action = HoneypotAction::from_code(input.raw("honeypot_action")).unwrap_or_default();
+    settings.report_role = input.role("report_role")?.map(RoleId::get);
+    settings.lockdown_exempt = input.ids("lockdown_exempt", &input.options.channels, "kanal")?;
     settings.self_harm_dm = input.checked("self_harm_dm");
     auto.spam_max_messages = i32::try_from(input.number("spam_max_messages", 2, 30)?).map_err(|_| "sayi")?;
     auto.spam_window_secs = i32::try_from(input.number("spam_window_secs", 2, 60)?).map_err(|_| "sayi")?;

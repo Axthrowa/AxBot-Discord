@@ -90,7 +90,8 @@ pub async fn panic(ctx: &serenity::Context, data: &Data, guild_id: GuildId, why:
     if !(settings.enabled && settings.panic) || crate::lockdown::is_locked(&data.redis, guild_id).await {
         return;
     }
-    let locked = match crate::lockdown::lock_all(ctx, &data.redis, guild_id, &format!("Panik modu: {why}")).await {
+    let exempt = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await.map(|s| s.lockdown_exempt.clone()).unwrap_or_default();
+    let locked = match crate::lockdown::lock_all(ctx, &data.redis, guild_id, &format!("Panik modu: {why}"), &exempt).await {
         Ok((done, _, failed)) => format!("{done} kanal kilitlendi{}", if failed > 0 { format!(", {failed} kanal kilitlenemedi") } else { String::new() }),
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "Panik modu: kilit başarısız");

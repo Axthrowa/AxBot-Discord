@@ -36,7 +36,8 @@ pub async fn is_locked(redis: &ConnectionManager, guild_id: GuildId) -> bool {
 }
 
 /// Bütün yazı kanallarını kilitler. (kilitlenen, atlanan, başarısız) sayıları.
-pub async fn lock_all(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, reason: &str) -> anyhow::Result<(usize, usize, usize)> {
+/// `exempt`: dokunulmayacak kanallar (panelde "acil kilit istisnaları").
+pub async fn lock_all(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, reason: &str, exempt: &[u64]) -> anyhow::Result<(usize, usize, usize)> {
     let everyone = guild_id.everyone_role();
     let bot = ctx.cache.current_user().id;
     // Önbellek kilidi `await`'ten önce bırakılır.
@@ -46,7 +47,7 @@ pub async fn lock_all(ctx: &serenity::Context, redis: &ConnectionManager, guild_
         .map(|g| {
             g.channels
                 .values()
-                .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News | ChannelType::Forum))
+                .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News | ChannelType::Forum) && !exempt.contains(&c.id.get()))
                 .map(|c| {
                     let current = c.permission_overwrites.iter().find(|o| o.kind == PermissionOverwriteType::Role(everyone)).map(|o| (o.allow, o.deny));
                     (c.id, current)

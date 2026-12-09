@@ -141,6 +141,7 @@ C | yedek şablon-bilgi | template-info | Shows information about a server templ
 P | yedek şablon-bilgi | kod | code | Template code
 C | cevir_mesaj | Translate message
 C | bildir | Report message
+C | resim_kara_liste | Blacklist image
 C | ozetle | Summarize up to here
 C | cevap_taslagi | AI reply draft
 C | starboard_ekle | Add to starboard
