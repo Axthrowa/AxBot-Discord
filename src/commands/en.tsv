@@ -925,6 +925,19 @@ C | oyun yz-yarışma | ai-quiz | The AI asks a question and grades free-text an
 P | oyun yz-yarışma | konu | topic | Topic (e.g. history, football, science). Empty = general knowledge.
 C | oyun roast | roast | Roast duel: both of you roast each other, the AI judges.
 P | oyun roast | rakip | opponent | Your opponent
+C | oyun mayın-tarlası | minesweeper | 5×5 minesweeper with 4 mines; the first click is always safe.
+C | oyun kelime | word | Daily word: find the 5-letter Turkish word in 6 tries; streaks are kept.
+P | oyun kelime | tahmin | guess | Your 5-letter guess (empty shows your board)
+C | oyun taş-kağıt-makas | rock-paper-scissors | Rock-paper-scissors. Without an opponent you play against me.
+P | oyun taş-kağıt-makas | rakip | opponent | Opponent (empty = play against me)
+C | oyun sayı-tahmin | number-guess | Guess the number between 1 and 100 in 7 tries (type numbers in this channel).
+C | oyun hafıza | memory | Memory game: match the 8 pairs in as few moves as possible.
+C | oyun 2048 | 2048 | 2048: slide the tiles and merge equal numbers.
+C | oyun othello | othello | Othello (Reversi) against me; pick your move from the menu.
+C | oyun rus-ruleti | russian-roulette | Toy-gun roulette: one cork in six chambers, whoever pops it is out.
+C | oyun rumble | rumble | Rumble: joiners are eliminated one by one, the last one standing wins.
+C | oyun baskın | raid | Weekly boss raid: hit once an hour; when the boss falls everyone gets a share by damage.
+C | oyun macera | adventure | A short branching adventure: your choices decide the ending.
 P | oyun takım-ara | not | note | Extra info (rank, time, mode…)
 C | eğlence sıra | queue | Start a queue: members join / leave, the creator or staff calls the next one.
 P | eğlence sıra | başlık | title | What the queue is for
