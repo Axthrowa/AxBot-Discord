@@ -337,6 +337,7 @@ pub async fn yazi_tura(
     let result = if heads { "Tura" } else { "Yazı" };
     let won = matches!((side, heads), (CoinSide::Heads, true) | (CoinSide::Tails, false));
     let db = &ctx.data().db;
+    record_gamble(ctx, guild, "yazı-tura", if won { bet } else { -bet }).await;
     let text = if won {
         let wallet = economy::add(db, guild, ctx.author().id, bet * 2).await?;
         format!("🪙 Para havada döndü… **{result}!**\n🎉 Kazandın: **+{}**\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
@@ -369,6 +370,7 @@ pub async fn slot(
         let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
         refund_loss(ctx, guild, bet).await?.unwrap_or((wallet, String::new()))
     };
+    record_gamble(ctx, guild, "slot", payout - bet).await;
     let line = reels.map(games::slot_symbol).join(" | ");
     let result = match payout {
         0 => format!("😢 Kaybettin: **-{}**{lucky}", cash(guild, bet)),
@@ -493,6 +495,7 @@ pub async fn blackjack(
 async fn pay(ctx: Context<'_>, guild: GuildId, outcome: Outcome, bet: i64) -> Result<i64, Error> {
     let db = &ctx.data().db;
     let payout = i64::try_from(outcome.payout(u64::try_from(bet)?))?;
+    record_gamble(ctx, guild, "blackjack", payout - bet).await;
     if payout > 0 {
         Ok(economy::add(db, guild, ctx.author().id, payout).await?)
     } else {
@@ -500,6 +503,59 @@ async fn pay(ctx: Context<'_>, guild: GuildId, outcome: Outcome, bet: i64) -> Re
         let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
         Ok(refund_loss(ctx, guild, bet).await?.map_or(wallet, |(w, _)| w))
     }
+}
+
+/// Kumar istatistiği (oyun başına oynanan, kazanılan, net). Yazılamazsa oyun etkilenmez.
+async fn record_gamble(ctx: Context<'_>, guild: GuildId, game: &str, net: i64) {
+    let (Ok(g), Ok(u)) = (crate::db::snowflake(guild.get()), crate::db::snowflake(ctx.author().id.get())) else { return };
+    let result = sqlx::query(
+        "INSERT INTO economy_gamble_stats (guild_id, user_id, game, played, wins, net) VALUES ($1, $2, $3, 1, $4, $5)          ON CONFLICT (guild_id, user_id, game) DO UPDATE SET played = economy_gamble_stats.played + 1,          wins = economy_gamble_stats.wins + EXCLUDED.wins, net = economy_gamble_stats.net + EXCLUDED.net",
+    )
+    .bind(g)
+    .bind(u)
+    .bind(game)
+    .bind(i32::from(net > 0))
+    .bind(net)
+    .execute(&ctx.data().db)
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "kumar istatistiği yazılamadı");
+    }
+}
+
+/// Kumar istatistiğin: yazı-tura, slot ve blackjack'te kaç oyun, kaç galibiyet, net kâr/zarar.
+#[poise::command(slash_command, guild_only, rename = "kumar-istatistik", category = "Ekonomi")]
+pub async fn kumar_istatistik(
+    ctx: Context<'_>,
+    #[rename = "üye"]
+    #[description = "Kimin istatistiği? (boşsa senin)"]
+    uye: Option<serenity::User>,
+) -> Result<(), Error> {
+    let guild = guild_id(ctx)?;
+    let who = uye.as_ref().map_or(ctx.author().id, |u| u.id);
+    let rows: Vec<(String, i32, i32, i64)> =
+        sqlx::query_as("SELECT game, played, wins, net FROM economy_gamble_stats WHERE guild_id = $1 AND user_id = $2 ORDER BY played DESC")
+            .bind(crate::db::snowflake(guild.get())?)
+            .bind(crate::db::snowflake(who.get())?)
+            .fetch_all(&ctx.data().db)
+            .await?;
+    let text = if rows.is_empty() {
+        format!("{} henüz şans oyunu oynamamış.", who.mention())
+    } else {
+        let (played, wins, net) = rows.iter().fold((0, 0, 0), |(p, w, n), r| (p + r.1, w + r.2, n + r.3));
+        let lines = rows
+            .iter()
+            .map(|(g, p, w, n)| format!("**{g}** — {p} oyun · {w} galibiyet (%{}) · net {}{}", w * 100 / (*p).max(1), if *n >= 0 { "+" } else { "" }, cash(guild, *n)))
+            .collect::<Vec<_>>()
+            .join("
+");
+        format!("{}
+
+{lines}
+
+Toplam: {played} oyun · %{} galibiyet · net **{}{}**", who.mention(), wins * 100 / played.max(1), if net >= 0 { "+" } else { "" }, cash(guild, net))
+    };
+    send(ctx, embed("🎲 Kumar istatistiği", text)).await
 }
 
 fn hand_text(hand: &[Card]) -> String {
@@ -1224,7 +1280,8 @@ async fn eko_sifirla(
         "prestij",
         "meslek",
         "isletme",
-        "super::stocks::borsa"
+        "super::stocks::borsa",
+        "kumar_istatistik"
     ),
     subcommand_required,
     category = "Ekonomi"

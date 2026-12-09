@@ -704,6 +704,8 @@ C | ekonomi slot | slots | Slot machine: three of a kind is the jackpot, two pay
 P | ekonomi slot | bahis | bet | Bet (e.g. 100, 1k, hepsi = all)
 C | ekonomi blackjack | blackjack | Blackjack: get closer to 21 than the dealer without going over.
 P | ekonomi blackjack | bahis | bet | Bet (e.g. 100, 1k, hepsi = all)
+C | ekonomi kumar-istatistik | gamble-stats | Your gambling stats: games, wins and net profit in coin flip, slots and blackjack.
+P | ekonomi kumar-istatistik | üye | member | Whose stats? (empty = yours)
 C | ekonomi mağaza | shop | Server shop.
 C | ekonomi satın-al | buy | Buy an item from the shop.
 P | ekonomi satın-al | ürün | item | Item name
@@ -925,6 +927,66 @@ C | oyun yz-yarışma | ai-quiz | The AI asks a question and grades free-text an
 P | oyun yz-yarışma | konu | topic | Topic (e.g. history, football, science). Empty = general knowledge.
 C | oyun roast | roast | Roast duel: both of you roast each other, the AI judges.
 P | oyun roast | rakip | opponent | Your opponent
+C | oyun mayın-tarlası | minesweeper | 5×5 minesweeper with 4 mines; the first click is always safe.
+C | oyun kelime | word | Daily word: find the 5-letter Turkish word in 6 tries; streaks are kept.
+P | oyun kelime | tahmin | guess | Your 5-letter guess (empty shows your board)
+C | oyun taş-kağıt-makas | rock-paper-scissors | Rock-paper-scissors. Without an opponent you play against me.
+P | oyun taş-kağıt-makas | rakip | opponent | Opponent (empty = play against me)
+C | oyun sayı-tahmin | number-guess | Guess the number between 1 and 100 in 7 tries (type numbers in this channel).
+C | oyun hafıza | memory | Memory game: match the 8 pairs in as few moves as possible.
+C | oyun 2048 | 2048 | 2048: slide the tiles and merge equal numbers.
+C | oyun othello | othello | Othello (Reversi) against me; pick your move from the menu.
+C | oyun rus-ruleti | russian-roulette | Toy-gun roulette: one cork in six chambers, whoever pops it is out.
+C | oyun rumble | rumble | Rumble: joiners are eliminated one by one, the last one standing wins.
+C | oyun baskın | raid | Weekly boss raid: hit once an hour; when the boss falls everyone gets a share by damage.
+C | oyun macera | adventure | A short branching adventure: your choices decide the ending.
+C | oyun satranç | chess | Chess against me or a member: pick a piece, then its square from the menu (promotes to queen).
+P | oyun satranç | rakip | opponent | Opponent (empty = play against me)
+C | oyun evcil | pet | Pet: adopt, feed and play with it. A neglected pet gets grumpy.
+P | oyun evcil | işlem | action | What to do?
+P | oyun evcil | tür | kind | Pet kind when adopting
+P | oyun evcil | ad | name | Pet name when adopting
+K | oyun evcil | işlem | Durum | Status
+K | oyun evcil | işlem | Sahiplen | Adopt
+K | oyun evcil | işlem | Besle | Feed
+K | oyun evcil | işlem | Oyna | Play
+K | oyun evcil | tür | Kedi | Cat
+K | oyun evcil | tür | Köpek | Dog
+K | oyun evcil | tür | Tavşan | Rabbit
+K | oyun evcil | tür | Ejderha | Dragon
+K | oyun evcil | tür | Kaplumbağa | Turtle
+K | oyun evcil | tür | Baykuş | Owl
+C | oyun çiftlik | farm | Farm: plant seeds on 4 plots, harvest and sell when ripe.
+P | oyun çiftlik | işlem | action | What to do?
+P | oyun çiftlik | ürün | crop | Crop to plant
+K | oyun çiftlik | işlem | Durum | Status
+K | oyun çiftlik | işlem | Ek (boş tarlalara) | Plant (empty plots)
+K | oyun çiftlik | işlem | Hasat et | Harvest
+K | oyun çiftlik | ürün | Buğday (1 sa) | Wheat (1 h)
+K | oyun çiftlik | ürün | Domates (3 sa) | Tomato (3 h)
+K | oyun çiftlik | ürün | Mısır (6 sa) | Corn (6 h)
+K | oyun çiftlik | ürün | Çilek (12 sa) | Strawberry (12 h)
+K | oyun çiftlik | ürün | Balkabağı (24 sa) | Pumpkin (24 h)
+C | oyun gacha | gacha | Gacha: draw cards and complete your collection; wishlisted cards ping you when drawn.
+P | oyun gacha | işlem | action | What to do?
+P | oyun gacha | kart | card | Card for the wishlist
+P | oyun gacha | üye | member | Member whose collection / wishlist to show
+K | oyun gacha | işlem | Kart çek | Draw a card
+K | oyun gacha | işlem | Koleksiyon | Collection
+K | oyun gacha | işlem | İstek listesine ekle | Add to wishlist
+K | oyun gacha | işlem | İstek listesinden çıkar | Remove from wishlist
+K | oyun gacha | işlem | İstek listesi | Wishlist
+C | oyun klan | clan | Clans: create, join, deposit to a shared bank; richest clans are ranked.
+P | oyun klan | işlem | action | What to do?
+P | oyun klan | ad | name | Clan name (create / join / info)
+P | oyun klan | miktar | amount | Amount (deposit / withdraw: e.g. 500, 1k, hepsi = all)
+K | oyun klan | işlem | Bilgi | Info
+K | oyun klan | işlem | Kur | Create
+K | oyun klan | işlem | Katıl | Join
+K | oyun klan | işlem | Ayrıl | Leave
+K | oyun klan | işlem | Kasaya yatır | Deposit
+K | oyun klan | işlem | Kasadan çek (kurucu) | Withdraw (owner)
+K | oyun klan | işlem | Sıralama | Leaderboard
 P | oyun takım-ara | not | note | Extra info (rank, time, mode…)
 C | eğlence sıra | queue | Start a queue: members join / leave, the creator or staff calls the next one.
 P | eğlence sıra | başlık | title | What the queue is for
