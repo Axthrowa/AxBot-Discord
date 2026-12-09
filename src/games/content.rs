@@ -252,6 +252,46 @@ pub const TRUTHS: &[&str] = &[
     "Hiç bir maçın/oyunun sonucuna iddiaya girdin mi?",
 ];
 
+/// "Hiç … yapmadım": yapan herkes bir parmağını indirir.
+pub const NEVER_HAVE_I: &[&str] = &[
+    "Hiç bir sınavdan kopya çekmedim.",
+    "Hiç yanlış kişiye mesaj atmadım.",
+    "Hiç bir diziyi tek gecede bitirmedim.",
+    "Hiç yemeği yakmadım.",
+    "Hiç sabaha kadar oyun oynamadım.",
+    "Hiç birini görmemek için yolumu değiştirmedim.",
+    "Hiç alarmı kapatıp uyumaya devam etmedim.",
+    "Hiç bir şarkının sözlerini yanlış söylemedim.",
+    "Hiç telefonu elimdeyken telefonumu aramadım.",
+    "Hiç bir filmde ağlamadım.",
+    "Hiç kendi kendime konuşmadım.",
+    "Hiç bir hediyeyi beğenmiş gibi yapmadım.",
+    "Hiç toplu taşımada uyuyakalmadım.",
+    "Hiç bir oyunda ragequit yapmadım.",
+    "Hiç mesajı görüp cevap vermeyi unutmadım.",
+    "Hiç bir yemeği sırf adı güzel diye sipariş etmedim.",
+    "Hiç sınava hiç çalışmadan girmedim.",
+    "Hiç bir şeyi kırıp saklamadım.",
+    "Hiç yanlış kişiye el sallamadım.",
+    "Hiç birinin doğum gününü unutmadım.",
+];
+
+/// Paranoya: soru gizlice sorulur, cevap herkese söylenir; soruyu duymak için yazı tura atılır.
+pub const PARANOIA: &[&str] = &[
+    "Bu sunucuda en çok kim geç yatar?",
+    "Burada kim en iyi yemek yapar?",
+    "Kim bir gün ünlü olur?",
+    "Kim en çok mesajı okuyup cevapsız bırakır?",
+    "Kim zombi kıyametinde ilk elenir?",
+    "Kim en komik mesajları atar?",
+    "Kim bir sırrı en iyi saklar?",
+    "Kim oyunda en çok sinirlenir?",
+    "Kim en çok emoji kullanır?",
+    "Kim ıssız bir adaya götürülecek ilk kişidir?",
+    "Kim en çok ertelemeci?",
+    "Kim en iyi tavsiyeyi verir?",
+];
+
 pub const DARES: &[&str] = &[
     "Sonraki 3 mesajını sadece büyük harfle yaz.",
     "Bu kanala en son çektiğin ekran görüntüsünü at (uygunsa!).",

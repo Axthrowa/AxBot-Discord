@@ -2,6 +2,7 @@
 
 mod ai;
 mod ai_live;
+mod arcade;
 mod analytics;
 mod automod;
 mod community;
