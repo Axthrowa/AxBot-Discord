@@ -37,8 +37,8 @@ pub async fn profil(
         let account = economy::account(&data.db, guild_id, user.id).await?;
         let rep = profile::reputation(&data.db, guild_id, user.id).await?;
         let earned = crate::achievements::progress(data, guild_id, user.id).await.map(|(_, earned)| earned.len()).unwrap_or(0);
-        let personal = crate::rankcard::get(&data.db, guild_id, user.id).await.unwrap_or_default();
-        let accent = personal.accent.as_deref().and_then(crate::cards::parse_hex).unwrap_or([88, 101, 242]);
+        let style = crate::rankcard::style_for(&data.db, &data.settings, guild_id, user.id).await;
+        let accent = style.accent;
         let joined = ctx.guild().and_then(|g| g.members.get(&user.id).and_then(|m| m.joined_at)).map(|t| t.unix_timestamp());
 
         let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
@@ -68,10 +68,10 @@ pub async fn profil(
             needed: progress.needed,
             total: rank.total_xp,
             accent,
-            font: personal.font.clone().unwrap_or_else(|| "noto".to_owned()),
+            font: style.font.clone(),
         };
         let backdrop = async {
-            match personal.background.as_deref() {
+            match style.background.as_deref() {
                 Some(url) => crate::cards::fetch_image(url).await,
                 None => None,
             }

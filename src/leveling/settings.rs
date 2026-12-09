@@ -90,6 +90,12 @@ pub struct LevelSettings {
     pub voice_ignore_afk: bool,
     /// Sıralama sayfasındaki "Sunucuya katıl" düğmesinin davet kodu (panelden seçilen kanala üretilir).
     pub join_invite: Option<String>,
+    /// Sunucunun varsayılan rütbe kartı (üye kendi kartını ayarlamadıysa): `#RRGGBB`, https resim, `cards::FONTS` anahtarı.
+    pub card_accent: Option<String>,
+    pub card_background: Option<String>,
+    pub card_font: Option<String>,
+    /// Seviye atlama duyurusuna resimli kart eklenir.
+    pub levelup_card: bool,
 }
 
 impl Default for LevelSettings {
@@ -114,6 +120,10 @@ impl Default for LevelSettings {
             voice_ignore_deafened: true,
             voice_ignore_afk: true,
             join_invite: None,
+            card_accent: None,
+            card_background: None,
+            card_font: None,
+            levelup_card: false,
         }
     }
 }

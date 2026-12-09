@@ -238,6 +238,7 @@ async fn dg_ayarla(
     // Sunucu yıl kullanımına izin vermiyorsa yıl hiç saklanmaz.
     let stored_year = year.filter(|_| allow_year);
     birthdays::set(&data.db, guild_id, ctx.author().id, month, day, stored_year).await?;
+    crate::achievements::bump(ctx.serenity_context(), data, guild_id, ctx.author(), crate::achievements::Kind::Birthday, 1, Some(ctx.channel_id())).await;
     let cfg = data.guild_configs.get(&data.db, guild_id).await?;
     let mut text = format!("🎂 Doğum günün **{}** olarak kaydedildi.", birthdays::format(month, day));
     if cfg.birthday_channel.is_none() && cfg.birthday_role.is_none() {
