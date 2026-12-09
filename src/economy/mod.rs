@@ -5,6 +5,9 @@
 
 pub mod games;
 pub mod gather;
+pub mod items;
+pub mod perks;
+pub mod progress;
 pub mod stocks;
 
 use std::time::Duration;
@@ -49,6 +52,34 @@ pub struct EconomySettings {
     pub interest_permille: u32,
     /// Bir üyeye günde verilebilecek en fazla faiz.
     pub interest_cap: u32,
+    /// En yüksek bahis (0 = `MAX_BET`).
+    pub max_bet: u64,
+    /// Oyunların oynanabileceği kanallar (boşsa her yer).
+    pub game_channels: Vec<u64>,
+    /// Kazanç artışları (günlük, çalış, suç, dilen kazancına eklenir).
+    pub boosts: Vec<perks::EarnBoost>,
+    /// Haftalık maaş: rol → miktar.
+    pub salaries: Vec<perks::RoleAmount>,
+    /// Servete (cüzdan + banka) göre verilen roller: rol → en az.
+    pub wealth_roles: Vec<perks::RoleAmount>,
+    /// Piyango bilet fiyatı (0 = kapalı); çekiliş saatte bir.
+    pub lottery_ticket: i64,
+    pub lottery_channel: Option<u64>,
+    /// Sohbet sandığının ortalama içeriği (0 = kapalı) ve düştüğü kanallar.
+    pub crate_reward: i64,
+    pub crate_channels: Vec<u64>,
+    /// Prestij için gereken servet (0 = `progress::DEFAULT_PRESTIGE_COST`).
+    pub prestige_cost: i64,
+}
+
+impl EconomySettings {
+    pub fn prestige_cost(&self) -> i64 {
+        if self.prestige_cost <= 0 { progress::DEFAULT_PRESTIGE_COST } else { self.prestige_cost }
+    }
+
+    pub fn bet_limit(&self) -> u64 {
+        if self.max_bet == 0 { MAX_BET } else { self.max_bet.clamp(MIN_BET, MAX_BET) }
+    }
 }
 
 impl crate::settings::PluginConfig for EconomySettings {
@@ -96,6 +127,10 @@ pub fn spawn_interest(ctx: poise::serenity_prelude::Context, db: PgPool, redis: 
                 let day = (chrono::Utc::now() + chrono::Duration::hours(3)).format("%Y-%m-%d").to_string();
                 for guild_id in ctx.cache.guilds() {
                     let Ok(current) = load_settings(&settings, &db, guild_id).await else { continue };
+                    perks::hourly(&ctx, &db, &redis, guild_id, &current).await;
+                    if let Err(e) = progress::draw_lottery(&ctx, &db, guild_id, &current).await {
+                        tracing::warn!(guild = %guild_id, error = ?e, "Piyango çekilemedi");
+                    }
                     if current.interest_permille == 0 || current.interest_cap == 0 {
                         continue;
                     }
@@ -188,6 +223,12 @@ pub struct Account {
     pub daily_streak: i32,
     pub last_work: Option<DateTime<Utc>>,
     pub last_rob: Option<DateTime<Utc>>,
+    pub prestige: i32,
+    /// Seçilen meslek (`progress::CAREERS` anahtarı) ve toplam vardiya.
+    pub job: Option<String>,
+    pub shifts: i32,
+    pub business_level: i32,
+    pub business_since: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -198,6 +239,11 @@ struct AccountRow {
     daily_streak: i32,
     last_work: Option<DateTime<Utc>>,
     last_rob: Option<DateTime<Utc>>,
+    prestige: i32,
+    job: Option<String>,
+    shifts: i32,
+    business_level: i32,
+    business_since: Option<DateTime<Utc>>,
 }
 
 fn ids(guild_id: GuildId, user: UserId) -> anyhow::Result<(i64, i64)> {
@@ -207,7 +253,7 @@ fn ids(guild_id: GuildId, user: UserId) -> anyhow::Result<(i64, i64)> {
 pub async fn account(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<Account> {
     let (g, u) = ids(guild_id, user)?;
     let row: Option<AccountRow> = sqlx::query_as(
-        "SELECT wallet, bank, last_daily, daily_streak, last_work, last_rob
+        "SELECT wallet, bank, last_daily, daily_streak, last_work, last_rob, prestige, job, shifts, business_level, business_since
          FROM economy_accounts WHERE guild_id = $1 AND user_id = $2",
     )
     .bind(g)
@@ -220,6 +266,11 @@ pub async fn account(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Re
         last_daily: r.last_daily,
         daily_streak: r.daily_streak,
         last_work: r.last_work,
+        prestige: r.prestige,
+        job: r.job,
+        shifts: r.shifts,
+        business_level: r.business_level,
+        business_since: r.business_since,
         last_rob: r.last_rob,
     }))
 }
@@ -389,13 +440,18 @@ pub async fn work(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Resul
     if let Some(wait) = remaining(acc.last_work, WORK_COOLDOWN, now) {
         return Ok(Work::Wait(wait));
     }
-    let amount = i64::try_from(WORK_MIN + rand_util::below(WORK_MAX - WORK_MIN + 1))?;
-    let job = JOBS
-        .get(usize::try_from(rand_util::below(JOBS.len() as u64)).unwrap_or(0))
-        .copied()
-        .unwrap_or("Çalıştın");
+    // Meslek seçildiyse ücret aralığı meslekten gelir; her mesai bir vardiya sayılır.
+    let (min, max, job) = match progress::career(acc.job.as_deref()) {
+        Some(c) => (c.min, c.max, c.name),
+        None => (
+            WORK_MIN,
+            WORK_MAX,
+            JOBS.get(usize::try_from(rand_util::below(JOBS.len() as u64)).unwrap_or(0)).copied().unwrap_or("Çalıştın"),
+        ),
+    };
+    let amount = i64::try_from(min + rand_util::below(max - min + 1))?;
     let wallet: Option<i64> = sqlx::query_scalar(
-        "UPDATE economy_accounts SET wallet = wallet + $3, last_work = $4
+        "UPDATE economy_accounts SET wallet = wallet + $3, last_work = $4, shifts = shifts + 1
          WHERE guild_id = $1 AND user_id = $2 AND last_work IS NOT DISTINCT FROM $5 RETURNING wallet",
     )
     .bind(g)
@@ -551,6 +607,202 @@ pub struct ShopItem {
     pub price: i64,
     pub role_id: Option<i64>,
     pub description: Option<String>,
+    /// Kullanılabilir ürün: envantere girer, `/ekonomi kullan` ile kullanılır (rolü varsa o zaman verilir).
+    pub usable: bool,
+    /// Kullanınca envanterden düşer.
+    pub consume: bool,
+    /// Alınca hemen kullanılır.
+    pub auto_use: bool,
+    /// Kalan stok (`None` = sınırsız).
+    pub stock: Option<i32>,
+    /// Envanterde kişi başına en fazla.
+    pub max_per_user: Option<i32>,
+    pub buy_message: Option<String>,
+    pub use_message: Option<String>,
+    /// `items::Effect` anahtarı (XP iksiri, asma kilit, ganimet kutusu, para kesesi).
+    pub effect: Option<String>,
+    pub effect_value: i64,
+    pub effect_hours: i32,
+}
+
+/// Ürün sorgusu: sütunlar sabit, yalnız WHERE kısmı eklenir.
+macro_rules! item_sql {
+    ($tail:literal) => {
+        concat!("SELECT id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message, effect, effect_value, effect_hours FROM shop_items ", $tail)
+    };
+}
+
+/// Ürün ekleme / güncelleme girdisi.
+#[derive(Debug, Clone, Default)]
+pub struct NewItem<'a> {
+    pub name: &'a str,
+    pub price: i64,
+    pub role: Option<RoleId>,
+    pub description: Option<&'a str>,
+    pub usable: bool,
+    pub consume: bool,
+    pub auto_use: bool,
+    pub stock: Option<i32>,
+    pub max_per_user: Option<i32>,
+    pub buy_message: Option<&'a str>,
+    pub use_message: Option<&'a str>,
+    pub effect: Option<items::Effect>,
+    pub effect_value: i64,
+    pub effect_hours: i32,
+}
+
+/// Satın alma / kullanma mesajındaki değişkenler.
+pub fn item_message(template: &str, user: UserId, item: &str, amount: i64) -> String {
+    let mention = format!("<@{user}>");
+    template
+        .replace("{kullanıcı}", &mention)
+        .replace("{kullanici}", &mention)
+        .replace("{ürün}", item)
+        .replace("{urun}", item)
+        .replace("{adet}", &amount.to_string())
+}
+
+pub enum Buy {
+    Ok { wallet: i64 },
+    NoMoney { wallet: i64 },
+    NoStock { left: i32 },
+    Limit { max: i32, have: i32 },
+}
+
+/// Satın alma tek işlemde: stok düşer, kişi başı sınıra bakılır, para çekilir, envantere eklenir.
+/// Rol ürünü (kullanılamaz) envantere girmez; rol verilemezse çağıran iade eder.
+pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, item: &ShopItem, quantity: i32) -> anyhow::Result<Buy> {
+    let (g, u) = ids(guild_id, user)?;
+    ensure(db, g, u).await?;
+    let mut tx = db.begin().await?;
+    if let Some(max) = item.max_per_user {
+        let have: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT quantity FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3), 0)")
+            .bind(g)
+            .bind(u)
+            .bind(item.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if have + quantity > max {
+            return Ok(Buy::Limit { max, have });
+        }
+    }
+    let stocked: Option<Option<i32>> = sqlx::query_scalar(
+        "UPDATE shop_items SET stock = stock - $2 WHERE id = $1 AND (stock IS NULL OR stock >= $2) RETURNING stock",
+    )
+    .bind(item.id)
+    .bind(quantity)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if stocked.is_none() {
+        let left: Option<i32> = sqlx::query_scalar("SELECT stock FROM shop_items WHERE id = $1").bind(item.id).fetch_optional(&mut *tx).await?.flatten();
+        return Ok(Buy::NoStock { left: left.unwrap_or(0) });
+    }
+    let total = item.price.saturating_mul(i64::from(quantity));
+    let Some(wallet) = spend(&mut *tx, guild_id, user, total).await? else {
+        let wallet = sqlx::query_scalar("SELECT wallet FROM economy_accounts WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).fetch_one(&mut *tx).await?;
+        return Ok(Buy::NoMoney { wallet });
+    };
+    if item.usable || item.role_id.is_none() {
+        give_items(&mut *tx, guild_id, user, item.id, quantity).await?;
+    }
+    tx.commit().await?;
+    Ok(Buy::Ok { wallet })
+}
+
+/// Envantere `n` adet ekler.
+pub async fn give_items(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: UserId, item_id: i64, n: i32) -> anyhow::Result<()> {
+    let (g, u) = ids(guild_id, user)?;
+    sqlx::query(
+        "INSERT INTO economy_inventory (guild_id, user_id, item_id, quantity) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (guild_id, user_id, item_id) DO UPDATE SET quantity = economy_inventory.quantity + EXCLUDED.quantity",
+    )
+    .bind(g)
+    .bind(u)
+    .bind(item_id)
+    .bind(n)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Envanterden `n` adet düşer (yetmezse hiçbir şey yapmaz). Kalan adedi döner.
+pub async fn take_items(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64, n: i32) -> anyhow::Result<Option<i32>> {
+    let (g, u) = ids(guild_id, user)?;
+    let left: Option<i32> = sqlx::query_scalar(
+        "UPDATE economy_inventory SET quantity = quantity - $4
+         WHERE guild_id = $1 AND user_id = $2 AND item_id = $3 AND quantity >= $4 RETURNING quantity",
+    )
+    .bind(g)
+    .bind(u)
+    .bind(item_id)
+    .bind(n)
+    .fetch_optional(db)
+    .await?;
+    if left == Some(0) {
+        sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3 AND quantity = 0")
+            .bind(g)
+            .bind(u)
+            .bind(item_id)
+            .execute(db)
+            .await?;
+    }
+    Ok(left)
+}
+
+/// Üyenin bu üründen kaç adedi var.
+pub async fn owned(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64) -> anyhow::Result<i32> {
+    let (g, u) = ids(guild_id, user)?;
+    Ok(sqlx::query_scalar("SELECT quantity FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3")
+        .bind(g)
+        .bind(u)
+        .bind(item_id)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(0))
+}
+
+/// Hediye: bir adedi başka üyeye taşır (tek işlem).
+pub async fn gift(db: &PgPool, guild_id: GuildId, from: UserId, to: UserId, item_id: i64) -> anyhow::Result<bool> {
+    let (g, f) = ids(guild_id, from)?;
+    let t = snowflake(to.get())?;
+    let mut tx = db.begin().await?;
+    let taken = sqlx::query("UPDATE economy_inventory SET quantity = quantity - 1 WHERE guild_id = $1 AND user_id = $2 AND item_id = $3 AND quantity >= 1")
+        .bind(g)
+        .bind(f)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+    if taken.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3 AND quantity = 0")
+        .bind(g)
+        .bind(f)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO economy_inventory (guild_id, user_id, item_id, quantity) VALUES ($1, $2, $3, 1)
+         ON CONFLICT (guild_id, user_id, item_id) DO UPDATE SET quantity = economy_inventory.quantity + 1",
+    )
+    .bind(g)
+    .bind(t)
+    .bind(item_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Sunucunun bütün ekonomisini sıfırlar (cüzdan, banka, envanter). Mağaza kalır.
+pub async fn reset_guild(db: &PgPool, guild_id: GuildId) -> anyhow::Result<u64> {
+    let g = snowflake(guild_id.get())?;
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM economy_lottery WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
+    let done = sqlx::query("DELETE FROM economy_accounts WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(done.rows_affected())
 }
 
 impl ShopItem {
@@ -562,40 +814,53 @@ impl ShopItem {
 pub const MAX_SHOP_ITEMS: i64 = 25;
 
 pub async fn shop(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<ShopItem>> {
-    Ok(sqlx::query_as("SELECT id, name, price, role_id, description FROM shop_items WHERE guild_id = $1 ORDER BY price, name")
+    Ok(sqlx::query_as(item_sql!("WHERE guild_id = $1 ORDER BY price, name"))
         .bind(snowflake(guild_id.get())?)
         .fetch_all(db)
         .await?)
 }
 
 pub async fn find_item(db: &PgPool, guild_id: GuildId, name: &str) -> anyhow::Result<Option<ShopItem>> {
-    Ok(sqlx::query_as(
-        "SELECT id, name, price, role_id, description FROM shop_items WHERE guild_id = $1 AND lower(name) = lower($2)",
-    )
+    Ok(sqlx::query_as(item_sql!("WHERE guild_id = $1 AND lower(name) = lower($2)"))
     .bind(snowflake(guild_id.get())?)
     .bind(name.trim())
     .fetch_optional(db)
     .await?)
 }
 
-pub async fn add_item(db: &PgPool, guild_id: GuildId, name: &str, price: i64, role: Option<RoleId>, description: Option<&str>) -> anyhow::Result<()> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shop_items WHERE guild_id = $1")
+pub async fn add_item(db: &PgPool, guild_id: GuildId, item: &NewItem<'_>) -> anyhow::Result<()> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shop_items WHERE guild_id = $1 AND lower(name) <> lower($2)")
         .bind(snowflake(guild_id.get())?)
+        .bind(item.name.trim())
         .fetch_one(db)
         .await?;
     if count >= MAX_SHOP_ITEMS {
         bail!("mağazada en fazla {MAX_SHOP_ITEMS} ürün olabilir");
     }
     sqlx::query(
-        "INSERT INTO shop_items (guild_id, name, price, role_id, description) VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO shop_items (guild_id, name, price, role_id, description, usable, consume, auto_use, stock, max_per_user, buy_message, use_message, effect, effect_value, effect_hours)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          ON CONFLICT (guild_id, lower(name)) DO UPDATE
-             SET price = EXCLUDED.price, role_id = EXCLUDED.role_id, description = EXCLUDED.description",
+             SET price = EXCLUDED.price, role_id = EXCLUDED.role_id, description = EXCLUDED.description,
+                 usable = EXCLUDED.usable, consume = EXCLUDED.consume, auto_use = EXCLUDED.auto_use, stock = EXCLUDED.stock,
+                 max_per_user = EXCLUDED.max_per_user, buy_message = EXCLUDED.buy_message, use_message = EXCLUDED.use_message,
+                 effect = EXCLUDED.effect, effect_value = EXCLUDED.effect_value, effect_hours = EXCLUDED.effect_hours",
     )
     .bind(snowflake(guild_id.get())?)
-    .bind(name.trim())
-    .bind(price)
-    .bind(role.map(|r| snowflake(r.get())).transpose()?)
-    .bind(description)
+    .bind(item.name.trim())
+    .bind(item.price)
+    .bind(item.role.map(|r| snowflake(r.get())).transpose()?)
+    .bind(item.description)
+    .bind(item.usable)
+    .bind(item.consume)
+    .bind(item.auto_use && item.usable)
+    .bind(item.stock)
+    .bind(item.max_per_user)
+    .bind(item.buy_message)
+    .bind(item.use_message)
+    .bind(item.effect.map(items::Effect::key))
+    .bind(item.effect_value)
+    .bind(item.effect_hours)
     .execute(db)
     .await?;
     Ok(())
@@ -608,20 +873,6 @@ pub async fn remove_item(db: &PgPool, guild_id: GuildId, name: &str) -> anyhow::
         .execute(db)
         .await?;
     Ok(result.rows_affected() > 0)
-}
-
-pub async fn add_to_inventory(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64) -> anyhow::Result<()> {
-    let (g, u) = ids(guild_id, user)?;
-    sqlx::query(
-        "INSERT INTO economy_inventory (guild_id, user_id, item_id, quantity) VALUES ($1, $2, $3, 1)
-         ON CONFLICT (guild_id, user_id, item_id) DO UPDATE SET quantity = economy_inventory.quantity + 1",
-    )
-    .bind(g)
-    .bind(u)
-    .bind(item_id)
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 /// (ürün adı, adet)
@@ -708,16 +959,25 @@ mod live_tests {
         assert_eq!(add(&db, guild, b, -1_000_000).await?, 0);
 
         // Mağaza: aynı adla ekleme günceller, envantere eklenir.
-        add_item(&db, guild, "Çay", 25, None, Some("Demli")).await?;
-        add_item(&db, guild, "çay", 30, None, None).await?;
+        add_item(&db, guild, &NewItem { name: "Çay", price: 25, description: Some("Demli"), ..NewItem::default() }).await?;
+        add_item(&db, guild, &NewItem { name: "çay", price: 30, stock: Some(2), max_per_user: Some(3), usable: true, ..NewItem::default() }).await?;
         let items = shop(&db, guild).await?;
         assert_eq!(items.len(), 1);
         let tea = find_item(&db, guild, "ÇAY").await?;
         let tea_id = tea.as_ref().map(|t| t.id).ok_or_else(|| anyhow::anyhow!("ürün yok"))?;
         assert_eq!(tea.map(|t| t.price), Some(30));
-        add_to_inventory(&db, guild, a, tea_id).await?;
-        add_to_inventory(&db, guild, a, tea_id).await?;
+        give_items(&db, guild, a, tea_id, 1).await?;
+        give_items(&db, guild, a, tea_id, 1).await?;
         assert_eq!(inventory(&db, guild, a).await?, vec![("Çay".to_owned(), 2)]);
+        // Stok 2, kişi başı 3: 2 tane varken 2 daha alınamaz; hediye ve kullanma.
+        let tea = find_item(&db, guild, "çay").await?.ok_or_else(|| anyhow::anyhow!("ürün yok"))?;
+        add(&db, guild, a, 1_000).await?;
+        assert!(matches!(buy(&db, guild, a, &tea, 2).await?, Buy::Limit { max: 3, have: 2 }));
+        assert!(matches!(buy(&db, guild, b, &tea, 3).await?, Buy::NoStock { left: 2 }));
+        assert!(gift(&db, guild, a, b, tea_id).await?);
+        assert_eq!(owned(&db, guild, b, tea_id).await?, 1);
+        assert_eq!(take_items(&db, guild, b, tea_id, 1).await?, Some(0));
+        assert_eq!(owned(&db, guild, b, tea_id).await?, 0);
 
         let top = leaderboard(&db, guild, 10).await?;
         assert_eq!(top.first().map(|(u, _)| *u), Some(a));
