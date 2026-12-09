@@ -128,6 +128,7 @@ async fn oyun_panel(ctx: Context<'_>) -> Result<(), Error> {
         ("⚔️", "Rumble", "rumble"),
         ("🐉", "Haftalık baskın", "baskin"),
         ("🗺️", "Macera", "macera"),
+        ("♟️", "Satranç", "satranc"),
     ];
     super::hub::run(ctx, intro, &items, true).await
 }
