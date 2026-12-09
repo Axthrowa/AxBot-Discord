@@ -163,6 +163,8 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         let message = welcome_message(data, guild_id, cfg.welcome_message.as_deref(), &member.user, &guild, count, true).await;
         if let Err(e) = channel.send_message(&ctx.http, message).await {
             warn!(channel = %channel, error = %e, "Karşılama mesajı gönderilemedi");
+        } else if let Some(line) = crate::ai::modules::welcome_line(data, guild_id, &member.user, &guild).await {
+            let _ = channel.send_message(&ctx.http, CreateMessage::new().content(format!("💬 {line}")).allowed_mentions(CreateAllowedMentions::new())).await;
         }
     }
 

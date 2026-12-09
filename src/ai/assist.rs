@@ -55,6 +55,7 @@ pub async fn on_ticket_message(ctx: &serenity::Context, data: &Data, guild_id: G
     if question.chars().count() < 5 {
         return;
     }
+    super::modules::route_ticket(&ctx.http, data, guild_id, msg.channel_id, &question).await;
     let Ok(extras) = data.settings.get::<TicketExtras>(&data.db, guild_id).await else { return };
     // Bilet SSS'si ve sunucunun bilgi bankası birlikte kullanılır; ikisi de boşsa asistan susar.
     let bank = data.settings.get::<super::characters::AiSettings>(&data.db, guild_id).await.ok().and_then(|s| super::characters::relevant_knowledge(&s.knowledge, &question));
