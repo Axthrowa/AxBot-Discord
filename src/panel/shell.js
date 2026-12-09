@@ -867,3 +867,181 @@
     });
   });
 })();
+
+/* Emoji stüdyosu (G14): yükleme kırpması, parçalardan oluşturucu ve hazır galeri. Parçalar AxBot'un kendi çizimidir. */
+(function () {
+  const data = document.querySelector('input[name="yeni_veri"]');
+  if (!data) return;
+  const en = document.documentElement.lang === "en";
+  const T = (tr, eng) => (en ? eng : tr);
+  const form = data.form;
+  const nameInput = form.querySelector("[data-emoji-ad]");
+  const preview = form.querySelector("[data-emoji-onizleme]");
+  const show = url => { if (preview) { preview.src = url; preview.hidden = !url; } };
+  const slug = s => String(s || "").toLowerCase()
+    .replace(/[çÇ]/g, "c").replace(/[ğĞ]/g, "g").replace(/[ıİI]/g, "i").replace(/[öÖ]/g, "o").replace(/[şŞ]/g, "s").replace(/[üÜ]/g, "u")
+    .replace(/\.[a-z0-9]+$/, "").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+
+  // Yüklenen durağan resim: ortadan kare kırpılır, 128×128 PNG'ye küçültülür. GIF olduğu gibi kalır.
+  const file = form.querySelector("[data-emoji-kirp]");
+  if (file) file.addEventListener("change", () => {
+    delete data.dataset.kirpildi;
+    const f = file.files && file.files[0];
+    if (f && nameInput && !nameInput.value) nameInput.value = slug(f.name);
+  });
+  data.addEventListener("change", () => {
+    const url = data.value;
+    if (!url || data.dataset.kirpildi) { show(url); return; }
+    if (url.startsWith("data:image/gif")) { show(url); return; }
+    const img = new Image();
+    img.onload = () => {
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 128;
+      canvas.getContext("2d").drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 128, 128);
+      data.dataset.kirpildi = "1";
+      data.value = canvas.toDataURL("image/png");
+      show(data.value);
+    };
+    img.src = url;
+  });
+
+  // ---- Parçalar (128×128 görünüm alanı)
+  const SHAPES = {
+    daire: c => `<circle cx="64" cy="64" r="58" fill="${c}" stroke="#0003" stroke-width="3"/>`,
+    kare: c => `<rect x="8" y="8" width="112" height="112" rx="30" fill="${c}" stroke="#0003" stroke-width="3"/>`,
+    kalp: c => `<path d="M64 116C20 84 6 60 10 38 14 16 42 8 64 32 86 8 114 16 118 38 122 60 108 84 64 116Z" fill="${c}" stroke="#0003" stroke-width="3"/>`,
+  };
+  const EYES = {
+    nokta: `<circle cx="44" cy="52" r="8" fill="#222"/><circle cx="84" cy="52" r="8" fill="#222"/>`,
+    mutlu: `<path d="M34 54q10-14 20 0M74 54q10-14 20 0" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/>`,
+    kirp: `<circle cx="44" cy="52" r="8" fill="#222"/><path d="M74 54q10-8 20 0" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/>`,
+    saskin: `<circle cx="44" cy="50" r="13" fill="#fff" stroke="#222" stroke-width="3"/><circle cx="84" cy="50" r="13" fill="#fff" stroke="#222" stroke-width="3"/><circle cx="44" cy="50" r="5" fill="#222"/><circle cx="84" cy="50" r="5" fill="#222"/>`,
+    kizgin: `<path d="M32 40l22 10M96 40l-22 10" stroke="#222" stroke-width="6" stroke-linecap="round"/><circle cx="44" cy="56" r="7" fill="#222"/><circle cx="84" cy="56" r="7" fill="#222"/>`,
+    uykulu: `<path d="M34 54h20M74 54h20" stroke="#222" stroke-width="6" stroke-linecap="round"/>`,
+    kalp: `<path d="M44 62c-12-8-14-14-12-18 2-5 9-6 12 0 3-6 10-5 12 0 2 4 0 10-12 18ZM84 62c-12-8-14-14-12-18 2-5 9-6 12 0 3-6 10-5 12 0 2 4 0 10-12 18Z" fill="#e0245e"/>`,
+    yildiz: `<path d="M44 40l4 9 10 1-8 6 3 10-9-6-9 6 3-10-8-6 10-1ZM84 40l4 9 10 1-8 6 3 10-9-6-9 6 3-10-8-6 10-1Z" fill="#f5b800" stroke="#222" stroke-width="2"/>`,
+  };
+  const MOUTHS = {
+    gulumseme: `<path d="M40 80q24 22 48 0" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/>`,
+    kahkaha: `<path d="M36 76h56q-4 30-28 30t-28-30Z" fill="#7a2a2a" stroke="#222" stroke-width="4" stroke-linejoin="round"/><path d="M40 78h48v6H40Z" fill="#fff"/>`,
+    duz: `<path d="M44 86h40" stroke="#222" stroke-width="6" stroke-linecap="round"/>`,
+    o: `<ellipse cx="64" cy="88" rx="10" ry="13" fill="#7a2a2a" stroke="#222" stroke-width="4"/>`,
+    dil: `<path d="M40 80q24 18 48 0" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/><path d="M58 88h16v8a8 8 0 0 1-16 0Z" fill="#ff7b9c" stroke="#222" stroke-width="3"/>`,
+    uzgun: `<path d="M42 96q22-20 44 0" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/>`,
+    sirit: `<path d="M40 82q30 10 48-6" stroke="#222" stroke-width="6" fill="none" stroke-linecap="round"/>`,
+  };
+  const EXTRAS = {
+    yok: "",
+    gozluk: `<path d="M24 46h80" stroke="#222" stroke-width="4"/><rect x="26" y="40" width="34" height="24" rx="8" fill="#111"/><rect x="68" y="40" width="34" height="24" rx="8" fill="#111"/>`,
+    numara: `<circle cx="44" cy="52" r="15" fill="none" stroke="#333" stroke-width="4"/><circle cx="84" cy="52" r="15" fill="none" stroke="#333" stroke-width="4"/><path d="M59 52h10" stroke="#333" stroke-width="4"/>`,
+    gozyasi: `<path d="M38 64q-6 12 0 16 6-4 0-16Z" fill="#4aa3ff"/>`,
+    kizarma: `<ellipse cx="32" cy="74" rx="10" ry="6" fill="#ff6b8a" opacity=".55"/><ellipse cx="96" cy="74" rx="10" ry="6" fill="#ff6b8a" opacity=".55"/>`,
+    tac: `<path d="M34 22l10 14 20-20 20 20 10-14v20H34Z" fill="#f5b800" stroke="#a06d00" stroke-width="3" stroke-linejoin="round"/>`,
+    ter: `<path d="M102 26q-8 14 0 18 8-4 0-18Z" fill="#4aa3ff"/>`,
+    el: `<g transform="translate(92 78) rotate(-15)"><rect x="0" y="10" width="26" height="30" rx="10" fill="#f7c86a" stroke="#0004" stroke-width="2"/><rect x="0" y="-4" width="6" height="20" rx="3" fill="#f7c86a" stroke="#0004" stroke-width="2"/><rect x="7" y="-8" width="6" height="22" rx="3" fill="#f7c86a" stroke="#0004" stroke-width="2"/><rect x="14" y="-6" width="6" height="20" rx="3" fill="#f7c86a" stroke="#0004" stroke-width="2"/><rect x="21" y="0" width="5" height="16" rx="2.5" fill="#f7c86a" stroke="#0004" stroke-width="2"/></g>`,
+    onay: `<circle cx="100" cy="100" r="20" fill="#2ecc71" stroke="#fff" stroke-width="3"/><path d="M91 100l6 6 12-12" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`,
+  };
+  const COLORS = ["#FFCC33", "#FF9F43", "#FF6B6B", "#FF8FC7", "#A29BFE", "#54A0FF", "#2ECC71", "#C8D6E5"];
+  const svg = p => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">${(SHAPES[p.shape] || SHAPES.daire)(p.color)}${EYES[p.eyes] || ""}${MOUTHS[p.mouth] || ""}${EXTRAS[p.extra] || ""}</svg>`;
+
+  // SVG → 128×128 PNG data URL → yükleme alanı; `submit` ise form hemen kaydedilir.
+  function place(p, name, submit) {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 128;
+      canvas.getContext("2d").drawImage(img, 0, 0, 128, 128);
+      data.dataset.kirpildi = "1";
+      data.value = canvas.toDataURL("image/png");
+      show(data.value);
+      if (nameInput) nameInput.value = slug(name) || "axbot_emoji";
+      if (submit) form.requestSubmit();
+    };
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg(p));
+  }
+
+  const studio = form.querySelector("[data-emoji-studio]");
+  if (studio) {
+    const state = { shape: "daire", color: COLORS[0], eyes: "nokta", mouth: "gulumseme", extra: "yok" };
+    const view = document.createElement("div");
+    view.style.cssText = "width:128px;height:128px;margin-bottom:8px";
+    const pick = (label, key, list) => {
+      const sel = document.createElement("select");
+      Object.keys(list).forEach(k => sel.add(new Option(k, k, false, k === state[key])));
+      sel.addEventListener("change", () => { state[key] = sel.value; draw(); });
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:inline-block;margin:0 10px 6px 0";
+      wrap.append(label + " ", sel);
+      return wrap;
+    };
+    const colors = document.createElement("div");
+    COLORS.forEach(c => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.title = c;
+      b.style.cssText = `width:26px;height:26px;border-radius:50%;margin:0 4px 6px 0;padding:0;border:2px solid #0003;background:${c}`;
+      b.addEventListener("click", () => { state.color = c; draw(); });
+      colors.append(b);
+    });
+    const name = document.createElement("input");
+    name.type = "text";
+    name.placeholder = T("emoji adı", "emoji name");
+    name.maxLength = 32;
+    const put = document.createElement("button");
+    put.type = "button";
+    put.className = "btn";
+    put.textContent = T("➕ Sunucuya ekle", "➕ Add to server");
+    put.addEventListener("click", () => place(state, name.value || state.eyes + "_" + state.mouth, true));
+    function draw() { view.innerHTML = svg(state); }
+    studio.append(view, colors,
+      pick(T("Şekil", "Shape"), "shape", SHAPES), pick(T("Gözler", "Eyes"), "eyes", EYES),
+      pick(T("Ağız", "Mouth"), "mouth", MOUTHS), pick(T("Ek", "Extra"), "extra", EXTRAS),
+      document.createElement("br"), name, document.createTextNode(" "), put);
+    draw();
+  }
+
+  // Hazır galeri: oluşturucu parçalarının seçilmiş birleşimleri.
+  const GALLERY = [
+    ["mutlu", "mutlu gülümseme happy smile", "daire", 0, "nokta", "gulumseme", "yok"],
+    ["kahkaha", "kahkaha gülme lol laugh", "daire", 0, "mutlu", "kahkaha", "yok"],
+    ["goz_kirp", "göz kırpma wink", "daire", 0, "kirp", "sirit", "yok"],
+    ["havali", "havalı güneş gözlüğü cool", "daire", 0, "nokta", "sirit", "gozluk"],
+    ["asik", "aşık kalp love", "daire", 3, "kalp", "gulumseme", "kizarma"],
+    ["yildiz_goz", "yıldız hayran star", "daire", 0, "yildiz", "kahkaha", "yok"],
+    ["saskin", "şaşkın şok wow", "daire", 0, "saskin", "o", "yok"],
+    ["kizgin", "kızgın sinirli angry", "daire", 2, "kizgin", "uzgun", "yok"],
+    ["uzgun", "üzgün ağlama sad cry", "daire", 5, "uykulu", "uzgun", "gozyasi"],
+    ["uykulu", "uykulu yorgun sleepy", "daire", 4, "uykulu", "duz", "yok"],
+    ["dil", "dil şaka tongue", "daire", 0, "kirp", "dil", "yok"],
+    ["terli", "ter gergin sweat", "daire", 0, "mutlu", "sirit", "ter"],
+    ["selam", "selam el sallama hi wave", "daire", 0, "mutlu", "gulumseme", "el"],
+    ["kral", "kral taç king crown", "daire", 0, "nokta", "sirit", "tac"],
+    ["inek", "inek gözlük nerd", "daire", 7, "nokta", "dil", "numara"],
+    ["onayli", "onay tamam ok check", "daire", 6, "mutlu", "gulumseme", "onay"],
+    ["kalp_mutlu", "kalp sevgi heart", "kalp", 2, "mutlu", "gulumseme", "yok"],
+    ["kalp_asik", "kalp aşık heart love", "kalp", 3, "kalp", "kahkaha", "kizarma"],
+    ["kup_mutlu", "küp kare cube", "kare", 5, "nokta", "gulumseme", "yok"],
+    ["kup_havali", "küp havalı cube cool", "kare", 4, "nokta", "sirit", "gozluk"],
+    ["kup_saskin", "küp şaşkın cube wow", "kare", 6, "saskin", "o", "yok"],
+    ["robot_kral", "kral mor taç crown", "kare", 4, "yildiz", "sirit", "tac"],
+  ].map(([n, t, shape, c, eyes, mouth, extra]) => ({ n, t, p: { shape, color: COLORS[c], eyes, mouth, extra } }));
+  const gallery = form.querySelector("[data-emoji-galeri]");
+  const search = form.querySelector("[data-emoji-ara]");
+  if (gallery) {
+    const tiles = GALLERY.map(g => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.title = ":" + g.n + ":";
+      b.style.cssText = "width:72px;padding:4px;background:var(--sunken);border:1px solid var(--line);border-radius:8px;font-size:.7em";
+      b.innerHTML = svg(g.p).replace('width="128" height="128"', 'width="48" height="48"') + "<br>" + g.n;
+      b.addEventListener("click", () => { b.disabled = true; place(g.p, g.n, true); });
+      gallery.append(b);
+      return [g, b];
+    });
+    if (search) search.addEventListener("input", () => {
+      const q = slug(search.value).replace(/_/g, " ");
+      tiles.forEach(([g, b]) => { b.hidden = !!q && !(g.n + " " + slug(g.t).replace(/_/g, " ")).includes(q); });
+    });
+  }
+})();

@@ -566,6 +566,10 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("onay") => "<div class=\"flash err\">❌ Ekonomiyi sıfırlamak için onay kutusuna <code>SIFIRLA</code> yazmalısın. Hiçbir şey kaydedilmedi.</div>",
         Some("tarif") => "<div class=\"flash err\">❌ Üretim tarifi okunamadı ya da malzemelerden biri mağazada yok. Biçim: <code>Odun×3, Çivi×2</code>.</div>",
         Some("ikon") => "<div class=\"flash err\">❌ Para ikonu yüklenemedi: PNG / JPEG / GIF / WEBP ve en fazla 96 KB olmalı; botun 'İfadeleri Yönet' izni ve boş emoji yeri gerekir.</div>",
+        Some("emoji_ad") => "<div class=\"flash err\">❌ Emoji adı 2-32 karakter olmalı ve yalnız harf, rakam, alt çizgi içermeli (Türkçe harf olmaz). Hiçbir şey değişmedi.</div>",
+        Some("emoji_yukle") => "<div class=\"flash err\">❌ Emoji yüklenemedi ya da düzenlenemedi: PNG / JPEG / GIF / WEBP ve en fazla 256 KB olmalı; botun 'İfadeleri Yönet' izni gerekir.</div>",
+        Some("emoji_onay") => "<div class=\"flash err\">❌ Silmek için \"kalıcı olarak sil\" kutusunu da işaretlemelisin. Hiçbir şey değişmedi.</div>",
+        Some("emoji_yer") => "<div class=\"flash err\">❌ Sunucuda bu türde boş emoji yeri yok. Birini sil ya da takviye seviyesini yükselt.</div>",
         Some("kalip") => "<div class=\"flash err\">❌ Özel kalıplardan biri geçersiz ya da çok büyük; kaydedilmedi.</div>",
         Some("saat") => "<div class=\"flash err\">❌ Saat okunamadı: <code>SS:DD</code> biçiminde yaz (ör. 09:00).</div>",
         Some("uye") => "<div class=\"flash err\">❌ Üye listesi okunamadı: kullanıcı kimliklerini ya da etiketlerini virgülle ayır.</div>",
@@ -659,6 +663,7 @@ pub async fn page(
         (_, "sosyal") => Some(super::extras::feed_fields(&state, guild_id, &options).await),
         (_, "haberler") => Some(super::extras::news_fields(&state, guild_id, &options).await),
         (_, "yz") => Some(super::botpage::ai_fields(&state, guild_id, &options).await),
+        (_, "emoji") => Some(super::emoji::emoji_fields(&state, guild_id, &options).await),
         (_, "bot") => Some(super::botpage::profile_fields(&state, guild_id).await),
         (_, "topluluk") => Some(super::community::community_fields(&state, guild_id, &options).await),
         (_, "ayarlar") => Some(super::community::settings_fields(&state, guild_id, &options).await),
@@ -967,6 +972,7 @@ pub async fn save(
         (_, "sosyal") => Some(super::extras::feed_save(&state, guild_id, &input).await),
         (_, "haberler") => Some(super::extras::news_save(&state, guild_id, &input).await),
         (_, "yz") => Some(super::botpage::ai_save(&state, guild_id, &input).await),
+        (_, "emoji") => Some(super::emoji::emoji_save(&state, guild_id, &input).await),
         (_, "bot") => Some(super::botpage::profile_save(&state, guild_id, &input).await),
         (_, "topluluk") => Some(super::community::community_save(&state, guild_id, &input).await),
         (_, "ayarlar") => Some(super::community::settings_save(&state, guild_id, &input).await),
@@ -1104,7 +1110,7 @@ mod tests {
             assert!(seen.insert(plugin.slug));
             assert!(!is_enabled(plugin.slug, &cfg, Extra::default()));
             // Bu eklentilerin formu kendi modülünde (veritabanı okur).
-            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma", "ses-kaydi", "uye-kayit", "sunucu-etiketi"];
+            let own_module = ["karsilama", "dogrulama", "seviye", "moderasyon", "kayitlar", "tepki-rol", "ozel-komutlar", "zamanlayici", "gomulu-mesaj", "otomasyon", "basarimlar", "dogum-gunu", "biletler", "sosyal", "haberler", "yz", "bot", "topluluk", "ayarlar", "yayinlar", "otocevap", "davetler", "modmail", "yikim-korumasi", "discord-automod", "etiketler", "ekonomi", "sayaclar", "basvurular", "gecici-odalar", "anket", "cekilis", "ek-starboard", "muzik", "giris-kapisi", "rol-yapma", "ses-kaydi", "uye-kayit", "sunucu-etiketi", "emoji"];
             if !own_module.contains(&plugin.slug) {
                 assert!(!form_fields(plugin.slug, &cfg, &options).is_empty(), "form yok: {}", plugin.slug);
             }
