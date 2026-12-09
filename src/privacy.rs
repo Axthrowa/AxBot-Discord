@@ -53,6 +53,7 @@ const USER_SQL: &[&str] = &[
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
 const GUILD_SQL: &[&str] = &[
     "DELETE FROM member_registrations WHERE guild_id = $1",
+    "DELETE FROM guild_banners WHERE guild_id = $1",
     "DELETE FROM server_daily_stats WHERE guild_id = $1",
     "DELETE FROM channel_daily_stats WHERE guild_id = $1",
     "DELETE FROM member_daily_stats WHERE guild_id = $1",

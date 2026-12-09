@@ -2,14 +2,14 @@
 
 use std::fmt::Write as _;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use poise::serenity_prelude::{ChannelId, GuildId, UserId};
 use tracing::warn;
 
 use super::auth;
-use super::can_manage;
+use super::{can_manage, is_guild_admin};
 use super::pages::{forbidden, layout, layout_public, GuildNav, Nav, Page};
 use super::plugins::{checkbox, checklist, field, message_editor, radios, section, Input, Options, Tabs, MESSAGE_MAX};
 use super::schema::{self, Field, Kind};
@@ -265,6 +265,8 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         voice_ignore_muted: input.checked("voice_ignore_muted"),
         voice_ignore_deafened: input.checked("voice_ignore_deafened"),
         voice_ignore_afk: input.checked("voice_ignore_afk"),
+        // Sıralama sayfasındaki yönetici araçlarından ayarlanır.
+        join_invite: current.join_invite.clone(),
     };
 
     let mut channel_items = input.options.channels.clone();
@@ -362,7 +364,12 @@ fn board_html(rows: &[Row]) -> String {
 }
 
 /// Yöneticilerin panel içinden gördüğü sıralama.
-pub async fn leaderboard(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>) -> Response {
+#[derive(serde::Deserialize)]
+pub struct Durum {
+    durum: Option<String>,
+}
+
+pub async fn leaderboard(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>, Query(durum): Query<Durum>) -> Response {
     let Some(session) = auth::session(&state, &headers).await else {
         return auth::login_required();
     };
@@ -380,9 +387,17 @@ pub async fn leaderboard(State(state): State<WebState>, headers: HeaderMap, Path
             return forbidden();
         }
     };
+    let banner = super::board_admin::has_banner(&state, guild_id).await;
+    let invite = state.settings.get::<LevelSettings>(&state.db, guild_id).await.ok().and_then(|s| s.join_invite.clone());
+    let tools = match (is_guild_admin(&state, session.user, guild_id).await, Options::load(&state, guild_id)) {
+        (true, Some(options)) => super::board_admin::tools_html(guild_id, &session.csrf, &options, banner, invite.as_deref()),
+        _ => String::new(),
+    };
     let body = format!(
         "<h1>🏆 Sıralama</h1><p class=\"sub\">En çok XP'si olan {BOARD_SIZE} üye · \
-         <a href=\"/panel/sunucu/{guild_id}/eklenti/seviye\">Seviye ayarları</a></p>{}",
+         <a href=\"/panel/sunucu/{guild_id}/eklenti/seviye\">Seviye ayarları</a></p>{}{}{}{tools}",
+        super::board_admin::flash(durum.durum.as_deref().unwrap_or_default()),
+        super::board_admin::header_html(guild_id, banner, invite.as_deref()),
         board_html(&rows)
     );
     let nav = GuildNav { id: guild_id, name: &name, active: "siralama" };
@@ -401,16 +416,17 @@ pub async fn public_leaderboard(State(state): State<WebState>, Path(guild): Path
     let Some((name, icon)) = state.cache.guild(guild_id).map(|g| (g.name.clone(), g.icon_url())) else {
         return not_found();
     };
-    let open = state.settings.get::<LevelSettings>(&state.db, guild_id).await.is_ok_and(|s| s.enabled && s.public_leaderboard);
-    if !open {
+    let settings = state.settings.get::<LevelSettings>(&state.db, guild_id).await.ok();
+    let Some(settings) = settings.filter(|s| s.enabled && s.public_leaderboard) else {
         return not_found();
-    }
+    };
+    let header = super::board_admin::header_html(guild_id, super::board_admin::has_banner(&state, guild_id).await, settings.join_invite.as_deref());
     let Ok(rows) = board(&state, guild_id).await else {
         return not_found();
     };
     let icon = icon.map_or_else(String::new, |url| format!("<img src=\"{}\" alt=\"\">", escape(&url)));
     let body = format!(
-        "<div class=\"ghead\">{icon}<div><h1>{}</h1><div class=\"sub\" style=\"margin:0\">Seviye sıralaması · ilk {BOARD_SIZE} üye</div></div></div>{}",
+        "{header}<div class=\"ghead\">{icon}<div><h1>{}</h1><div class=\"sub\" style=\"margin:0\">Seviye sıralaması · ilk {BOARD_SIZE} üye</div></div></div>{}",
         escape(&name),
         board_html(&rows)
     );

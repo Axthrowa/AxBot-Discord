@@ -587,6 +587,13 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("automod") => "<div class=\"flash err\">❌ Discord AutoMod kurallarından biri uygulanamadı (ayrıntı Loglar sayfasında). Botun 'Sunucuyu Yönet' izni var mı? Sunucuda zaten Discord'un kendi hazır filtre ya da spam kuralı varsa önce onu kapat.</div>",
         Some("limit") => "<div class=\"flash err\">❌ Liste çok uzun; bazı öğeleri kaldır.</div>",
         Some("oturum") => "<div class=\"flash err\">❌ Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.</div>",
+        Some("sz_ok") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Doğrulama kuruldu; aşağıdaki adımlarda neyin yapıldığı görünüyor.</div>",
+        Some("sz_ok_arka") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Mevcut üyelere rol arka planda veriliyor; büyük sunucularda birkaç dakika sürebilir.</div>",
+        Some("sz_geri") => "<div class=\"flash ok\">↩️ Sihirbazın yaptıkları geri alındı: oluşturulan rol ve kanal silindi, izinler eski hâline getirildi.</div>",
+        Some("sz_kapat") => "<div class=\"flash ok\">✅ Doğrulama kapatıldı. Rol, kanal ve izinler olduğu gibi bırakıldı.</div>",
+        Some("sz_onay") => "<div class=\"flash err\">❌ Sihirbazı çalıştırmak için onay kutusunu işaretle.</div>",
+        Some("sz_kanal") => "<div class=\"flash err\">❌ Doğrulama mesajı için bir kanal seç ya da yeni kanal oluşturmayı işaretle.</div>",
+        Some("sz_izin") => "<div class=\"flash err\">❌ Discord izin vermedi. Botun rolü doğrulanmış rolünün üstünde olmalı; botta 'Rolleri Yönet' ve 'Kanalları Yönet' izni bulunmalı. Yarıda kalan adımlar kaydedildi; Geri al ile kaldırabilirsin.</div>",
         Some("hata") => "<div class=\"flash err\">❌ Kaydedilemedi; biraz sonra tekrar dene.</div>",
         _ => "",
     }
@@ -625,7 +632,7 @@ pub async fn page(
     };
     let custom = match (plugin.schema, plugin.slug) {
         (Some(schema), _) => Some(super::schema::fields(schema, &state, guild_id, &options).await),
-        (_, "karsilama") => Some(super::welcome::fields(&state, guild_id, &options).await),
+        (_, "karsilama") => Some(super::welcome::fields(&state, guild_id, &options).await.map(|(html, on)| (html + &super::welcome_channel::link(guild_id), on))),
         (_, "dogrulama") => Some(super::welcome::verify_fields(&state, guild_id, &options).await),
         (_, "seviye") => Some(super::levels::fields(&state, guild_id, &options).await),
         (_, "moderasyon") => Some(super::moderation::fields(&state, guild_id, &options).await),
@@ -756,7 +763,7 @@ fn picker_meta(state: &WebState, guild_id: GuildId, en: bool) -> String {
 }
 
 /// Sağ sütundaki Discord önizlemesi; içeriğini shell.js son seçilen mesaj kutusundan çizer.
-async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId, slug: &str) -> String {
+pub(super) async fn message_preview(state: &WebState, session: &auth::Session, guild_name: &str, guild_id: GuildId, slug: &str) -> String {
     let user = state.cache.user(session.user).map_or_else(|| "Üye".to_owned(), |u| u.global_name.clone().unwrap_or_else(|| u.name.clone()));
     let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
     let colour = state.settings.get::<crate::presence::Brand>(&state.db, guild_id).await.map(|b| b.hex()).unwrap_or_default();

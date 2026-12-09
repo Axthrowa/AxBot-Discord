@@ -18,6 +18,32 @@ const BUTTON: &str = "verify:start";
 const MODAL: &str = "verify:answer";
 const CODE_BUTTON: &str = "verify:code";
 
+/// Panelin doğrulama sihirbazının yaptıkları; "geri al" bunlara göre eski hâline getirir.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VerifySetup {
+    /// Sihirbazın oluşturduğu doğrulanmış rolü (var olan rol seçildiyse boş).
+    pub created_role: Option<u64>,
+    /// Sihirbazın oluşturduğu doğrulama kanalı.
+    pub created_channel: Option<u64>,
+    /// Sihirbazdan önceki @everyone izinleri (bit).
+    pub everyone_before: Option<u64>,
+    /// Sihirbazdan önceki doğrulanmış rol izinleri (bit; var olan rol kullanıldıysa geri yüklenir).
+    pub role_before: Option<u64>,
+    /// Yayınlanan doğrulama mesajı (kanal, mesaj).
+    pub panel: Option<(u64, u64)>,
+}
+
+impl crate::settings::PluginConfig for VerifySetup {
+    const KEY: &'static str = "verify_setup";
+}
+
+impl VerifySetup {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 fn answers_match(expected: &str, given: &str) -> bool {
     let clean = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
     clean(expected) == clean(given)

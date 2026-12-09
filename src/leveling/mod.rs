@@ -275,6 +275,27 @@ impl Leveling {
         Ok((old, new))
     }
 
+    /// Sunucudaki herkesin XP'sini (ve bu haftanın / ayın sıralamasını) siler. Silinen üye sayısını döner.
+    pub async fn reset_all(&self, db: &PgPool, redis: &ConnectionManager, guild_id: GuildId) -> anyhow::Result<u64> {
+        self.ensure_loaded(db, redis, guild_id).await?;
+        let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
+        let mut conn = redis.clone();
+        // Önce Redis: bekleyen yazma turu skor bulamaz ve satırı geri yazmaz.
+        let (count, ..): (u64, (), (), ()) = redis::pipe()
+            .cmd("ZCARD")
+            .arg(xp_key(guild_id.get()))
+            .cmd("DEL")
+            .arg(xp_key(guild_id.get()))
+            .cmd("DEL")
+            .arg(period_key(guild_id, Period::Week, now))
+            .cmd("DEL")
+            .arg(period_key(guild_id, Period::Month, now))
+            .query_async(&mut conn)
+            .await?;
+        sqlx::query("DELETE FROM member_xp WHERE guild_id = $1").bind(snowflake(guild_id.get())?).execute(db).await?;
+        Ok(count)
+    }
+
     /// Redis'te bu sunucunun XP verisi yoksa PostgreSQL'den yükler.
     /// `xp:loaded` bayrağı Redis'le birlikte yaşar: Redis silinirse bayrak da gider ve yeniden yüklenir.
     async fn ensure_loaded(
