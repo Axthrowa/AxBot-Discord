@@ -58,6 +58,16 @@ async fn baslat(
     #[rename = "ek_şans_rolü"]
     #[description = "Bu roldekiler 2 kat şanslı (ör. takviyeciler)"]
     bonus_role: Option<serenity::Role>,
+    #[rename = "para_ödülü"]
+    #[description = "Her kazananın cüzdanına eklenecek ekonomi parası"]
+    #[min = 1]
+    #[max = 100000000]
+    money: Option<u32>,
+    #[rename = "xp_ödülü"]
+    #[description = "Her kazanana verilecek XP"]
+    #[min = 1]
+    #[max = 1000000]
+    xp: Option<u32>,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let length = match duration::parse(&length) {
@@ -86,6 +96,8 @@ async fn baslat(
                 min_account_days: min_account_days.unwrap_or(0).min(giveaway::MAX_ACCOUNT_DAYS),
                 bonus_role: bonus_role.map(|r| r.id).filter(|r| *r != guild_id.everyone_role()),
             },
+            money: i64::from(money.unwrap_or(0)),
+            xp: i64::from(xp.unwrap_or(0)),
         },
     )
     .await?;
@@ -109,7 +121,8 @@ async fn bitir(
     if !giveaway::is_active(&data.db, guild_id, numara).await? {
         return reply_private(ctx, format!("#{numara} numaralı aktif bir çekiliş yok.")).await;
     }
-    giveaway::end(ctx.http(), &data.db, numara).await?;
+    let payout = giveaway::Payout { leveling: &data.leveling, redis: &data.redis };
+    giveaway::end(ctx.http(), &data.db, &payout, numara).await?;
     reply_private(ctx, format!("✅ Çekiliş #{numara} bitirildi.")).await
 }
 
@@ -127,7 +140,9 @@ async fn yeniden_cek(
     count: Option<u32>,
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
-    match giveaway::reroll(ctx.http(), &ctx.data().db, guild_id, numara, count.unwrap_or(1)).await {
+    let data = ctx.data();
+    let payout = giveaway::Payout { leveling: &data.leveling, redis: &data.redis };
+    match giveaway::reroll(ctx.http(), &data.db, &payout, guild_id, numara, count.unwrap_or(1)).await {
         Ok(winners) if winners.is_empty() => reply_private(ctx, "Seçilebilecek başka katılımcı yok.").await,
         Ok(_) => reply_private(ctx, "✅ Yeni kazanan duyuruldu.").await,
         Err(e) => reply_private(ctx, format!("❌ {e}")).await,

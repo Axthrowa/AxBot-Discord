@@ -596,6 +596,8 @@ async fn run() -> anyhow::Result<()> {
                     http: Arc::clone(&ctx.http),
                     modlog: Arc::clone(&modlog),
                     bot_id: ready.user.id,
+                    leveling: Arc::clone(&leveling),
+                    redis: redis.clone(),
                 });
                 Ok(Data {
                     db,

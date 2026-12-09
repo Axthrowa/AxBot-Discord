@@ -16,6 +16,10 @@ pub enum Job {
     Fishing,
     #[name = "Madencilik (20 dakikada bir)"]
     Mining,
+    #[name = "Suç işle (2 saatte bir; kazanç ya da ceza)"]
+    Crime,
+    #[name = "Dilen (10 dakikada bir)"]
+    Beg,
 }
 
 pub struct Find {
@@ -58,6 +62,8 @@ impl Job {
             Self::Work => "mesai",
             Self::Fishing => "balik",
             Self::Mining => "maden",
+            Self::Crime => "suc",
+            Self::Beg => "dilen",
         }
     }
 
@@ -65,7 +71,7 @@ impl Job {
         match self {
             Self::Fishing => FISH,
             Self::Mining => ORES,
-            Self::Work => &[],
+            Self::Work | Self::Crime | Self::Beg => &[],
         }
     }
 }

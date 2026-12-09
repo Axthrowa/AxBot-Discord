@@ -7,7 +7,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ChannelId, ChannelType, CreateAllowedMentions, CreateMessage, CreatePoll, CreatePollAnswer, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, field, form_preview, message_editor, section, Input, Options, Preview, Tabs};
+use super::plugins::{checkbox, checklist, field, form_preview, message_editor, section, Input, Options, Preview, Tabs};
 use crate::antinuke::{self, AntiNukeSettings, Punishment};
 use crate::guild_config::Setting;
 use crate::modmail::{self, ModmailSettings};
@@ -147,11 +147,119 @@ pub async fn tag_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) ->
 const ITEM_NAME_MAX: usize = 50;
 const ITEM_DESC_MAX: usize = 200;
 const ITEM_PRICE_MAX: u32 = 1_000_000_000;
+const ITEM_MSG_MAX: usize = 500;
+/// Para ikonu: 96 KB dosya ≈ 130 KB base64 (form sınırı 256 KB).
+const ICON_MAX_DATA: usize = 140_000;
+
+fn effect_select() -> String {
+    let mut out = String::from("<select name=\"item_effect\"><option value=\"\">— Yok —</option>");
+    for effect in economy::items::Effect::ALL {
+        let _ = write!(out, "<option value=\"{}\">{}</option>", effect.key(), effect.label());
+    }
+    out.push_str("</select>");
+    out
+}
+
+fn item_kind(item: &economy::ShopItem) -> String {
+    let mut parts = vec![if item.usable { "kullanılabilir" } else if item.role_id.is_some() { "rol" } else { "sabit" }.to_owned()];
+    if item.usable && !item.consume {
+        parts.push("kalıcı".to_owned());
+    }
+    if item.auto_use {
+        parts.push("alınca kullanılır".to_owned());
+    }
+    if let Some(effect) = item.effect.as_deref().and_then(economy::items::Effect::from_key) {
+        parts.push(effect.label().to_owned());
+    }
+    parts.push(item.stock.map_or_else(|| "stok ∞".to_owned(), |n| format!("stok {n}")));
+    if let Some(max) = item.max_per_user {
+        parts.push(format!("kişi başı {max}"));
+    }
+    parts.join(" · ")
+}
+
+/// Rol → miktar listesi: tablo (silme kutulu) + yeni satır.
+fn role_amounts(title: &str, key: &str, current: &[economy::perks::RoleAmount], roles: &[(u64, String)], note: &str, label: &str) -> String {
+    let mut out = String::new();
+    if current.is_empty() {
+        out.push_str("<p class=\"note\">Henüz yok.</p>");
+    } else {
+        let _ = write!(out, "<table><tr><th>Rol</th><th>{}</th><th>Sil</th></tr>", escape(label));
+        for rule in current {
+            let name = roles.iter().find(|(id, _)| *id == rule.role).map_or_else(|| "(silinmiş rol)".to_owned(), |(_, n)| format!("@ {n}"));
+            let _ = write!(out, "<tr><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"{key}_del\" value=\"{}\"></td></tr>", escape(&name), rule.amount, rule.role);
+        }
+        out.push_str("</table>");
+    }
+    section(
+        title,
+        out + &field("Yeni rol", &Options::select(&format!("{key}_role"), roles, "@ ", None, "— Ekleme —"), note)
+            + &field(label, &number_input(&format!("{key}_amount"), 1000, 1, 1_000_000_000), ""),
+    )
+}
+
+/// Var olan listeden silinenleri çıkarır, yeni satırı ekler (aynı rol güncellenir).
+fn parse_role_amounts(input: &Input<'_>, key: &str, current: &[economy::perks::RoleAmount], roles: &[(u64, String)]) -> Result<Vec<economy::perks::RoleAmount>, &'static str> {
+    let removed: Vec<u64> = input.all(&format!("{key}_del")).into_iter().filter_map(|raw| raw.parse().ok()).collect();
+    let mut out: Vec<economy::perks::RoleAmount> = current.iter().filter(|r| !removed.contains(&r.role)).cloned().collect();
+    if let Some(role) = input.id(&format!("{key}_role"), roles, "rol")? {
+        let amount = i64::from(input.number(&format!("{key}_amount"), 1, 1_000_000_000)?);
+        out.retain(|r| r.role != role);
+        out.push(economy::perks::RoleAmount { role, amount });
+    }
+    if out.len() > economy::perks::MAX_ROLE_RULES {
+        return Err("limit");
+    }
+    Ok(out)
+}
+
+/// Panelden eklenen ürün (doğrulanmış).
+struct ItemDraft {
+    name: String,
+    price: i64,
+    role: Option<RoleId>,
+    description: Option<String>,
+    usable: bool,
+    consume: bool,
+    auto_use: bool,
+    stock: Option<i32>,
+    max_per_user: Option<i32>,
+    buy_message: Option<String>,
+    use_message: Option<String>,
+    effect: Option<economy::items::Effect>,
+    effect_value: i64,
+    effect_hours: i32,
+    recipe: Vec<(i64, i32)>,
+}
+
+/// "data:image/png;base64,…" → Discord emojisi oluşturur, `<:para:id>` döner.
+async fn currency_emoji(state: &WebState, guild_id: GuildId, data: &str) -> Result<String, &'static str> {
+    let ok_type = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/gif;base64,", "data:image/webp;base64,"].iter().any(|p| data.starts_with(p));
+    if !ok_type || data.len() > ICON_MAX_DATA {
+        return Err("ikon");
+    }
+    let emoji = guild_id.create_emoji(&state.http, "para", data).await.map_err(|e| {
+        warn!(guild = %guild_id, error = %e, "Panel: para ikonu emojisi oluşturulamadı");
+        "ikon"
+    })?;
+    Ok(format!("<{}:{}:{}>", if emoji.animated { "a" } else { "" }, emoji.name, emoji.id))
+}
+
+/// Boş = yok; değilse aralıkta tam sayı.
+fn optional_count(input: &Input<'_>, key: &str, min: i32, max: i32) -> Result<Option<i32>, &'static str> {
+    let raw = input.raw(key).trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let n: i32 = raw.parse().map_err(|_| "sayi")?;
+    (min..=max).contains(&n).then_some(Some(n)).ok_or("sayi")
+}
 
 pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let items = economy::shop(&state.db, guild_id).await?;
     let richest = economy::leaderboard(&state.db, guild_id, 10).await?;
     let current = economy::load_settings(&state.settings, &state.db, guild_id).await?;
+    let recipes = economy::items::recipes_text(&state.db, guild_id).await?;
     let mut tabs = Tabs::default();
     tabs.add("Ayarlar", &section(
         "Para birimi ve banka faizi",
@@ -159,6 +267,10 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
             "Para biriminin adı ya da simgesi",
             &text_input("eco_currency", &current.currency, "🪙", economy::MAX_CURRENCY),
             "Örn. <code>₺</code>, <code>altın</code> ya da sunucu emojisi <code>&lt;:para:123&gt;</code>. Boşsa 🪙.",
+        ) + &field(
+            "Ya da para ikonu yükle",
+            "<input type=\"file\" accept=\"image/png,image/jpeg,image/gif,image/webp\" data-into=\"eco_icon_data\" data-max=\"98304\"><input type=\"hidden\" name=\"eco_icon_data\">",
+            "En fazla 96 KB. Sunucuya <code>:para:</code> emojisi olarak eklenir ve para birimi o olur (botun 'İfadeleri Yönet' izni gerekir).",
         ) + &field(
             "Günlük banka faizi (binde)",
             &number_input("eco_interest", current.interest_permille, 0, economy::MAX_INTEREST_PERMILLE),
@@ -169,12 +281,61 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
             "Zenginin daha da zenginleşmesini sınırlar.",
         ),
     ));
+    tabs.add("Ayarlar", &section(
+        "Oyunlar",
+        field(
+            "En yüksek bahis",
+            &number_input("eco_max_bet", u32::try_from(current.bet_limit()).unwrap_or(u32::MAX), 10, 1_000_000),
+            "Yazı-tura, slot ve blackjack için.",
+        ) + "<h4>Oyun kanalları (boşsa her yerde oynanır)</h4>"
+            + &checklist("eco_game_ch", &options.channels, "# ", &current.game_channels),
+    ));
+    tabs.add("Ayarlar", &section(
+        "Piyango, sandık ve prestij",
+        field("Piyango bilet fiyatı", &number_input("eco_lottery", u32::try_from(current.lottery_ticket).unwrap_or(0), 0, 1_000_000), "0 = kapalı. Üyeler <code>/ekonomi piyango</code> ile bilet alır; saatte bir çekilir, bütün para kazanana gider.")
+            + &field("Piyango duyuru kanalı", &channel_opt(options, "eco_lottery_ch", current.lottery_channel, "— Duyurma —"), "")
+            + &field("Sohbet sandığı ortalama içeriği", &number_input("eco_crate", u32::try_from(current.crate_reward).unwrap_or(0), 0, 1_000_000), "0 = kapalı. Seçilen kanallarda 25-50 mesajda bir (en az 10 dakika arayla) sandık düşer; ilk basan kapar.")
+            + "<h4>Sandık kanalları</h4>"
+            + &checklist("eco_crate_ch", &options.channels, "# ", &current.crate_channels)
+            + &field("Prestij için gereken servet", &number_input("eco_prestige", u32::try_from(current.prestige_cost()).unwrap_or(u32::MAX), 10_000, 1_000_000_000), "<code>/ekonomi prestij</code>: cüzdan + banka sıfırlanır, her seviye kazançlara %10 ekler."),
+    ));
+    tabs.add("Ayarlar", &section(
+        "Kazanç artışları",
+        field(
+            "Artışlar (her satıra bir tane)",
+            &big_textarea("eco_boosts", &economy::perks::boosts_text(&current.boosts), 400, 4, "cmt,paz 0-24 100\nher 20-22 50"),
+            "Biçim: <code>günler saat-aralığı yüzde</code>. Günler: <code>pzt,sal,çar,per,cum,cmt,paz</code> ya da <code>her</code>. \
+             Örn. <code>cmt,paz 0-24 100</code> = hafta sonu çift kazanç. Günlük, çalış, suç ve dilen kazancına eklenir; çakışırsa en yükseği geçer. \
+             Sona <code>kayıp</code> yazılırsa kayba uygulanır: kaybedilen bahsin / cezanın o yüzdesi geri verilir (ör. <code>her 20-22 50 kayıp</code>).",
+        ),
+    ));
+    tabs.add("Roller", &role_amounts(
+        "Haftalık maaş",
+        "salary",
+        &current.salaries,
+        &options.all_roles,
+        "Her pazartesi (Türkiye saati) bu roldeki üyelerin cüzdanına eklenir. Birden çok maaşlı rolü olan hepsini alır.",
+        "Miktar",
+    ));
+    tabs.add("Roller", &role_amounts(
+        "Servete göre roller",
+        "wealth",
+        &current.wealth_roles,
+        &options.roles,
+        "Cüzdan + banka toplamı eşiği geçen üyeye rol verilir, altına düşünce alınır (saatte bir eşitlenir).",
+        "En az servet",
+    ));
+    tabs.add("Ayarlar", &section(
+        "Ekonomiyi sıfırla",
+        checkbox("eco_reset", false, "Bütün üyelerin cüzdanını, bankasını ve envanterini sıfırla")
+            + &field("Onay", &text_input("eco_reset_confirm", "", "SIFIRLA", 10), "Geri alınamaz. Kutuyu işaretleyip buraya <code>SIFIRLA</code> yaz. Mağaza ürünleri kalır."),
+    ));
 
     let mut list = String::new();
     if items.is_empty() {
         list.push_str("<p class=\"note\">Mağazada ürün yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Ürün</th><th>Fiyat</th><th>Verdiği rol</th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Ürün</th><th>Fiyat</th><th>Verdiği rol</th><th>Tür / stok</th><th>Sil</th></tr>");
         for item in &items {
             let role = item
                 .role()
@@ -182,10 +343,11 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
                 .unwrap_or_else(|| "—".to_owned());
             let _ = write!(
                 list,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"item_del\" value=\"{}\"></td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"item_del\" value=\"{}\"></td></tr>",
                 escape(&item.name),
                 escape(&economy::cash(guild_id, item.price)),
                 escape(&role),
+                escape(&recipes.get(&item.id).map_or_else(|| item_kind(item), |r| format!("{} · üretim: {r}", item_kind(item)))),
                 item.id
             );
         }
@@ -197,7 +359,26 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
         field("Ad", &text_input("item_name", "", "VIP rolü", ITEM_NAME_MAX), "Boş bırakırsan yeni ürün eklenmez.")
             + &field("Fiyat", &number_input("item_price", 1000, 1, ITEM_PRICE_MAX), "")
             + &field("Satın alana verilecek rol", &options.role_select("item_role", None), "Yetki içeren roller satılamaz.")
-            + &field("Açıklama", &text_input("item_desc", "", "İsteğe bağlı", ITEM_DESC_MAX), ""),
+            + &field("Açıklama", &text_input("item_desc", "", "İsteğe bağlı", ITEM_DESC_MAX), "")
+            + &checkbox("item_usable", false, "Kullanılabilir ürün (envantere girer, /ekonomi kullan ile kullanılır; rol varsa kullanınca verilir)")
+            + &checkbox("item_keep", false, "Kullanınca yok olmasın")
+            + &checkbox("item_auto", false, "Alınca hemen kullanılsın")
+            + &field("Stok", &text_input("item_stock", "", "Boş = sınırsız", 9), "Satılacak toplam adet.")
+            + &field("Kişi başı en fazla", &text_input("item_max", "", "Boş = sınırsız", 6), "Bir üyenin envanterinde tutabileceği adet.")
+            + &field(
+                "Satın alma mesajı",
+                &message_editor("item_buy_msg", None, "{kullanıcı} {adet} tane {ürün} aldı!", ITEM_MSG_MAX, &["{kullanıcı}", "{ürün}", "{adet}"]),
+                "Boşsa yalnız standart onay gösterilir.",
+            )
+            + &field("Etki", &effect_select(), "Kullanılınca ne olsun. Etkili ürün kendiliğinden kullanılabilir olur.")
+            + &field("Etki değeri", &number_input("item_effect_value", 50, 0, 100_000_000), "XP iksiri: ek yüzde (en fazla 300). Ganimet kutusu: ortalama para. Para kesesi: verilen para.")
+            + &field("Etki süresi (saat)", &number_input("item_effect_hours", 1, 1, 168), "XP iksiri ve asma kilit için.")
+            + &field("Üretim tarifi", &text_input("item_recipe", "", "Odun×3, Çivi×2", 200), "Doluysa üyeler <code>/ekonomi üret</code> ile bu malzemeleri harcayıp ürünü üretebilir. Malzemeler mağazadaki ürünler olmalı.")
+            + &field(
+                "Kullanma mesajı",
+                &message_editor("item_use_msg", None, "{kullanıcı} {ürün} kullandı! ✨", ITEM_MSG_MAX, &["{kullanıcı}", "{ürün}"]),
+                "Kullanılabilir ürünlerde kanala gönderilir.",
+            ),
     ));
 
     let mut board = String::new();
@@ -231,19 +412,35 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
     if currency.chars().count() > economy::MAX_CURRENCY || currency.contains('@') {
         return Err("metin");
     }
+    let previous = economy::load_settings(&state.settings, &state.db, guild_id).await.map_err(&failed)?;
+    let boosts = economy::perks::parse_boosts(input.raw("eco_boosts")).map_err(|_| "artis")?;
+    let icon = input.raw("eco_icon_data").trim();
+    let currency = if icon.is_empty() { currency } else { currency_emoji(state, guild_id, icon).await? };
     let settings = economy::EconomySettings {
+        lottery_ticket: i64::from(input.number("eco_lottery", 0, 1_000_000)?),
+        lottery_channel: input.channel("eco_lottery_ch")?.map(ChannelId::get),
+        crate_reward: i64::from(input.number("eco_crate", 0, 1_000_000)?),
+        crate_channels: input.ids("eco_crate_ch", &input.options.channels, "kanal")?,
+        prestige_cost: i64::from(input.number("eco_prestige", 10_000, 1_000_000_000)?),
         currency,
         interest_permille: input.number("eco_interest", 0, economy::MAX_INTEREST_PERMILLE)?,
         interest_cap: input.number("eco_cap", 1, economy::MAX_INTEREST_CAP)?,
+        max_bet: u64::from(input.number("eco_max_bet", 10, 1_000_000)?),
+        game_channels: input.ids("eco_game_ch", &input.options.channels, "kanal")?,
+        boosts,
+        salaries: parse_role_amounts(input, "salary", &previous.salaries, &input.options.all_roles)?,
+        wealth_roles: parse_role_amounts(input, "wealth", &previous.wealth_roles, &input.options.roles)?,
     };
+    let reset = input.checked("eco_reset");
+    if reset && input.raw("eco_reset_confirm").trim() != "SIFIRLA" {
+        return Err("onay");
+    }
     let removed = input.all("item_del").into_iter().map(|raw| raw.parse::<i64>().map_err(|_| "hata")).collect::<Result<Vec<_>, _>>()?;
     let items = economy::shop(&state.db, guild_id).await.map_err(&failed)?;
     let addition = if input.raw("item_name").is_empty() {
         None
     } else {
         let name = required(input, "item_name", ITEM_NAME_MAX)?;
-        let price = i64::from(input.number("item_price", 1, ITEM_PRICE_MAX)?);
-        let role = input.role("item_role")?;
         let description = input.raw("item_desc");
         if description.chars().count() > ITEM_DESC_MAX {
             return Err("metin");
@@ -255,13 +452,72 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
         if i64::try_from(remaining).map_err(|_| "hata")? >= economy::MAX_SHOP_ITEMS {
             return Err("limit");
         }
-        Some((name, price, role, (!description.is_empty()).then(|| description.to_owned())))
+        let (buy_message, use_message) = (input.raw("item_buy_msg").trim(), input.raw("item_use_msg").trim());
+        if buy_message.chars().count() > ITEM_MSG_MAX || use_message.chars().count() > ITEM_MSG_MAX {
+            return Err("metin");
+        }
+        let effect = match input.raw("item_effect") {
+            "" => None,
+            key => Some(economy::items::Effect::from_key(key).ok_or("hata")?),
+        };
+        // Tarif: malzemeler mağazadaki (silinmeyen) ürünlerden olmalı.
+        let recipe = economy::items::parse_recipe(input.raw("item_recipe")).map_err(|_| "tarif")?;
+        let recipe = recipe
+            .iter()
+            .map(|(ingredient, n)| {
+                items
+                    .iter()
+                    .find(|i| i.name.to_lowercase() == ingredient.to_lowercase() && !removed.contains(&i.id))
+                    .map(|i| (i.id, *n))
+                    .ok_or("tarif")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Some(ItemDraft {
+            price: i64::from(input.number("item_price", 1, ITEM_PRICE_MAX)?),
+            role: input.role("item_role")?,
+            description: (!description.is_empty()).then(|| description.to_owned()),
+            // Etkili ürün her zaman kullanılabilir.
+            usable: input.checked("item_usable") || effect.is_some(),
+            consume: !input.checked("item_keep"),
+            auto_use: input.checked("item_auto"),
+            stock: optional_count(input, "item_stock", 0, 1_000_000)?,
+            max_per_user: optional_count(input, "item_max", 1, 1000)?,
+            buy_message: (!buy_message.is_empty()).then(|| buy_message.to_owned()),
+            use_message: (!use_message.is_empty()).then(|| use_message.to_owned()),
+            effect,
+            effect_value: i64::from(input.number("item_effect_value", 0, 100_000_000)?),
+            effect_hours: i32::try_from(input.number("item_effect_hours", 1, 168)?).map_err(|_| "sayi")?,
+            recipe,
+            name,
+        })
     };
     for item in items.iter().filter(|i| removed.contains(&i.id)) {
         economy::remove_item(&state.db, guild_id, &item.name).await.map_err(&failed)?;
     }
-    if let Some((name, price, role, description)) = addition {
-        economy::add_item(&state.db, guild_id, &name, price, role, description.as_deref()).await.map_err(&failed)?;
+    if let Some(draft) = addition {
+        let item = economy::NewItem {
+            name: &draft.name,
+            price: draft.price,
+            role: draft.role,
+            description: draft.description.as_deref(),
+            usable: draft.usable,
+            consume: draft.consume,
+            auto_use: draft.auto_use,
+            stock: draft.stock,
+            max_per_user: draft.max_per_user,
+            buy_message: draft.buy_message.as_deref(),
+            use_message: draft.use_message.as_deref(),
+            effect: draft.effect,
+            effect_value: draft.effect_value,
+            effect_hours: draft.effect_hours,
+        };
+        economy::add_item(&state.db, guild_id, &item).await.map_err(&failed)?;
+        let saved = economy::find_item(&state.db, guild_id, &draft.name).await.map_err(&failed)?.ok_or("hata")?;
+        economy::items::set_recipe(&state.db, guild_id, saved.id, &draft.recipe).await.map_err(&failed)?;
+    }
+    if reset {
+        let rows = economy::reset_guild(&state.db, guild_id).await.map_err(&failed)?;
+        warn!(guild = %guild_id, rows, "Panel: ekonomi sıfırlandı");
     }
     economy::remember_currency(guild_id, &settings.currency);
     state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
@@ -285,6 +541,8 @@ const STAT_KINDS: &[(StatKind, &str)] = &[
     (StatKind::Crypto, "Kripto para fiyatı (para adı gerekir)"),
     (StatKind::Bluesky, "Bluesky takipçileri (hesap gerekir)"),
     (StatKind::Reddit, "Reddit üyeleri (subreddit gerekir)"),
+    (StatKind::SteamPlayers, "Steam oyununu şu an oynayanlar (oyun numarası gerekir)"),
+    (StatKind::Playing, "Bir oyunu oynayan üyeler (oyun adı + Presence Intent)"),
 ];
 
 pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
@@ -317,7 +575,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
                 + &field("Kategori", &Options::select("stat_category", &options.categories, "", None, "— Kategorisiz —"), "")
                 + &field("Üye hedefi", &number_input("stat_goal", 100, 1, 10_000_000), "Yalnızca “Üye hedefi” türünde kullanılır.")
                 + &field("Rol", &Options::select("stat_role", &options.all_roles, "@ ", None, "— Yok —"), "Yalnızca “Roldeki üyeler” türünde kullanılır.")
-                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · r/rust", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Reddit: subreddit."),
+                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · r/rust · 730 · Minecraft", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Reddit: subreddit. Steam: mağaza bağlantısı ya da oyun numarası. Oynayanlar: oyun adı."),
         );
     Ok((out, !current.is_empty()))
 }
@@ -337,12 +595,12 @@ pub async fn stat_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
             let category = input.id("stat_category", &input.options.categories, "kanal")?.map(ChannelId::new);
             let goal = if kind == StatKind::Goal { Some(input.number("stat_goal", 1, 10_000_000)?) } else { None };
             let role = if kind == StatKind::RoleMembers { Some(input.id("stat_role", &input.options.all_roles, "rol")?.map(RoleId::new).ok_or("rol")?) } else { None };
-            if matches!(kind, StatKind::Online | StatKind::RecordOnline) && !statchannels::presence_intent() {
+            if matches!(kind, StatKind::Online | StatKind::RecordOnline | StatKind::Playing) && !statchannels::presence_intent() {
                 return Err("presence");
             }
             let coin = if kind.is_external() {
                 let coin = kind.normalize_source(input.raw("stat_coin")).ok_or("bos")?;
-                let price = statchannels::external_value(&state.http_client, kind, &coin).await.map_err(|_| "kaynak")?;
+                let price = statchannels::source_value(&state.cache, &state.http_client, guild_id, kind, &coin).await.map_err(|_| "kaynak")?;
                 Some((coin, price))
             } else {
                 None
@@ -487,6 +745,8 @@ pub fn giveaway_fields(options: &Options) -> (String, bool) {
                 &Options::select("gw_bonus", &options.all_roles, "@ ", None, "— Yok —"),
                 "Bu roldekilerin katılımı 2 kez sayılır (ör. takviyeciler).",
             )
+            + &field("Para ödülü (kazanan başına)", &number_input("gw_money", 0, 0, giveaway::MAX_MONEY_PRIZE), "0 = yok. Çekiliş bitince kazananların ekonomi cüzdanına eklenir.")
+            + &field("XP ödülü (kazanan başına)", &number_input("gw_xp", 0, 0, giveaway::MAX_XP_PRIZE), "0 = yok. Kazananlara seviye XP'si verilir.")
             + "<p class=\"note\">Üyeler çekiliş mesajındaki butonla katılır; süre dolunca kazananlar kendiliğinden seçilir. \
                Erken bitirmek ya da yeniden çekmek için: <code>/çekiliş bitir · yeniden-çek</code>.</p>"
             + &form_preview("cekilis"),
@@ -519,7 +779,9 @@ pub async fn giveaway_save(state: &WebState, guild_id: GuildId, input: &Input<'_
         min_account_days: if input.raw("gw_days").is_empty() { 0 } else { input.number("gw_days", 0, giveaway::MAX_ACCOUNT_DAYS)? },
         bonus_role: input.id("gw_bonus", &input.options.all_roles, "rol")?.map(RoleId::new),
     };
-    let new = giveaway::NewGiveaway { guild_id, channel_id, host, prize: &prize, winners, duration, requirements };
+    let money = if input.raw("gw_money").is_empty() { 0 } else { i64::from(input.number("gw_money", 0, giveaway::MAX_MONEY_PRIZE)?) };
+    let xp = if input.raw("gw_xp").is_empty() { 0 } else { i64::from(input.number("gw_xp", 0, giveaway::MAX_XP_PRIZE)?) };
+    let new = giveaway::NewGiveaway { guild_id, channel_id, host, prize: &prize, winners, duration, requirements, money, xp };
     giveaway::create(&state.http, &state.db, &state.scheduler, new).await.map(|_| ()).map_err(|e| {
         warn!(guild = %guild_id, error = ?e, "Panel: çekiliş başlatılamadı");
         "gonder"

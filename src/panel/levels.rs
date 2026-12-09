@@ -151,7 +151,16 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         let _ = write!(rates, "<option value=\"{rate}\"{}>{}</option>", if settings.xp_rate == rate { " selected" } else { "" }, rate_label(rate));
     }
     rates.push_str("</select>");
-    tabs.add("Ayarlar", &section("TP oranı", field("Kazanılan XP çarpanı", &rates, "Seviye atlamayı zorlaştırmak ya da kolaylaştırmak için.")));
+    let mut weekend = String::from("<select name=\"weekend_percent\">");
+    for (percent, label) in [(100u16, "Kapalı"), (150, "1,5 kat"), (200, "2 kat (çift XP)"), (300, "3 kat")] {
+        let _ = write!(weekend, "<option value=\"{percent}\"{}>{label}</option>", if settings.weekend_percent == percent { " selected" } else { "" });
+    }
+    weekend.push_str("</select>");
+    tabs.add("Ayarlar", &section(
+        "TP oranı",
+        field("Kazanılan XP çarpanı", &rates, "Seviye atlamayı zorlaştırmak ya da kolaylaştırmak için.")
+            + &field("Hafta sonu XP", &weekend, "Cumartesi ve Pazar (Türkiye saati) kazanılan XP bu kadar artar; diğer çarpanlarla çarpılır."),
+    ));
     tabs.add("Ayarlar", &section(
         "Ses XP Sistemi",
         checkbox("voice_xp_enabled", settings.voice_xp_enabled, "Ses kanallarında bulunarak XP kazanımı açık")
@@ -272,6 +281,10 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         stack_rewards: input.raw("stack_rewards") != "0",
         remove_on_loss: input.checked("remove_on_loss"),
         xp_rate,
+        weekend_percent: match input.raw("weekend_percent") {
+            "" => current.weekend_percent,
+            raw => raw.parse().ok().filter(|p| [100u16, 150, 200, 300].contains(p)).ok_or("sayi")?,
+        },
         roles_allow_only: mode("roles_mode")?,
         channels_allow_only: mode("channels_mode")?,
         public_leaderboard: input.checked("public_leaderboard"),
