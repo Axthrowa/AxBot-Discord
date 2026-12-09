@@ -119,6 +119,34 @@ impl BotProfile {
     }
 }
 
+/// Sunucunun embed görünümü: botun embed'lerinde kullanılan varsayılan renk (modülün kendi rengi varsa o kazanır).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Brand {
+    /// `0xRRGGBB`; yoksa `Colour::BLURPLE` (#7289da).
+    pub embed_colour: Option<u32>,
+}
+
+impl PluginConfig for Brand {
+    const KEY: &'static str = "brand";
+}
+
+impl Brand {
+    pub fn colour(&self) -> serenity::Colour {
+        self.embed_colour.map_or(serenity::Colour::BLURPLE, serenity::Colour::new)
+    }
+
+    /// Panelin renk seçicisi için `#rrggbb`.
+    pub fn hex(&self) -> String {
+        format!("#{:06x}", self.colour().0 & 0xFF_FFFF)
+    }
+}
+
+/// Sunucunun varsayılan embed rengi; okunamazsa Discord moru.
+pub async fn embed_colour(data: &crate::data::Data, guild_id: GuildId) -> serenity::Colour {
+    data.settings.get::<Brand>(&data.db, guild_id).await.map_or(serenity::Colour::BLURPLE, |b| b.colour())
+}
+
 /// Dosyanın türünü ilk baytlarından tanır (Discord `data:` adresinde tür ister).
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     match bytes {

@@ -150,14 +150,19 @@ pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
 type Template = (&'static str, &'static [(&'static str, &'static str)]);
 
 /// Şablon düğmeleri: tıklanınca sayfadaki "yeni …" formunu doldurur (`panel.js`); hiçbir şey kaydetmez.
-fn templates(intro: &str, items: &[Template]) -> String {
+/// `demo`: her şablonun yanında kayıtlı demo düğmesi (shell.js `data-demo`, sunucuya gitmeden oynatılır).
+fn templates(intro: &str, items: &[Template], demo: bool) -> String {
     let mut buttons = String::new();
     for (label, fields) in items {
         let map: serde_json::Map<String, serde_json::Value> = fields.iter().map(|(k, v)| ((*k).to_owned(), serde_json::Value::from(*v))).collect();
         let json = serde_json::Value::Object(map).to_string();
         let _ = write!(buttons, "<button type=\"button\" class=\"btn ghost tpl\" data-doldur=\"{}\">{}</button> ", escape(&json), escape(label));
+        if demo {
+            let _ = write!(buttons, "<button type=\"button\" class=\"btn ghost tpl demo\" data-demo=\"{}\" title=\"Kayıtlı demo\">▶ {}</button> ", escape(&json), escape(label));
+        }
     }
-    section("Hazır şablonlar", format!("<p class=\"note\" style=\"margin:0 0 10px\">{intro}</p><div class=\"tpls\">{buttons}</div>"))
+    let demo_box = if demo { "<div id=\"demo-box\" class=\"demo-box\" hidden></div>" } else { "" };
+    section("Hazır şablonlar", format!("<p class=\"note\" style=\"margin:0 0 10px\">{intro}</p><div class=\"tpls\">{buttons}</div>{demo_box}"))
 }
 
 const AUTOMATION_TEMPLATES: &[Template] = &[
@@ -238,8 +243,9 @@ const ROLE_MENU_TEMPLATES: &[Template] = &[
 
 pub fn automation_templates() -> String {
     templates(
-        "Bir şablona tıkla: aşağıdaki “yeni otomasyon” formu dolar. Kanal ve rol seçimlerini kendin yapıp Kaydet'e bas; tıklamak hiçbir şeyi kaydetmez.",
+        "Bir şablona tıkla: aşağıdaki “yeni otomasyon” formu dolar. Kanal ve rol seçimlerini kendin yapıp Kaydet'e bas; tıklamak hiçbir şeyi kaydetmez. ▶ düğmesi şablonun nasıl çalışacağını kaydedilmiş bir demoyla gösterir.",
         AUTOMATION_TEMPLATES,
+        true,
     )
 }
 
@@ -247,6 +253,7 @@ pub fn role_menu_templates() -> String {
     templates(
         "Bir şablona tıkla: aşağıdaki “yeni rol menüsü” formu dolar. Kanalı ve her satırın rolünü kendin seçip Kaydet'e bas; tıklamak hiçbir şeyi göndermez.",
         ROLE_MENU_TEMPLATES,
+        false,
     )
 }
 

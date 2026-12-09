@@ -164,7 +164,7 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
     // Cevap yöneticinin yazdığı metindir; yine de yalnızca komutu yazan kişi etiketlenir.
     let mut reply = CreateMessage::new().allowed_mentions(CreateAllowedMentions::new().users(vec![msg.author.id]));
     reply = if command.embed {
-        reply.embed(CreateEmbed::new().description(text).colour(serenity::Colour::BLURPLE))
+        reply.embed(CreateEmbed::new().description(text).colour(crate::presence::embed_colour(data, guild_id).await))
     } else {
         reply.content(text)
     };

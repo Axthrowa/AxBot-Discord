@@ -142,6 +142,9 @@ pub struct ConditionCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedAction {
+    /// Simülatörün çizimi için sabit tür: message, dm, add_roles, remove_roles, react, thread, delete, webhook.
+    #[serde(default)]
+    pub kind: String,
     pub action_type: String,
     pub target: String,
     pub preview: String,
@@ -343,6 +346,7 @@ impl Automation {
         if let Some(ref msg) = rendered_message {
             let target_ch = self.message_channel.or(input.channel_id);
             planned_actions.push(PlannedAction {
+                kind: "message".to_owned(),
                 action_type: "Mesaj Gönder".to_owned(),
                 target: target_ch.map(|c| format!("<#{c}>")).unwrap_or_else(|| "Olayın olduğu kanal".to_owned()),
                 preview: msg.clone(),
@@ -350,6 +354,7 @@ impl Automation {
         }
         if let Some(ref dm) = rendered_dm {
             planned_actions.push(PlannedAction {
+                kind: "dm".to_owned(),
                 action_type: "Özel Mesaj (DM)".to_owned(),
                 target: format!("@{}", mock_user.name),
                 preview: dm.clone(),
@@ -358,6 +363,7 @@ impl Automation {
         if !self.add_roles.is_empty() {
             let roles_str = self.add_roles.iter().map(|r| format!("<@&{r}>")).collect::<Vec<_>>().join(", ");
             planned_actions.push(PlannedAction {
+                kind: "add_roles".to_owned(),
                 action_type: "Rol Ver".to_owned(),
                 target: format!("@{}", mock_user.name),
                 preview: format!("Verilecek roller: {roles_str}"),
@@ -366,6 +372,7 @@ impl Automation {
         if !self.remove_roles.is_empty() {
             let roles_str = self.remove_roles.iter().map(|r| format!("<@&{r}>")).collect::<Vec<_>>().join(", ");
             planned_actions.push(PlannedAction {
+                kind: "remove_roles".to_owned(),
                 action_type: "Rol Al".to_owned(),
                 target: format!("@{}", mock_user.name),
                 preview: format!("Alınacak roller: {roles_str}"),
@@ -373,6 +380,7 @@ impl Automation {
         }
         if let Some(ref emoji) = self.react {
             planned_actions.push(PlannedAction {
+                kind: "react".to_owned(),
                 action_type: "Tepki Ekle".to_owned(),
                 target: "Tetikleyen Mesaj".to_owned(),
                 preview: format!("Emoji: {emoji}"),
@@ -380,6 +388,7 @@ impl Automation {
         }
         if let Some(ref thread) = self.thread_name {
             planned_actions.push(PlannedAction {
+                kind: "thread".to_owned(),
                 action_type: "Alt Başlık Aç".to_owned(),
                 target: "Tetikleyen Mesaj".to_owned(),
                 preview: format!("Başlık: {}", fill_text(thread)),
@@ -387,6 +396,7 @@ impl Automation {
         }
         if self.delete_message {
             planned_actions.push(PlannedAction {
+                kind: "delete".to_owned(),
                 action_type: "Mesajı Sil".to_owned(),
                 target: "Tetikleyen Mesaj".to_owned(),
                 preview: "Tetikleyen mesaj sohbet kanalından silinir.".to_owned(),
@@ -447,6 +457,7 @@ impl Automation {
             rendered_payload = Some(payload_str.clone());
 
             planned_actions.push(PlannedAction {
+                kind: "webhook".to_owned(),
                 action_type: "Webhook İsteği".to_owned(),
                 target: raw_url.to_string(),
                 preview: format!("Payload ({})", if self.webhook_payload.is_some() { "özel şablon" } else { "varsayılan JSON" }),
