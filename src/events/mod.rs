@@ -412,12 +412,15 @@ async fn handle_inner(
             if let Some(old) = old_if_available {
                 if old.premium_since.is_none() && update.premium_since.is_some() {
                     crate::community::on_boost(ctx, data, update.guild_id, &update.user).await;
+                    crate::achievements::bump(ctx, data, update.guild_id, &update.user, crate::achievements::Kind::Boosts, 1, None).await;
                 }
             }
             if let Some(old) = old_if_available {
                 let gained: Vec<RoleId> = update.roles.iter().filter(|r| !old.roles.contains(r)).copied().collect();
                 if !gained.is_empty() {
                     crate::antinuke::on_member_roles_added(ctx, data, update.guild_id, update.user.id, &gained).await;
+                    let count = u64::try_from(gained.len()).unwrap_or(0);
+                    crate::achievements::bump(ctx, data, update.guild_id, &update.user, crate::achievements::Kind::RolesGained, count, None).await;
                 }
                 let added = update.roles.iter().filter(|r| !old.roles.contains(r)).map(|r| (Trigger::RoleAdded, *r));
                 let removed = old.roles.iter().filter(|r| !update.roles.contains(r)).map(|r| (Trigger::RoleRemoved, *r));
@@ -453,6 +456,15 @@ async fn handle_inner(
             eventlog::role_deleted(ctx, data, *guild_id, *removed_role_id, removed_role_data_if_available.as_ref()).await;
             crate::antinuke::record(ctx, data, *guild_id, crate::antinuke::Kind::RoleDelete, None).await;
             crate::cleanup::role_deleted(ctx, data, *guild_id, *removed_role_id).await;
+        }
+        serenity::FullEvent::ThreadMembersUpdate { thread_members_update } => {
+            // Üye bir alt başlığa katıldı (GUILD_MEMBERS izni açıksa gelir).
+            for added in &thread_members_update.added_members {
+                let user = added.member.as_ref().map(|m| m.user.clone()).or_else(|| ctx.cache.user(added.user_id).map(|u| u.clone()));
+                if let Some(user) = user {
+                    crate::achievements::bump(ctx, data, thread_members_update.guild_id, &user, crate::achievements::Kind::ThreadJoins, 1, None).await;
+                }
+            }
         }
         serenity::FullEvent::ThreadCreate { thread } => {
             // Bot var olan bir alt başlığa eklendiğinde de bu olay gelir; yalnızca yeni açılanlar sayılır.
@@ -702,9 +714,18 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
         text.push_str(&format!(" Yeni rol: {roles}"));
     }
     // Şablon yönetici tarafından yazılır; yine de sadece seviye atlayan kişi etiketlenir.
-    let message = serenity::CreateMessage::new()
+    let mut message = serenity::CreateMessage::new()
         .content(text)
         .allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![msg.author.id]));
+    if settings.levelup_card {
+        let role = ctx.cache.guild(guild_id).and_then(|g| {
+            let names: Vec<String> = granted.iter().filter_map(|r| g.roles.get(r).map(|r| r.name.clone())).collect();
+            (!names.is_empty()).then(|| names.join(", "))
+        });
+        if let Some(jpeg) = levelup_card(data, guild_id, &msg.author, old, new, role).await {
+            message = message.add_file(serenity::CreateAttachment::bytes(jpeg, "seviye-atladi.jpg"));
+        }
+    }
     let sent = match settings.announce {
         Announce::Dm => msg.author.direct_message(ctx, message).await.map(|_| ()),
         Announce::Channel => {
@@ -716,6 +737,32 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     if let Err(e) = sent {
         debug!(channel = %msg.channel_id, error = %e, "Seviye duyurusu gönderilemedi");
     }
+}
+
+/// Seviye atlama kartı (üyenin / sunucunun kart görünümüyle); çizilemezse `None` ve duyuru kartsız gider.
+pub async fn levelup_card(data: &Data, guild_id: serenity::GuildId, user: &serenity::User, old: u32, new: u32, role: Option<String>) -> Option<Vec<u8>> {
+    let style = crate::rankcard::style_for(&data.db, &data.settings, guild_id, user.id).await;
+    let total = data.leveling.rank(&data.db, &data.redis, guild_id, user.id).await.map_or(0, |r| r.total_xp);
+    let progress = crate::leveling::formula::progress(total);
+    let card = crate::cards::LevelUpCard {
+        name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
+        old,
+        new,
+        role,
+        current: progress.current,
+        needed: progress.needed,
+        accent: style.accent,
+        font: style.font,
+    };
+    let backdrop = async {
+        match style.background.as_deref() {
+            Some(url) => crate::cards::fetch_image(url).await,
+            None => None,
+        }
+    };
+    let (avatar, backdrop) = tokio::join!(crate::members::avatar_image(user), backdrop);
+    let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
+    tokio::task::spawn_blocking(move || crate::cards::render_levelup(&card, avatar.as_ref(), backdrop.as_ref())).await.ok()?.ok()
 }
 
 /// Müzik kartının sahibi çalar (yardımcı botun kartı yardımcıyı yönetir).

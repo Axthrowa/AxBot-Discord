@@ -1732,5 +1732,21 @@
  "Afişi kaldır": "Remove banner",
  "Düğmeyi kaldır": "Remove button",
  "Sunucuya katıl": "Join the server",
- "Discord'da katıl": "Join on Discord"
+ "Discord'da katıl": "Join on Discord",
+ "Sunucu rütbe kartı": "Server rank card",
+ "Seviye atlama kartı": "Level-up card",
+ "Kartlar": "Cards",
+ "Sıfırla": "Reset",
+ "İlerlemeyi sıfırla": "Reset progress",
+ "Sonraki kademeler": "Next tiers",
+ "Ödül para": "Reward money",
+ "Son tarih": "Deadline",
+ "Rozet şekli": "Badge shape",
+ "Rozet rengi": "Badge colour",
+ "Rozet yazısı": "Badge text",
+ "Yedek kanal": "Fallback channel",
+ "Arka plan resmi": "Background image",
+ "En nadir başarımlar": "Rarest achievements",
+ "Son kazananlar": "Latest unlocks",
+ "Bütün başarımlar": "All achievements"
 }

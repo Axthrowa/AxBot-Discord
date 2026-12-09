@@ -371,15 +371,35 @@ fn describe(definition_kind: Kind, threshold: u64) -> String {
 pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<AchievementSettings>(&state.db, guild_id).await?;
     let mut tabs = Tabs::default();
+    let public = format!(
+        "Herkese açık başarım sayfası (<a href=\"/basarimlar/{guild_id}\" target=\"_blank\" rel=\"noopener\">/basarimlar/{guild_id}</a>): genel ilerleme, en nadir başarımlar, üye sayfaları"
+    );
     tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", settings.enabled, "Başarımlar açık")
-            + &checkbox("announce", settings.announce, "Kazanılan başarımı kanalda duyur")
+            + &checkbox("announce", settings.announce, "Kazanılan başarımı duyur")
+            + &checkbox("dm", settings.dm, "Duyuruyu özelden (DM) gönder")
             + &field(
                 "Duyuru kanalı",
                 &Options::select("channel", &options.channels, "# ", settings.channel, "— Başarımın kazanıldığı kanal —"),
-                "Kanal seçilmezse seste kazanılan başarımlar duyurulmaz (bir kanalda kazanılmadıkları için).",
+                "DM kapalıysa kullanılmaz. Kanal seçilmezse başarımın kazanıldığı kanala gider.",
             )
+            + &field(
+                "Yedek kanal",
+                &Options::select("fallback_channel", &options.channels, "# ", settings.fallback_channel, "— Yok —"),
+                "Asıl yere gönderilemezse (DM kapalı, seste ya da rol alarak kazanıldı) buraya gönderilir.",
+            )
+            + &field(
+                "Duyuru metni",
+                &format!(
+                    "<textarea name=\"message\" rows=\"2\" maxlength=\"300\" placeholder=\"{}\">{}</textarea>",
+                    escape(achievements::DEFAULT_MESSAGE),
+                    escape(settings.message.as_deref().unwrap_or_default())
+                ),
+                "Boşsa hazır metin. Değişkenler: {kullanıcı} {isim} {başarım} {eşik} {tür} {ödül}. {ödül} yazmazsan ödül sona eklenir.",
+            )
+            + &checkbox("near_notice", settings.near_notice, "Kademenin %75'ine gelen üyeye \"az kaldı\" duyurusu (eşiği 8 ve üstü olanlarda)")
+            + &format!("<label class=\"check\"><input type=\"checkbox\" role=\"switch\" name=\"public_page\" value=\"1\"{}> {public}</label>", if settings.public_page { " checked" } else { "" })
             + "<p class=\"note\">Üyeler ilerlemelerini Discord'da <code>/seviye başarımlar</code> ile görür. Sayaçlar başarımlar açıkken işler.</p>",
     ));
 
@@ -400,23 +420,35 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
     if settings.custom.is_empty() {
         custom.push_str("<p class=\"note\">Henüz özel başarım yok.</p>");
     } else {
-        custom.push_str("<table><tr><th>Ad</th><th>Koşul</th><th>Ödül</th><th>Sil</th></tr>");
+        custom.push_str("<table><tr><th></th><th>Ad</th><th>Koşul</th><th>Ödül</th><th>Sil</th></tr>");
         for definition in &settings.custom {
+            let role_name = |role: u64| options.all_roles.iter().find(|(id, _)| *id == role).map_or("silinmiş rol", |(_, name)| name.as_str()).to_owned();
             let mut rewards = Vec::new();
             if definition.reward_xp > 0 {
                 rewards.push(format!("{} XP", definition.reward_xp));
             }
+            if definition.reward_money > 0 {
+                rewards.push(format!("{} para", definition.reward_money));
+            }
             if let Some(role) = definition.reward_role {
-                let name = options.all_roles.iter().find(|(id, _)| *id == role).map_or("silinmiş rol", |(_, name)| name.as_str());
-                rewards.push(format!("@{name}"));
+                rewards.push(format!("+@{}", role_name(role)));
+            }
+            if let Some(role) = definition.remove_role {
+                rewards.push(format!("−@{}", role_name(role)));
+            }
+            let steps: Vec<String> = definition.steps().iter().map(|s| format!("{} ({})", s.name, s.threshold)).collect();
+            let mut condition = format!("{} · {}", definition.kind.label(), steps.join(" → "));
+            if let Some(deadline) = definition.deadline.and_then(|d| chrono::DateTime::from_timestamp(d, 0)) {
+                let _ = write!(condition, " · son gün {}", deadline.format("%d.%m.%Y"));
             }
             let _ = write!(
                 custom,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"custom_del\" value=\"{}\"></td></tr>",
+                "<tr><td><img class=\"abadge\" src=\"/basarimlar/{guild_id}/rozet/{key}.png\" alt=\"\" width=\"40\" height=\"40\" loading=\"lazy\"></td>\
+                 <td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"custom_del\" value=\"{key}\"></td></tr>",
                 escape(&definition.name),
-                describe(definition.kind, definition.threshold),
+                escape(&condition),
                 escape(&if rewards.is_empty() { "—".to_owned() } else { rewards.join(", ") }),
-                escape(&definition.key)
+                key = escape(&definition.key)
             );
         }
         custom.push_str("</table>");
@@ -426,21 +458,91 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
         let _ = write!(kinds, "<option value=\"{code}\">{label}</option>");
     }
     kinds.push_str("</select>");
+    let mut shapes = String::from("<select name=\"c_shape\">");
+    for (code, label) in achievements::SHAPES {
+        let _ = write!(shapes, "<option value=\"{code}\">{label}</option>");
+    }
+    shapes.push_str("</select>");
     tabs.add("Özel başarımlar", &section(
         "Özel başarımlar",
         custom
             + "<div style=\"height:14px\"></div>"
-            + &field("Yeni başarım: ad", &text_input("c_name", "Gece Kuşu", 50), "Boş bırakırsan yeni başarım oluşturulmaz.")
-            + &field("Sayılan şey", &kinds, "")
+            + &field("Yeni başarım: ad", &text_input("c_name", "Gece Kuşu", 50), "Boş bırakırsan yeni başarım oluşturulmaz. Kademeli başarımda ilk kademenin adı.")
+            + &field("Sayılan şey", &kinds, "Alt başlığa katılma için Developer Portal'da Server Members Intent açık olmalı.")
             + &field("Eşik", "<input type=\"number\" name=\"c_threshold\" min=\"1\" max=\"10000000\" placeholder=\"örn. 500\">", "")
+            + &field(
+                "Sonraki kademeler",
+                "<textarea name=\"c_tiers\" rows=\"3\" maxlength=\"600\" placeholder=\"Gümüş | 1000&#10;Altın | 5000\"></textarea>",
+                "İsteğe bağlı; her satır <code>Ad | eşik</code>, eşikler artarak (en fazla 10). Ödüller son kademede verilir.",
+            )
             + &field("Ödül rolü", &options.role_select("c_role", None), "İsteğe bağlı.")
+            + &field("Ödül olarak alınacak rol", &options.role_select("c_remove_role", None), "İsteğe bağlı (ör. \"Yeni üye\").")
             + &field(
                 "Ödül XP",
                 &format!("<input type=\"number\" name=\"c_xp\" value=\"0\" min=\"0\" max=\"{}\">", achievements::MAX_REWARD_XP),
                 "",
-            ),
+            )
+            + &field(
+                "Ödül para",
+                &format!("<input type=\"number\" name=\"c_money\" value=\"0\" min=\"0\" max=\"{}\">", achievements::MAX_REWARD_MONEY),
+                "Ekonomi eklentisinin cüzdanına eklenir.",
+            )
+            + &field("Son tarih", "<input type=\"date\" name=\"c_deadline\">", "İsteğe bağlı; o günden sonra (Türkiye saatiyle) kazanılamaz.")
+            + &field("Bu başarımın duyurusu", &text_input("c_message", "Boşsa genel duyuru metni", 300), "")
+            + &field("Rozet şekli", &shapes, "")
+            + &field("Rozet rengi", "<input type=\"color\" name=\"c_colour\" value=\"#F1C40F\">", "")
+            + &field("Rozet yazısı", &text_input("c_label", "En fazla 3 karakter; boşsa adın baş harfi", 3), "")
+            + &checkbox("c_past", false, "Geçmiş etkinliği say: eşiği zaten geçmiş üyelere başarım sessizce (duyurusuz, ödülsüz) yazılır"),
+    ));
+
+    let mut targets = String::from("<select name=\"reset_target\"><option value=\"\">— Sıfırlama yok —</option><option value=\"*\">Bütün başarımlar (herkes)</option>");
+    for definition in settings.definitions() {
+        let _ = write!(targets, "<option value=\"{}\">{}</option>", escape(&definition.key), escape(&definition.name));
+    }
+    targets.push_str("</select>");
+    tabs.add("Sıfırla", &section(
+        "İlerlemeyi sıfırla",
+        field("Ne sıfırlansın?", &targets, "Tek başarım seçilirse onu kazananların kaydı silinir ve <b>o türün sayacı herkes için sıfırlanır</b> (aynı türdeki diğer başarımların ilerlemesi de baştan başlar; kazanılmışlar kalır).")
+            + &field("Onay", "<input name=\"reset_confirm\" placeholder=\"SIFIRLA\" autocomplete=\"off\">", "Geri alınamaz; kaydetmeden önce SIFIRLA yaz.")
+            + "<p class=\"note\">Bir üyenin başarımlarını sıfırlamak için Discord'da <code>/seviye başarım-sıfırla</code>.</p>",
     ));
     Ok((tabs.render(), settings.enabled))
+}
+
+/// `Ad | eşik` satırları.
+fn parse_tiers(raw: &str) -> Result<Vec<achievements::Tier>, &'static str> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (name, threshold) = line.rsplit_once('|').ok_or("kademe")?;
+            let name = name.trim();
+            let threshold: u64 = threshold.trim().parse().ok().filter(|t| (1..=10_000_000).contains(t)).ok_or("kademe")?;
+            if name.is_empty() || name.chars().count() > 50 {
+                return Err("kademe");
+            }
+            Ok(achievements::Tier { name: name.to_owned(), threshold })
+        })
+        .collect()
+}
+
+/// `YYYY-AA-GG` → o günün sonu (Türkiye saati, UTC+3) unix saniye.
+fn parse_deadline(raw: &str) -> Result<Option<i64>, &'static str> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "sure")?;
+    let end = date.and_hms_opt(23, 59, 59).ok_or("sure")?;
+    Ok(Some(end.and_utc().timestamp() - 3 * 3600))
+}
+
+/// Boşsa 0.
+fn optional_number(input: &Input<'_>, key: &str, max: u32) -> Result<u32, &'static str> {
+    if input.raw(key).is_empty() {
+        Ok(0)
+    } else {
+        input.number(key, 0, max)
+    }
 }
 
 /// Formdaki yeni özel başarım (ad boşsa `None`).
@@ -450,13 +552,30 @@ fn parse_achievement(input: &Input<'_>, key: String) -> Result<Option<Definition
     };
     let kind = Kind::from_code(input.raw("c_kind")).ok_or("hata")?;
     let threshold: u64 = input.raw("c_threshold").parse().ok().filter(|t| (1..=10_000_000).contains(t)).ok_or("sayi")?;
+    let tiers = parse_tiers(input.raw("c_tiers"))?;
+    if !achievements::tiers_valid(threshold, &tiers) {
+        return Err("kademe");
+    }
+    let shape = input.raw("c_shape");
+    let colour = input.raw("c_colour");
+    let badge = achievements::Badge {
+        shape: if shape.is_empty() { "daire".to_owned() } else { achievements::SHAPES.iter().find(|(c, _)| *c == shape).map(|(c, _)| (*c).to_owned()).ok_or("hata")? },
+        colour: if colour.is_empty() { "#F1C40F".to_owned() } else { crate::cards::parse_hex(colour).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")? },
+        label: short(input, "c_label", 3)?.unwrap_or_default(),
+    };
     Ok(Some(Definition {
         key,
         name,
         kind,
         threshold,
         reward_role: input.role("c_role")?.map(RoleId::get),
-        reward_xp: input.number("c_xp", 0, achievements::MAX_REWARD_XP)?,
+        reward_xp: optional_number(input, "c_xp", achievements::MAX_REWARD_XP)?,
+        reward_money: optional_number(input, "c_money", achievements::MAX_REWARD_MONEY)?,
+        remove_role: input.role("c_remove_role")?.map(RoleId::get),
+        tiers,
+        deadline: parse_deadline(input.raw("c_deadline"))?,
+        message: short(input, "c_message", 300)?,
+        badge,
     }))
 }
 
@@ -479,19 +598,47 @@ pub async fn achievement_save(state: &WebState, guild_id: GuildId, input: &Input
     let current = state.settings.get::<AchievementSettings>(&state.db, guild_id).await.map_err(failed)?;
     let mut settings = (*current).clone();
     let new = parse_achievement(input, next_key(&settings))?;
+    let reset_target = input.raw("reset_target");
+    if !reset_target.is_empty() && input.raw("reset_confirm") != "SIFIRLA" {
+        return Err("sifirla");
+    }
 
     settings.enabled = input.checked("enabled");
     settings.announce = input.checked("announce");
+    settings.dm = input.checked("dm");
+    settings.near_notice = input.checked("near_notice");
+    settings.public_page = input.checked("public_page");
+    settings.message = short(input, "message", 300)?;
     settings.channel = pick(input, "channel", &input.options.channels, "kanal")?;
+    settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
     settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
     settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
+    let mut backfill = None;
     if let Some(definition) = new {
         if settings.custom.len() >= achievements::MAX_CUSTOM {
             return Err("limit");
         }
+        if input.checked("c_past") {
+            backfill = Some(definition.clone());
+        }
         settings.custom.push(definition);
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)
+    let reset_definition = settings.definitions().into_iter().find(|d| d.key == reset_target);
+    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    if let Some(definition) = backfill {
+        achievements::backfill(&state.db, &state.redis, guild_id, &definition).await.map_err(failed)?;
+    }
+    match (reset_target, reset_definition) {
+        ("", _) => {}
+        ("*", _) => {
+            achievements::reset(&state.db, &state.redis, guild_id, achievements::Reset::All).await.map_err(failed)?;
+        }
+        (_, Some(definition)) => {
+            achievements::reset(&state.db, &state.redis, guild_id, achievements::Reset::Achievement(&definition)).await.map_err(failed)?;
+        }
+        (_, None) => return Err("hata"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -576,7 +723,7 @@ mod tests {
 
         let mut settings = AchievementSettings::default();
         assert_eq!(next_key(&settings), "c1");
-        settings.custom.push(Definition { key: "c7".to_owned(), name: "a".to_owned(), kind: Kind::Voice, threshold: 1, reward_role: None, reward_xp: 0 });
+        settings.custom.push(Definition { key: "c7".to_owned(), name: "a".to_owned(), kind: Kind::Voice, threshold: 1, ..Definition::default() });
         assert_eq!(next_key(&settings), "c8");
     }
 }

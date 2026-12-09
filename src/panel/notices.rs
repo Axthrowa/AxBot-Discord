@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-08", "Başarımlar 2.0 ve kartlar", "10 eylem türü, kademeli başarımlar, para / rol alma ödülleri, rozet oluşturucu, herkese açık başarım sayfası; sunucunun varsayılan rütbe kartı ve seviye atlama kartı."),
     ("2026-12-07", "Kurulum araçları", "Doğrulama kurulum sihirbazı (geri alınabilir), sıralama sayfasında afiş / XP sıfırlama / \"Sunucuya katıl\", yeni rol menüsü ve otomasyon şablonları, slash komut tanısı."),
     ("2026-12-07", "Canlı önizlemeler", "Mesaj, embed, anket, çekiliş ve otomasyonlar Discord görünümünde önizlenir; ▶ Dene ile akış oynatılır. Ctrl+K ayarların içinde de arar."),
     ("2026-12-03", "Form 2.0 ve kayıt", "Başvuru formları (Form 2.0), rol veren davetler, üye kaydı, sunucu etiketi rolü ve ses kısayolları."),

@@ -156,6 +156,82 @@ pub fn card_text(template: &str, name: &str, guild: &str, members: u64) -> Strin
         .replace("{uye}", &members.to_string())
 }
 
+const BADGE: u32 = 256;
+
+/// Rozet şeklinin köşeleri (birim çember içinde, merkez 0,0; y aşağı).
+fn badge_outline(shape: &str) -> Vec<(f32, f32)> {
+    use std::f32::consts::PI;
+    // `star`: çift köşeler dış, tek köşeler iç yarıçapta.
+    let ring = |n: usize, start: f32, star: bool| {
+        (0..n)
+            .map(|i| {
+                let a = start + i as f32 * 2.0 * PI / n as f32;
+                let r = if star && i % 2 == 1 { 0.55 } else { 0.95 };
+                (a.cos() * r, a.sin() * r)
+            })
+            .collect::<Vec<_>>()
+    };
+    match shape {
+        "altigen" => ring(6, -PI / 2.0, false),
+        "yildiz" => ring(10, -PI / 2.0, true),
+        "kalkan" => vec![(-0.85, -0.9), (0.85, -0.9), (0.85, -0.1), (0.55, 0.5), (0.0, 0.98), (-0.55, 0.5), (-0.85, -0.1)],
+        _ => ring(64, 0.0, false),
+    }
+}
+
+/// Nokta çokgenin içinde mi (ışın yöntemi).
+fn inside(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let mut hit = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let ((xi, yi), (xj, yj)) = (points[i], points[j]);
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            hit = !hit;
+        }
+        j = i;
+    }
+    hit
+}
+
+/// Başarım rozeti (şeffaf zeminli PNG, 256x256): şekil, renk geçişi, ortada en fazla 3 karakter.
+pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result<Vec<u8>> {
+    let Some(fonts) = font_set("noto") else {
+        anyhow::bail!("yazı tipleri yüklenemedi");
+    };
+    // 2 kat büyük çizip küçültülür: kenarlar yumuşak olsun.
+    let size = BADGE * 2;
+    let half = size as f32 / 2.0;
+    let outer = badge_outline(shape);
+    let inner: Vec<(f32, f32)> = outer.iter().map(|(x, y)| (x * 0.86, y * 0.86)).collect();
+    let light = lighten(colour, 0.35);
+    let dark = colour.map(|c| (f32::from(c) * 0.6) as u8);
+    let img = RgbaImage::from_fn(size, size, |px, py| {
+        let (x, y) = ((px as f32 - half) / half, (py as f32 - half) / half);
+        if !inside(&outer, x, y) {
+            return Rgba([0, 0, 0, 0]);
+        }
+        if !inside(&inner, x, y) {
+            return Rgba([dark[0], dark[1], dark[2], 255]);
+        }
+        // Yukarıdan aşağı açıktan koyuya.
+        let t = ((y + 1.0) / 2.0).clamp(0.0, 1.0);
+        let c = [0, 1, 2].map(|i| (f32::from(light[i]) + (f32::from(colour[i]) - f32::from(light[i])) * t) as u8);
+        Rgba([c[0], c[1], c[2], 255])
+    });
+    let mut img = imageops::resize(&img, BADGE, BADGE, FilterType::Triangle);
+    let text: String = label.chars().filter(|c| !c.is_whitespace()).take(3).collect::<String>().to_uppercase();
+    if !text.is_empty() {
+        let scale = PxScale::from(match text.chars().count() { 1 => 120.0, 2 => 96.0, _ => 72.0 });
+        let (w, h) = text_size(scale, fonts.bold, &text);
+        let (x, y) = ((BADGE as i32 - w as i32) / 2, (BADGE as i32 - h as i32) / 2 - 6);
+        draw_text_mut(&mut img, Rgba([0, 0, 0, 90]), x + 3, y + 4, scale, fonts.bold, &text);
+        draw_text_mut(&mut img, Rgba([255, 255, 255, 255]), x, y, scale, fonts.bold, &text);
+    }
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).context("rozet kodlanamadı")?;
+    Ok(out.into_inner())
+}
+
 /// Sıralama afişi: resmi 1200x300'e kırparak sığdırır (JPEG).
 pub fn render_banner(img: &RgbaImage) -> anyhow::Result<Vec<u8>> {
     let fitted = image::DynamicImage::ImageRgba8(img.clone()).resize_to_fill(1200, 300, image::imageops::FilterType::Triangle);
@@ -360,6 +436,70 @@ pub fn render_rank(card: &RankCard, avatar: Option<&RgbaImage>, backdrop: Option
     encode_jpeg(img)
 }
 
+pub struct LevelUpCard {
+    pub name: String,
+    pub old: u32,
+    pub new: u32,
+    /// Kazanılan rol(ler)in adı.
+    pub role: Option<String>,
+    pub current: u64,
+    pub needed: u64,
+    pub accent: [u8; 3],
+    pub font: String,
+}
+
+/// Seviye atlama kartı (JPEG): avatar, "eski → yeni" seviye, kazanılan rol, sonraki seviyeye ilerleme.
+pub fn render_levelup(card: &LevelUpCard, avatar: Option<&RgbaImage>, backdrop: Option<&RgbaImage>) -> anyhow::Result<Vec<u8>> {
+    let Some(fonts) = font_set(&card.font) else {
+        anyhow::bail!("yazı tipleri yüklenemedi");
+    };
+    let FontSet { bold, semi, regular } = fonts;
+    let white = Rgba([255, 255, 255, 255]);
+    let grey = Rgba([168, 174, 188, 255]);
+    let accent = card.accent;
+    let cy = RANK_H as i32 / 2;
+    let mut img = match backdrop {
+        Some(backdrop) => photo_background(backdrop, RANK_W, RANK_H),
+        None => glow_background(RANK_W, RANK_H, accent, 140.0, cy as f32),
+    };
+    glass_panel(&mut img, 16, 16, RANK_W - 32, RANK_H - 32, backdrop.is_some());
+    fill_circle_alpha(&mut img, 140, cy, 110, accent, 0.14);
+    draw_avatar(&mut img, avatar, 140, cy, 86, accent);
+
+    let text_x = 264;
+    let right = RANK_W as i32 - 48;
+    draw_text_mut(&mut img, rgba(lighten(accent, 0.35)), text_x, 40, PxScale::from(22.0), semi, "SEVİYE ATLADI");
+    let name = fit(&card.name, bold, 40.0, (right - text_x) as u32);
+    draw_text_mut(&mut img, white, text_x, 70, PxScale::from(40.0), bold, &name);
+
+    // "11 → 12": eski seviye soluk, yeni seviye büyük ve vurgu renginde.
+    let old = card.old.to_string();
+    let (ow, _) = text_size(PxScale::from(46.0), semi, &old);
+    draw_text_mut(&mut img, grey, text_x, 124, PxScale::from(46.0), semi, &old);
+    let arrow_x = text_x + ow as i32 + 18;
+    draw_line_segment_mut(&mut img, (arrow_x as f32, 152.0), ((arrow_x + 40) as f32, 152.0), rgba(lighten(accent, 0.3)));
+    draw_line_segment_mut(&mut img, ((arrow_x + 28) as f32, 140.0), ((arrow_x + 40) as f32, 152.0), rgba(lighten(accent, 0.3)));
+    draw_line_segment_mut(&mut img, ((arrow_x + 28) as f32, 164.0), ((arrow_x + 40) as f32, 152.0), rgba(lighten(accent, 0.3)));
+    draw_text_mut(&mut img, rgba(lighten(accent, 0.45)), arrow_x + 58, 116, PxScale::from(58.0), bold, &card.new.to_string());
+    if let Some(role) = &card.role {
+        let label = fit(&format!("Yeni rol: {role}"), regular, 24.0, (right - text_x - 260).max(120) as u32);
+        let (lw, _) = text_size(PxScale::from(24.0), regular, &label);
+        draw_text_mut(&mut img, white, right - lw as i32, 136, PxScale::from(24.0), regular, &label);
+    }
+
+    let ratio = if card.needed == 0 { 0.0 } else { (card.current as f32 / card.needed as f32).clamp(0.0, 1.0) };
+    let (bar_x, bar_y, bar_h) = (text_x, 206, 24);
+    let bar_w = right - bar_x;
+    fill_round_rect(&mut img, bar_x as u32, bar_y as u32, bar_w as u32, bar_h as u32, bar_h as u32 / 2, [255, 255, 255], 0.08);
+    let filled = ((bar_w as f32 * ratio) as i32).max(if card.current > 0 { bar_h } else { 0 });
+    if filled > 0 {
+        gradient_bar(&mut img, bar_x, bar_y, filled.min(bar_w), bar_h, accent, lighten(accent, 0.4));
+    }
+    let next = format!("Seviye {}: {} / {} XP", card.new + 1, compact(card.current), compact(card.needed));
+    draw_text_mut(&mut img, grey, text_x, 238, PxScale::from(18.0), regular, &next);
+    encode_jpeg(img)
+}
+
 pub struct ChartCard {
     pub title: String,
     pub subtitle: String,
@@ -498,6 +638,17 @@ mod tests {
     }
 
     #[test]
+    fn badges_render_every_shape() -> anyhow::Result<()> {
+        for (shape, _) in crate::achievements::SHAPES {
+            let png = render_badge(shape, [241, 196, 15], "Aİ")?;
+            assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "{shape}");
+        }
+        assert!(inside(&badge_outline("kalkan"), 0.0, 0.0));
+        assert!(!inside(&badge_outline("daire"), 0.99, 0.99));
+        Ok(())
+    }
+
+    #[test]
     fn parses_hex_colours() {
         assert_eq!(parse_hex("#FFffff"), Some([255, 255, 255]));
         assert_eq!(parse_hex("23272A"), Some([0x23, 0x27, 0x2A]));
@@ -560,6 +711,11 @@ mod tests {
             std::fs::write(dir.join("hosgeldin.jpg"), render_welcome(&welcome, Some(&avatar), Some(&backdrop))?)?;
             std::fs::write(dir.join("hosgeldin-duz.jpg"), render_welcome(&welcome, None, None)?)?;
             std::fs::write(dir.join("seviye.jpg"), render_rank(&rank, Some(&avatar), None)?)?;
+            let up = LevelUpCard { name: "Şükrü Öğüt".to_owned(), old: 11, new: 12, role: Some("Aktif Üye".to_owned()), current: 40, needed: 1400, accent: [88, 101, 242], font: "noto".to_owned() };
+            std::fs::write(dir.join("seviye-atladi.jpg"), render_levelup(&up, Some(&avatar), None)?)?;
+            for (shape, _) in crate::achievements::SHAPES {
+                std::fs::write(dir.join(format!("rozet-{shape}.png")), render_badge(shape, [52, 152, 219], "Aİ")?)?;
+            }
             std::fs::write(dir.join("seviye-arkaplan.jpg"), render_rank(&rank, Some(&avatar), Some(&backdrop))?)?;
             for (key, _) in FONTS {
                 let styled = WelcomeCard { font: (*key).to_owned(), title: "Şükrü Öğüt sunucuya katıldı".to_owned(), subtitle: "42. üye · İyi eğlenceler".to_owned(), text: [255, 255, 255], background: [35, 39, 42], overlay: 60 };

@@ -54,3 +54,52 @@ pub async fn reset(db: &PgPool, guild_id: GuildId, user_id: UserId) -> anyhow::R
         .await?;
     Ok(result.rows_affected() > 0)
 }
+
+/// Kartın geçerli görünümü: üyenin kendi ayarı > sunucunun varsayılanı > botun varsayılanı.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Style {
+    pub accent: [u8; 3],
+    pub background: Option<String>,
+    pub font: String,
+}
+
+pub fn style(personal: &Personal, server: &crate::leveling::settings::LevelSettings) -> Style {
+    Style {
+        accent: personal
+            .accent
+            .as_deref()
+            .or(server.card_accent.as_deref())
+            .and_then(crate::cards::parse_hex)
+            .unwrap_or([88, 101, 242]),
+        background: personal.background.clone().or_else(|| server.card_background.clone()),
+        font: personal.font.clone().or_else(|| server.card_font.clone()).unwrap_or_else(|| "noto".to_owned()),
+    }
+}
+
+/// Üyenin kartının görünümü (okunamayan ayar varsayılan sayılır).
+pub async fn style_for(db: &PgPool, settings: &crate::settings::PluginSettings, guild_id: GuildId, user_id: UserId) -> Style {
+    let personal = get(db, guild_id, user_id).await.unwrap_or_default();
+    let server = settings.get::<crate::leveling::settings::LevelSettings>(db, guild_id).await.map(|s| (*s).clone()).unwrap_or_default();
+    style(&personal, &server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_beats_server_beats_bot() {
+        let server = crate::leveling::settings::LevelSettings {
+            card_accent: Some("#FF0000".into()),
+            card_background: Some("https://a/b.png".into()),
+            card_font: Some("poppins".into()),
+            ..Default::default()
+        };
+        let none = Personal::default();
+        assert_eq!(style(&none, &server), Style { accent: [255, 0, 0], background: Some("https://a/b.png".into()), font: "poppins".into() });
+        let mine = Personal { accent: Some("#00FF00".into()), background: None, font: Some("ptserif".into()) };
+        assert_eq!(style(&mine, &server), Style { accent: [0, 255, 0], background: Some("https://a/b.png".into()), font: "ptserif".into() });
+        let bot = style(&none, &crate::leveling::settings::LevelSettings::default());
+        assert_eq!((bot.accent, bot.background, bot.font.as_str()), ([88, 101, 242], None, "noto"));
+    }
+}

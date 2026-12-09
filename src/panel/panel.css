@@ -538,3 +538,9 @@ ol.wz li.ok{opacity:1}
 
 /* Karşılama kanalı */
 .wcrow{border:1px solid var(--line,#2a2d31);border-radius:10px;padding:8px 12px 4px;margin:0 0 12px}
+
+/* Başarım sayfaları */
+.agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:0 0 18px}
+.acard{display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line,#2a2d31);border-radius:12px;background:var(--card,rgba(255,255,255,.02))}
+.acard small{display:block;opacity:.75}
+.acard img,.abadge{flex:none}

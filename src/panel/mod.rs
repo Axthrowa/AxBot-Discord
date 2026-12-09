@@ -30,6 +30,7 @@ mod welcome;
 mod templates;
 mod translate;
 mod recordings;
+mod achievements_page;
 mod board_admin;
 mod notices;
 mod role_invite;
@@ -204,6 +205,9 @@ pub fn router() -> Router<WebState> {
         .route("/siralama/{guild}", get(levels::public_leaderboard))
         .route("/siralama/{guild}/afis.jpg", get(board_admin::banner))
         .route("/davet/{code}", get(board_admin::invite_page))
+        .route("/basarimlar/{guild}", get(achievements_page::page))
+        .route("/basarimlar/{guild}/{user}", get(achievements_page::member))
+        .route("/basarimlar/{guild}/rozet/{file}", get(achievements_page::badge))
         .route("/panel/loglar", get(pages::logs))
         .route("/panel/api/loglar", get(pages::logs_api))
         .route("/panel/sistem", get(pages::system))
