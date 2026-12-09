@@ -371,28 +371,22 @@ pub async fn command_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
 
 // ---------------------------------------------------------------- Tekrarlı mesajlar
 
-fn interval_label(mins: u32) -> String {
-    if mins.is_multiple_of(60) {
-        format!("{} saatte bir", mins / 60)
-    } else {
-        format!("{mins} dakikada bir")
-    }
-}
-
 pub async fn timer_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<TimerSettings>(&state.db, guild_id).await?;
     let mut list = String::new();
     if settings.timers.is_empty() {
         list.push_str("<p class=\"note\">Henüz tekrarlı mesaj yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Kanal</th><th>Sıklık</th><th>Mesaj</th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Kanal</th><th>Sıklık</th><th>Mesaj</th><th>Şimdi dene</th><th>Sil</th></tr>");
         for timer in &settings.timers {
+            let error = recurring::last_error(guild_id, timer.id).map_or_else(String::new, |e| format!("<div class=\"note\" style=\"color:var(--danger,#ed4245)\">⚠️ Son gönderim: {}</div>", escape(&e)));
             let _ = write!(
                 list,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"timer_del\" value=\"{}\"></td></tr>",
+                "<tr><td>{}{error}</td><td>{}</td><td>{}</td><td><input type=\"checkbox\" name=\"timer_test\" value=\"{}\" aria-label=\"Deneme mesajı gönder\"></td><td><input type=\"checkbox\" name=\"timer_del\" value=\"{}\"></td></tr>",
                 escape(&channel_name(options, timer.channel)),
-                interval_label(timer.interval_mins),
+                escape(&timer.summary()),
                 if timer.purge { format!("🧹 Temizle{}", if timer.message.is_empty() { String::new() } else { format!(" + {}", escape(&preview(&timer.message, 80))) }) } else { escape(&preview(&timer.message, 90)) },
+                timer.id,
                 timer.id
             );
         }
@@ -412,6 +406,15 @@ pub async fn timer_fields(state: &WebState, guild_id: GuildId, options: &Options
                 ),
                 "En az 5 dakika, en fazla 7 gün. İlk mesaj bu süre dolunca gönderilir.",
             )
+            + &field(
+                "Ya da günün saatleri",
+                "<input type=\"text\" name=\"timer_times\" maxlength=\"80\" placeholder=\"09:00, 21:00\">",
+                "Doluysa sıklık yerine bu saatlerde (Türkiye saati) gönderilir; en fazla 12 saat.",
+            )
+            + "<h4>Hangi günler (saatli gönderimde; boşsa her gün)</h4>"
+            + &checklist("timer_days", &weekdays(), "", &[])
+            + &field("Başlangıç", "<input type=\"date\" name=\"timer_start\">", "Boşsa hemen.")
+            + &field("Bitiş", "<input type=\"date\" name=\"timer_end\">", "Boşsa süresiz. Bu günün sonunda durur.")
             + &checkbox(
                 "timer_purge",
                 false,
@@ -441,7 +444,39 @@ fn parse_timer(input: &Input<'_>, id: u32, now: i64) -> Result<Option<Timer>, &'
     if !(recurring::MIN_INTERVAL_MINS..=recurring::MAX_INTERVAL_MINS).contains(&interval_mins) {
         return Err("sayi");
     }
-    Ok(Some(Timer { id, channel: channel.get(), message, interval_mins, next_unix: now + i64::from(interval_mins) * 60, purge }))
+    let times: Vec<String> = input.raw("timer_times").split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
+    if times.len() > recurring::MAX_TIMES || times.iter().any(|t| recurring::parse_time(t).is_none()) {
+        return Err("saat");
+    }
+    let days = input.ids("timer_days", &weekdays(), "hata")?.into_iter().filter_map(|d| u8::try_from(d).ok()).collect();
+    // Tarih girişleri Türkiye saatiyle gün başı / gün sonu.
+    let date = |key: &str, end: bool| -> Result<Option<i64>, &'static str> {
+        let raw = input.raw(key);
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let day = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "tarih")?;
+        let at = if end { day.and_hms_opt(23, 59, 59) } else { day.and_hms_opt(0, 0, 0) }.ok_or("tarih")?;
+        Ok(Some(at.and_utc().timestamp() - 3 * 3600))
+    };
+    let (start_unix, end_unix) = (date("timer_start", false)?, date("timer_end", true)?);
+    if start_unix.zip(end_unix).is_some_and(|(s, e)| e < s) {
+        return Err("tarih");
+    }
+    let mut timer = Timer { id, channel: channel.get(), message, interval_mins, next_unix: now + i64::from(interval_mins) * 60, purge, times, days, start_unix, end_unix };
+    if !timer.times.is_empty() || start_unix.is_some() {
+        timer.next_unix = 0;
+        timer.next_unix = timer.next_after(now.max(start_unix.unwrap_or(now) - 1));
+        if timer.times.is_empty() {
+            // Aralıklı + başlangıçlı: ilk gönderim başlangıç anında.
+            timer.next_unix = start_unix.unwrap_or(now).max(now);
+        }
+    }
+    Ok(Some(timer))
+}
+
+fn weekdays() -> Vec<(u64, String)> {
+    ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"].iter().zip(1u64..).map(|(name, n)| (n, (*name).to_owned())).collect()
 }
 
 pub async fn timer_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
@@ -451,6 +486,13 @@ pub async fn timer_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let mut settings = (*current).clone();
     let new_timer = parse_timer(input, settings.next_id(), serenity::Timestamp::now().unix_timestamp())?;
     settings.timers.retain(|t| !removed.contains(&t.id));
+    // "Şimdi dene": seçilen zamanlayıcıların mesajı hemen gönderilir (sırası değişmez).
+    let tests: Vec<u32> = input.all("timer_test").into_iter().filter_map(|raw| raw.parse().ok()).collect();
+    for timer in settings.timers.iter().filter(|t| tests.contains(&t.id) && !t.message.trim().is_empty()) {
+        if recurring::send(&state.http, guild_id, timer.id, timer.channel, timer.message.clone()).await.is_err() {
+            return Err("deneme");
+        }
+    }
     if let Some(timer) = new_timer {
         if settings.timers.len() >= recurring::MAX_TIMERS {
             return Err("limit");
@@ -656,8 +698,10 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
 /// Kutlama embed'i (bkz. `birthdays::check`): üstte doğum günü olanların etiketi.
 const BIRTHDAY_PREVIEW: Preview = Preview::Embed(Embed { title: "🎂 Doğum günü kutlaması!", colour: "#ff73fa", mention: true, ..Embed::DEFAULT });
 
+const ANNIVERSARY_PREVIEW: Preview = Preview::Embed(Embed { title: "🎉 Sunucu yıldönümü!", colour: "#5865f2", mention: true, ..Embed::DEFAULT });
+
 pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
-    use crate::birthdays::{BirthdaySettings, DEFAULT_AGE_MESSAGE, DEFAULT_MESSAGE};
+    use crate::birthdays::{BirthdaySettings, DEFAULT_AGE_MESSAGE, DEFAULT_ANNIVERSARY, DEFAULT_MESSAGE};
     let cfg = state.configs.get(&state.db, guild_id).await?;
     let settings = state.settings.get::<BirthdaySettings>(&state.db, guild_id).await?;
     let mut hours = String::from("<select name=\"hour\" style=\"max-width:160px\">");
@@ -681,7 +725,17 @@ pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Opti
                 &message_editor_as(BIRTHDAY_PREVIEW, "age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
                 "Yılını yazmış üyeler için. Değişkenler: <code>{kullanıcı}</code>, <code>{yaş}</code>.",
             )
-            + "<p class=\"note\">Üyeler doğum günlerini Discord'da <code>/doğum-günü ayarla</code> ile kaydeder.</p>",
+            + &checkbox("require_year", settings.require_year, "Doğum yılı zorunlu (yukarıdaki seçenek açıkken)")
+            + "<p class=\"note\">Üyeler doğum günlerini Discord'da <code>/doğum-günü ayarla</code> ile kaydeder; yetkililer <code>üye</code> seçeneğiyle başkası adına girip <code>/doğum-günü sil üye:</code> ile silebilir.</p>",
+    ) + &section(
+        "Sunucu yıldönümü",
+        checkbox("anniversary", settings.anniversary, "Üyelerin katılım yıldönümünü kutla")
+            + &field("Yıldönümü kanalı", &options.channel_select("anniversary_channel", settings.anniversary_channel.map(ChannelId::new)), "Aynı kutlama saatinde, günde bir mesaj.")
+            + &field(
+                "Yıldönümü mesajı",
+                &message_editor_as(ANNIVERSARY_PREVIEW, "anniversary_message", settings.anniversary_message.as_deref(), DEFAULT_ANNIVERSARY, 1500, &["{kullanıcı}", "{yıl}"]),
+                "Her üye için bir satır. Değişkenler: <code>{kullanıcı}</code>, <code>{yıl}</code> (kaçıncı yıl).",
+            ),
     );
     Ok((out, cfg.birthday_channel.is_some() || cfg.birthday_role.is_some()))
 }
@@ -690,11 +744,21 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     use crate::birthdays::BirthdaySettings;
     let failed = failed(guild_id, "doğum günü ayarı");
     let (channel, role) = (input.channel("channel")?, input.role("role")?);
+    let anniversary_channel = input.channel("anniversary_channel")?;
+    if input.checked("anniversary") && anniversary_channel.is_none() {
+        return Err("bos");
+    }
+    let previous = state.settings.get::<BirthdaySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let settings = BirthdaySettings {
         hour: u8::try_from(input.number("hour", 0, 23)?).map_err(|_| "sayi")?,
         message: short(input, "message", 1500)?,
         age_message: short(input, "age_message", 1500)?,
         allow_year: input.checked("allow_year"),
+        require_year: input.checked("require_year"),
+        anniversary: input.checked("anniversary"),
+        anniversary_channel: anniversary_channel.map(ChannelId::get),
+        anniversary_message: short(input, "anniversary_message", 1500)?,
+        anniversary_done: previous.anniversary_done.clone(),
     };
     state.configs.set(&state.db, guild_id, crate::guild_config::Setting::Birthday(channel, role)).await.map_err(&failed)?;
     state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
@@ -1325,8 +1389,6 @@ f"), Err("limit"));
         assert_eq!(parse(&with(&[("timer_every", "500"), ("timer_unit", "hours")])), Err("sayi"));
         assert_eq!(parse(&with(&[("timer_every", "5"), ("timer_unit", "gün")])), Err("hata"));
         assert_eq!(parse(&[("timer_channel", "10"), ("timer_every", "1"), ("timer_unit", "hours")]), Err("bos"));
-        assert_eq!(interval_label(120), "2 saatte bir");
-        assert_eq!(interval_label(45), "45 dakikada bir");
     }
 
     #[test]

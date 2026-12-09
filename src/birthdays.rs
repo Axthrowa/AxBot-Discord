@@ -71,6 +71,42 @@ pub struct BirthdaySettings {
     pub age_message: Option<String>,
     /// Üyeler doğum yılını da kaydedebilir.
     pub allow_year: bool,
+    /// Yıl zorunlu: `/doğum-günü ayarla` yılsız kabul edilmez (yalnız `allow_year` açıkken).
+    pub require_year: bool,
+    /// Katılım yıldönümü kutlaması (sunucuya katıldığı günün yıl dönümü).
+    pub anniversary: bool,
+    pub anniversary_channel: Option<u64>,
+    /// Boşsa `DEFAULT_ANNIVERSARY`. Değişkenler: `{kullanıcı}`, `{yıl}`.
+    pub anniversary_message: Option<String>,
+    /// Son yıldönümü kutlamasının günü ("YYYY-MM-DD"); günde bir kez.
+    pub anniversary_done: String,
+}
+
+pub const DEFAULT_ANNIVERSARY: &str = "{kullanıcı} bugün sunucumuzda **{yıl}. yılını** dolduruyor! 🎉 İyi ki buradasın.";
+
+/// Bugün yıldönümü olanlar (üye, kaçıncı yıl). Katılım tarihi Türkiye saatine göre;
+/// 29 Şubat katılanlar artık olmayan yılda 28 Şubat'ta kutlanır.
+pub fn anniversaries(today: NaiveDate, joined: &[(UserId, NaiveDate)]) -> Vec<(UserId, i32)> {
+    joined
+        .iter()
+        .filter_map(|(user, date)| {
+            let years = today.year() - date.year();
+            let on = celebration_date(today.year(), date.month(), date.day())?;
+            (years >= 1 && on == today).then_some((*user, years))
+        })
+        .collect()
+}
+
+pub fn anniversary_text(settings: &BirthdaySettings, people: &[(UserId, i32)]) -> String {
+    let template = settings.anniversary_message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or(DEFAULT_ANNIVERSARY);
+    people
+        .iter()
+        .map(|(user, years)| {
+            let mention = user.mention().to_string();
+            template.replace("{kullanıcı}", &mention).replace("{kullanici}", &mention).replace("{yıl}", &years.to_string()).replace("{yil}", &years.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl crate::settings::PluginConfig for BirthdaySettings {
@@ -282,7 +318,60 @@ async fn check(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings:
         }
         info!(guild = %guild_id, count = present.len(), "Doğum günü kutlandı");
     }
+    celebrate_anniversaries(ctx, db, settings, today, hour).await;
     Ok(())
+}
+
+/// Katılım yıldönümleri: üye listesi önbellekten okunur, sunucu başına günde bir mesaj.
+async fn celebrate_anniversaries(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings::PluginSettings, today: NaiveDate, hour: u32) {
+    let day = today.format("%Y-%m-%d").to_string();
+    for guild_id in ctx.cache.guilds() {
+        let Ok(current) = settings.get::<BirthdaySettings>(db, guild_id).await else {
+            continue;
+        };
+        let Some(channel) = current.anniversary_channel.filter(|_| current.anniversary) else {
+            continue;
+        };
+        if hour < u32::from(current.hour) || current.anniversary_done == day {
+            continue;
+        }
+        let joined: Vec<(UserId, NaiveDate)> = match ctx.cache.guild(guild_id) {
+            Some(g) => g
+                .members
+                .values()
+                .filter(|m| !m.user.bot)
+                .filter_map(|m| Some((m.user.id, (*m.joined_at? + chrono::Duration::seconds(i64::from(TURKEY_OFFSET_SECS))).date_naive())))
+                .collect(),
+            None => continue,
+        };
+        // Önce "yapıldı" kaydedilir: gönderim hata verse de aynı gün tekrar denenmez (çift mesaj yok).
+        let mut updated = (*current).clone();
+        updated.anniversary_done.clone_from(&day);
+        if let Err(e) = settings.set(db, guild_id, updated).await {
+            warn!(guild = %guild_id, error = ?e, "Yıldönümü kaydı yazılamadı");
+            continue;
+        }
+        let people = anniversaries(today, &joined);
+        if people.is_empty() {
+            continue;
+        }
+        let users: Vec<UserId> = people.iter().map(|(u, _)| *u).collect();
+        // Kalabalık sunucuda tek mesaj 4096 karakteri geçmesin.
+        let shown = &people[..people.len().min(40)];
+        let embed = CreateEmbed::new()
+            .title("🎉 Sunucu yıldönümü!")
+            .description(anniversary_text(&current, shown))
+            .colour(serenity::Colour::from_rgb(88, 101, 242));
+        let message = CreateMessage::new()
+            .content(users.iter().take(40).map(|u| u.mention().to_string()).collect::<Vec<_>>().join(", "))
+            .embed(embed)
+            .allowed_mentions(CreateAllowedMentions::new().users(users.into_iter().take(40)));
+        if let Err(e) = ChannelId::new(channel.max(1)).send_message(&ctx.http, message).await {
+            warn!(guild = %guild_id, error = %e, "Yıldönümü mesajı gönderilemedi");
+        } else {
+            info!(guild = %guild_id, count = people.len(), "Yıldönümü kutlandı");
+        }
+    }
 }
 
 /// Dünden kalan doğum günü rollerini geri alır.
@@ -337,6 +426,21 @@ mod tests {
         // Saçma yıl (gelecek) yaşsız kutlanır.
         let odd = celebration_text(&with_age, &[(UserId::new(3), Some(2090))], 2026);
         assert_eq!(odd, "Kutlu olsun <@3>");
+    }
+
+    #[test]
+    fn finds_join_anniversaries() -> anyhow::Result<()> {
+        let today = date(2026, 12, 8)?;
+        let joined = [
+            (UserId::new(1), date(2024, 12, 8)?),
+            (UserId::new(2), date(2026, 12, 8)?),
+            (UserId::new(3), date(2025, 12, 9)?),
+        ];
+        assert_eq!(anniversaries(today, &joined), vec![(UserId::new(1), 2)]);
+        let leap = [(UserId::new(4), date(2024, 2, 29)?)];
+        assert_eq!(anniversaries(date(2025, 2, 28)?, &leap), vec![(UserId::new(4), 1)]);
+        assert_eq!(anniversary_text(&BirthdaySettings::default(), &[(UserId::new(1), 2)]), "<@1> bugün sunucumuzda **2. yılını** dolduruyor! 🎉 İyi ki buradasın.");
+        Ok(())
     }
 
     #[test]
