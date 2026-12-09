@@ -42,10 +42,20 @@ pub enum Trigger {
     ThreadCreated,
     StreamWentLive,
     StreamWentOffline,
+    /// Bir otomasyonun gönderdiği düğmeye basıldı (`custom_id` = `auto:` + düğme yazısı).
+    ButtonPress,
+    MessageEdited,
+    MessageDeleted,
+    VoiceJoin,
+    VoiceLeave,
+    /// Her gün / seçili günlerde belirli saatte (Türkiye saati).
+    Scheduled,
+    LevelUp,
+    AchievementUnlocked,
 }
 
 impl Trigger {
-    pub const ALL: [(Self, &'static str, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str, &'static str); 17] = [
         (Self::Message, "message", "Mesaj gönderildiğinde"),
         (Self::MemberJoin, "member_join", "Üye sunucuya katıldığında"),
         (Self::MemberLeave, "member_leave", "Üye sunucudan ayrıldığında"),
@@ -55,7 +65,36 @@ impl Trigger {
         (Self::ThreadCreated, "thread_created", "Alt başlık açıldığında"),
         (Self::StreamWentLive, "stream_went_live", "Yayın açıldığında"),
         (Self::StreamWentOffline, "stream_went_offline", "Yayın kapandığında"),
+        (Self::ButtonPress, "button_press", "Otomasyon düğmesine basıldığında"),
+        (Self::MessageEdited, "message_edited", "Mesaj düzenlendiğinde"),
+        (Self::MessageDeleted, "message_deleted", "Mesaj silindiğinde"),
+        (Self::VoiceJoin, "voice_join", "Üye ses kanalına girdiğinde"),
+        (Self::VoiceLeave, "voice_leave", "Üye ses kanalından çıktığında"),
+        (Self::Scheduled, "scheduled", "Belirli saatte (zamanlı)"),
+        (Self::LevelUp, "level_up", "Üye seviye atladığında"),
+        (Self::AchievementUnlocked, "achievement_unlocked", "Üye başarım açtığında"),
     ];
+
+    /// Metin koşulunun (anahtar kelime) baktığı içerik bu tetikleyicide var mı?
+    /// Seviye atlamada içerik yeni seviye, başarımda başarım adı, düğmede düğme yazısıdır.
+    pub fn has_text(self) -> bool {
+        matches!(self, Self::Message | Self::MessageEdited | Self::MessageDeleted | Self::ButtonPress | Self::LevelUp | Self::AchievementUnlocked)
+    }
+
+    /// Mesaj gönderilecekse hedef kanal seçilmesi gereken (olayın kanalı olmayan) tetikleyiciler.
+    pub fn channelless(self) -> bool {
+        matches!(
+            self,
+            Self::MemberJoin
+                | Self::MemberLeave
+                | Self::RoleAdded
+                | Self::RoleRemoved
+                | Self::StreamWentLive
+                | Self::StreamWentOffline
+                | Self::Scheduled
+                | Self::AchievementUnlocked
+        )
+    }
 
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.iter().find(|(_, c, _)| *c == code).map(|(t, _, _)| *t)
@@ -111,7 +150,164 @@ pub struct Automation {
     pub webhook_payload: Option<String>,
     /// `127.0.0.1` ve `localhost` adreslerine istek atılmasına açıkça izin verilsin mi?
     pub allow_localhost: bool,
+
+    // --- Otomasyon 2.0 (G8): ek koşullar
+    /// Koşullar "ve" yerine "veya" ile birleşir (en az biri yeterli).
+    pub any: bool,
+    pub keyword_mode: KeywordMode,
+    pub attachment: Option<Attach>,
+    /// `Some(true)`: yalnız cevap mesajları, `Some(false)`: cevap olmayanlar.
+    pub is_reply: Option<bool>,
+    /// Tepki sayısı koşulu (tepki tetikleyicisi): `reaction_cmp` + `reaction_count`.
+    pub reaction_cmp: Option<Cmp>,
+    pub reaction_count: u32,
+    /// Üyede bu rollerin hepsi olmalı / hiçbiri olmamalı.
+    pub roles_all: Vec<u64>,
+    pub roles_none: Vec<u64>,
+    /// Yalnız bu üyeler (boşsa herkes).
+    pub users: Vec<u64>,
+    /// Olay bu kategorideki bir kanalda olmalı.
+    pub category: Option<u64>,
+    pub min_account_days: Option<u32>,
+    pub min_member_days: Option<u32>,
+    /// Zamanlı tetikleyici: "SS:DD" (Türkiye saati) ve günler (1 = Pazartesi … 7 = Pazar; boşsa her gün).
+    pub schedule_time: Option<String>,
+    pub schedule_days: Vec<u8>,
+
+    // --- Otomasyon 2.0 (G8): ek eylemler
+    /// Gönderilen mesaja düğme ekler; basılınca "Otomasyon düğmesine basıldığında" kuralları çalışır.
+    pub button_label: Option<String>,
+    pub reply: Option<String>,
+    /// Düğme tetikleyicisinde yalnız tıklayana görünen cevap.
+    pub ephemeral: Option<String>,
+    /// XP / para ver (eksi: al).
+    pub xp: i64,
+    pub money: i64,
+    pub pin: bool,
+    /// Tetikleyen mesajı alıntı embed'iyle bu kanala kopyalar.
+    pub copy_to: Option<u64>,
+    /// Tepki tetikleyicisinde eklenen tepkiyi kaldırır.
+    pub remove_reaction: bool,
+    /// Üyeyi bu alt başlığa ekler.
+    pub thread_add: Option<u64>,
+    pub nick_add: Option<String>,
+    pub nick_remove: Option<String>,
+    /// Üyeyi bu kadar dakika susturur (en fazla 28 gün).
+    pub timeout_minutes: u32,
+    /// Eylemler bu kadar dakika sonra yapılır (en fazla 24 saat).
+    pub delay_minutes: u32,
 }
+
+/// Metin koşulunun karşılaştırma biçimi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeywordMode {
+    #[default]
+    Contains,
+    Exact,
+    NotContains,
+    StartsWith,
+}
+
+impl KeywordMode {
+    pub const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Contains, "contains", "içersin"),
+        (Self::Exact, "exact", "tam olarak şu olsun"),
+        (Self::NotContains, "not_contains", "içermesin"),
+        (Self::StartsWith, "starts_with", "şununla başlasın"),
+    ];
+
+    pub fn test(self, content: &str, keyword: &str) -> bool {
+        let (content, keyword) = (fold(content.trim()), fold(keyword.trim()));
+        match self {
+            Self::Contains => content.contains(&keyword),
+            Self::Exact => content == keyword,
+            Self::NotContains => !content.contains(&keyword),
+            Self::StartsWith => content.starts_with(&keyword),
+        }
+    }
+}
+
+/// Mesaj eki koşulu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attach {
+    /// Herhangi bir ek.
+    Any,
+    Image,
+    Video,
+    Audio,
+    /// Eksiz, yalnız metin.
+    Text,
+}
+
+impl Attach {
+    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::Any, "any", "Herhangi bir ek"),
+        (Self::Image, "image", "Resim"),
+        (Self::Video, "video", "Video"),
+        (Self::Audio, "audio", "Ses"),
+        (Self::Text, "text", "Eksiz (yalnız metin)"),
+    ];
+
+    fn test(self, bits: u8) -> bool {
+        match self {
+            Self::Any => bits != 0,
+            Self::Image => bits & ATT_IMAGE != 0,
+            Self::Video => bits & ATT_VIDEO != 0,
+            Self::Audio => bits & ATT_AUDIO != 0,
+            Self::Text => bits == 0,
+        }
+    }
+}
+
+pub const ATT_IMAGE: u8 = 1;
+pub const ATT_VIDEO: u8 = 2;
+pub const ATT_AUDIO: u8 = 4;
+pub const ATT_OTHER: u8 = 8;
+
+/// Mesaj eklerinin türleri (bit maskesi).
+pub fn attachment_bits(attachments: &[serenity::Attachment]) -> u8 {
+    attachments.iter().fold(0, |bits, a| {
+        let kind = a.content_type.as_deref().unwrap_or_default();
+        bits | if kind.starts_with("image/") {
+            ATT_IMAGE
+        } else if kind.starts_with("video/") {
+            ATT_VIDEO
+        } else if kind.starts_with("audio/") {
+            ATT_AUDIO
+        } else {
+            ATT_OTHER
+        }
+    })
+}
+
+/// Sayı karşılaştırması.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cmp {
+    Eq,
+    Gt,
+    Lt,
+}
+
+impl Cmp {
+    pub const ALL: [(Self, &'static str, &'static str); 3] = [(Self::Eq, "eq", "="), (Self::Gt, "gt", ">"), (Self::Lt, "lt", "<")];
+
+    pub fn test(self, value: u32, wanted: u32) -> bool {
+        match self {
+            Self::Eq => value == wanted,
+            Self::Gt => value > wanted,
+            Self::Lt => value < wanted,
+        }
+    }
+}
+
+/// Eylemlerin en uzun bekleme süresi (dakika).
+pub const MAX_DELAY_MINUTES: u32 = 24 * 60;
+/// Discord'un en uzun susturma süresi (dakika).
+pub const MAX_TIMEOUT_MINUTES: u32 = 28 * 24 * 60;
+pub const BUTTON_PREFIX: &str = "auto:";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,6 +327,12 @@ pub struct DryRunInput {
     pub viewers: Option<u64>,
     pub guild_name: Option<String>,
     pub probe_webhook: bool,
+    pub attachments: u8,
+    pub is_reply: bool,
+    pub reactions: Option<u32>,
+    pub category_id: Option<u64>,
+    pub account_days: Option<u64>,
+    pub member_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +378,65 @@ pub struct DryRunReport {
 }
 
 impl Automation {
+    /// G8 eylemlerinin özeti: (tür, ad, hedef, önizleme). Simülatör ve liste özeti kullanır.
+    pub fn extra_actions(&self) -> Vec<(&'static str, &'static str, String, String)> {
+        let mut out = Vec::new();
+        let signed = |n: i64| if n > 0 { format!("+{n}") } else { n.to_string() };
+        if self.delay_minutes > 0 {
+            out.push(("wait", "Bekle", String::new(), format!("Eylemler {} dakika sonra yapılır.", self.delay_minutes)));
+        }
+        if let Some(label) = self.button_label.as_deref() {
+            out.push(("button", "Düğme ekle", "Gönderilen mesaj".to_owned(), format!("[{label}]")));
+        }
+        if let Some(text) = self.reply.as_deref() {
+            out.push(("reply", "Cevap ver", "Tetikleyen mesaj".to_owned(), text.to_owned()));
+        }
+        if let Some(text) = self.ephemeral.as_deref() {
+            out.push(("ephemeral", "Yalnız tıklayana cevap", "Düğmeye basan".to_owned(), text.to_owned()));
+        }
+        if self.xp != 0 {
+            out.push(("xp", "XP", "Üye".to_owned(), format!("{} XP", signed(self.xp))));
+        }
+        if self.money != 0 {
+            out.push(("money", "Para", "Üye".to_owned(), signed(self.money)));
+        }
+        if self.pin {
+            out.push(("pin", "Sabitle", "Tetikleyen mesaj".to_owned(), "Mesaj sabitlenir.".to_owned()));
+        }
+        if let Some(channel) = self.copy_to {
+            out.push(("copy", "Kopyala", format!("<#{channel}>"), "Mesaj alıntı olarak kopyalanır.".to_owned()));
+        }
+        if self.remove_reaction {
+            out.push(("unreact", "Tepkiyi kaldır", "Tepki".to_owned(), "Eklenen tepki kaldırılır.".to_owned()));
+        }
+        if let Some(thread) = self.thread_add {
+            out.push(("thread_add", "Alt başlığa ekle", format!("<#{thread}>"), "Üye alt başlığa eklenir.".to_owned()));
+        }
+        if let Some(prefix) = self.nick_add.as_deref() {
+            out.push(("nick", "Takma ad öneki", "Üye".to_owned(), format!("{prefix}{{isim}}")));
+        }
+        if let Some(prefix) = self.nick_remove.as_deref() {
+            out.push(("nick", "Öneki kaldır", "Üye".to_owned(), format!("\"{prefix}\" kaldırılır.")));
+        }
+        if self.timeout_minutes > 0 {
+            out.push(("timeout", "Sustur", "Üye".to_owned(), format!("{} dakika", self.timeout_minutes)));
+        }
+        out
+    }
+
+    /// En az bir eylemi var mı?
+    pub fn has_action(&self) -> bool {
+        self.message.is_some()
+            || self.dm.is_some()
+            || !self.add_roles.is_empty()
+            || !self.remove_roles.is_empty()
+            || self.react.is_some()
+            || self.delete_message
+            || self.thread_name.is_some()
+            || self.webhook_url.is_some()
+            || self.extra_actions().iter().any(|(kind, ..)| *kind != "wait" && *kind != "button")
+    }
+
     pub async fn evaluate_dry_run(&self, input: &DryRunInput, client: Option<&reqwest::Client>) -> DryRunReport {
         let mut conditions = Vec::new();
 
@@ -206,106 +467,43 @@ impl Automation {
             },
         });
 
-        // 3. Kanal Koşulu
-        if let Some(wanted_channel) = self.channel {
-            let passed = input.channel_id == Some(wanted_channel);
-            conditions.push(ConditionCheck {
-                name: "Kanal Koşulu".to_owned(),
-                passed,
-                reason: if passed {
-                    format!("Hedef kanal eşleşti (<#{wanted_channel}>).")
-                } else {
-                    format!(
-                        "Kanal uyuşmuyor: beklenen <#{wanted_channel}>, gelen {}",
-                        input.channel_id.map(|id| format!("<#{id}>")).unwrap_or_else(|| "yok".to_owned())
-                    )
-                },
-            });
-        } else {
-            conditions.push(ConditionCheck {
-                name: "Kanal Koşulu".to_owned(),
-                passed: true,
-                reason: "Kanal filtresi yok (tüm kanallar geçerli).".to_owned(),
-            });
+        // 3. Kural koşulları (gerçek çalışmayla aynı liste: `checks`)
+        let member_roles: Vec<RoleId> = input.member_roles.iter().filter(|r| **r != 0).map(|r| RoleId::new(*r)).collect();
+        let emoji_key = input.emoji.as_deref().and_then(crate::reaction_roles::emoji_key);
+        let facts = Facts {
+            trigger: input.trigger,
+            channel: input.channel_id,
+            content: input.content.as_deref().unwrap_or_default(),
+            role: input.role_id,
+            emoji: emoji_key.as_deref(),
+            member_roles: &member_roles,
+            streamer: input.streamer.as_deref(),
+            platform: input.platform.as_deref(),
+            attachments: input.attachments,
+            is_reply: input.is_reply,
+            reactions: input.reactions,
+            user: input.user_id,
+            category: input.category_id,
+            // Simülasyonda hesap / üyelik süresi verilmezse koşul sağlanmış sayılır.
+            account_days: Some(input.account_days.unwrap_or(u64::MAX)),
+            member_days: Some(input.member_days.unwrap_or(u64::MAX)),
+        };
+        let checks = checks(self, &facts);
+        if checks.is_empty() {
+            conditions.push(ConditionCheck { name: "Koşullar".to_owned(), passed: true, reason: "Ek koşul yok: her olayda çalışır.".to_owned() });
+        }
+        for (name, passed) in &checks {
+            let reason = if *passed { "Koşul sağlandı." } else { "Koşul sağlanmadı." };
+            conditions.push(ConditionCheck { name: (*name).to_owned(), passed: *passed, reason: reason.to_owned() });
         }
 
-        // 4. Rol Koşulu
-        if let Some(wanted_role) = self.role {
-            let passed = match self.trigger {
-                Trigger::RoleAdded | Trigger::RoleRemoved => input.role_id == Some(wanted_role),
-                _ => input.member_roles.contains(&wanted_role) || input.role_id == Some(wanted_role),
+        let base_ok = conditions.iter().take(2).all(|c| c.passed);
+        let matched = base_ok
+            && if self.any {
+                checks.is_empty() || checks.iter().any(|(_, ok)| *ok)
+            } else {
+                checks.iter().all(|(_, ok)| *ok)
             };
-            conditions.push(ConditionCheck {
-                name: "Rol Koşulu".to_owned(),
-                passed,
-                reason: if passed {
-                    format!("Rol koşulu sağlandı (<@&{wanted_role}>).")
-                } else {
-                    format!("Rol koşulu sağlanamadı: beklenen <@&{wanted_role}> üyede/olayda bulunamadı.")
-                },
-            });
-        } else {
-            conditions.push(ConditionCheck {
-                name: "Rol Koşulu".to_owned(),
-                passed: true,
-                reason: "Rol filtresi yok.".to_owned(),
-            });
-        }
-
-        // 5. Mesaj / Anahtar Kelime Koşulu
-        if let Some(ref keyword) = self.keyword {
-            let content_str = input.content.as_deref().unwrap_or_default();
-            let passed = fold(content_str).contains(&fold(keyword));
-            conditions.push(ConditionCheck {
-                name: "Anahtar Kelime".to_owned(),
-                passed,
-                reason: if passed {
-                    format!("İçerikte \"{keyword}\" anahtar kelimesi bulundu.")
-                } else {
-                    format!("İçerik \"{keyword}\" anahtar kelimesini içermiyor.")
-                },
-            });
-        }
-
-        // 6. Tepki Emojisi Koşulu
-        if let Some(ref emoji) = self.emoji {
-            let wanted = crate::reaction_roles::emoji_key(emoji);
-            let input_key = input.emoji.as_deref().and_then(crate::reaction_roles::emoji_key);
-            let passed = wanted.is_some() && wanted == input_key;
-            conditions.push(ConditionCheck {
-                name: "Tepki Emojisi".to_owned(),
-                passed,
-                reason: if passed {
-                    format!("Tepki emojisi eşleşti: {emoji}")
-                } else {
-                    format!("Tepki emojisi uyuşmuyor: beklenen {emoji}, gelen {}", input.emoji.as_deref().unwrap_or("yok"))
-                },
-            });
-        }
-
-        // 7. Yayıncı veya Platform Koşulu
-        if let Some(ref wanted_streamer) = self.streamer {
-            let ws = fold(wanted_streamer.trim());
-            let streamer_match = input.streamer.as_deref().map(|s| fold(s) == ws).unwrap_or(false);
-            let platform_match = input.platform.as_deref().map(|p| fold(p) == ws).unwrap_or(false);
-            let passed = streamer_match || platform_match;
-            conditions.push(ConditionCheck {
-                name: "Yayıncı / Platform".to_owned(),
-                passed,
-                reason: if passed {
-                    format!("Yayıncı veya platform filtresi eşleşti: \"{wanted_streamer}\".")
-                } else {
-                    format!(
-                        "Yayın filtresi uyuşmuyor: beklenen \"{}\", gelen yayıncı: \"{}\", platform: \"{}\".",
-                        wanted_streamer,
-                        input.streamer.as_deref().unwrap_or("yok"),
-                        input.platform.as_deref().unwrap_or("yok")
-                    )
-                },
-            });
-        }
-
-        let matched = conditions.iter().all(|c| c.passed);
 
         // Şablon Çözümleme (Render)
         let guild = input.guild_name.as_deref().unwrap_or("Örnek Sunucu");
@@ -401,6 +599,9 @@ impl Automation {
                 target: "Tetikleyen Mesaj".to_owned(),
                 preview: "Tetikleyen mesaj sohbet kanalından silinir.".to_owned(),
             });
+        }
+        for (kind, label, target, preview) in self.extra_actions() {
+            planned_actions.push(PlannedAction { kind: kind.to_owned(), action_type: label.to_owned(), target, preview: fill_text(&preview) });
         }
 
         // Webhook Kontrolü ve Probe
@@ -551,6 +752,16 @@ pub struct Facts<'a> {
     pub member_roles: &'a [RoleId],
     pub streamer: Option<&'a str>,
     pub platform: Option<&'a str>,
+    /// Ek türleri, bkz. `attachment_bits`.
+    pub attachments: u8,
+    pub is_reply: bool,
+    /// Tepki tetikleyicisinde o emojinin sayısı (biliniyorsa).
+    pub reactions: Option<u32>,
+    // Aşağıdakileri `run_with_target` doldurur.
+    pub user: Option<u64>,
+    pub category: Option<u64>,
+    pub account_days: Option<u64>,
+    pub member_days: Option<u64>,
 }
 
 /// Büyük/küçük harf ve Türkçe noktalı-noktasız i farkını yok sayan karşılaştırma biçimi:
@@ -568,38 +779,88 @@ pub fn matches(automation: &Automation, facts: &Facts<'_>) -> bool {
     if !automation.enabled || automation.trigger != facts.trigger {
         return false;
     }
-    if automation.channel.is_some() && automation.channel != facts.channel {
-        return false;
+    let checks = checks(automation, facts);
+    if automation.any {
+        checks.is_empty() || checks.iter().any(|(_, ok)| *ok)
+    } else {
+        checks.iter().all(|(_, ok)| *ok)
     }
-    let role_ok = match (automation.role, facts.trigger) {
-        (None, _) => true,
-        (Some(role), Trigger::RoleAdded | Trigger::RoleRemoved) => facts.role == Some(role),
-        (Some(role), _) => facts.member_roles.iter().any(|r| r.get() == role),
-    };
-    if !role_ok {
-        return false;
+}
+
+/// Kuralda dolu olan koşullar ve olayın her birini sağlayıp sağlamadığı (boş koşul listede yer almaz).
+pub fn checks(a: &Automation, f: &Facts<'_>) -> Vec<(&'static str, bool)> {
+    let mut out = Vec::new();
+    let has = |list: &[u64], id: u64| list.contains(&id);
+    let member_roles: Vec<u64> = f.member_roles.iter().map(|r| r.get()).collect();
+    if let Some(channel) = a.channel {
+        out.push(("Kanal", f.channel == Some(channel)));
     }
-    match facts.trigger {
-        Trigger::Message => automation
-            .keyword
-            .as_deref()
-            .is_none_or(|keyword| fold(facts.content).contains(&fold(keyword))),
-        Trigger::Reaction => {
-            let wanted = automation.emoji.as_deref().and_then(crate::reaction_roles::emoji_key);
-            automation.emoji.is_none() || (wanted.is_some() && wanted.as_deref() == facts.emoji)
+    if let Some(role) = a.role {
+        let ok = match f.trigger {
+            Trigger::RoleAdded | Trigger::RoleRemoved => f.role == Some(role),
+            _ => has(&member_roles, role),
+        };
+        out.push(("Rol", ok));
+    }
+    if let Some(keyword) = a.keyword.as_deref().filter(|k| !k.trim().is_empty() && f.trigger.has_text()) {
+        out.push(("Metin", a.keyword_mode.test(f.content, keyword)));
+    }
+    if f.trigger == Trigger::Reaction {
+        if let Some(emoji) = a.emoji.as_deref() {
+            let wanted = crate::reaction_roles::emoji_key(emoji);
+            out.push(("Tepki emojisi", wanted.is_some() && wanted.as_deref() == f.emoji));
         }
-        Trigger::StreamWentLive | Trigger::StreamWentOffline => {
-            if let Some(wanted) = automation.streamer.as_deref().filter(|s| !s.trim().is_empty()) {
-                let ws = fold(wanted.trim());
-                let streamer_match = facts.streamer.map(|s| fold(s) == ws).unwrap_or(false);
-                let platform_match = facts.platform.map(|p| fold(p) == ws).unwrap_or(false);
-                streamer_match || platform_match
-            } else {
-                true
-            }
+        if let Some(cmp) = a.reaction_cmp {
+            out.push(("Tepki sayısı", f.reactions.is_some_and(|n| cmp.test(n, a.reaction_count))));
         }
-        _ => true,
     }
+    if matches!(f.trigger, Trigger::StreamWentLive | Trigger::StreamWentOffline) {
+        if let Some(wanted) = a.streamer.as_deref().filter(|s| !s.trim().is_empty()) {
+            let ws = fold(wanted.trim());
+            let ok = f.streamer.is_some_and(|s| fold(s) == ws) || f.platform.is_some_and(|p| fold(p) == ws);
+            out.push(("Yayıncı / Platform", ok));
+        }
+    }
+    if let Some(kind) = a.attachment {
+        out.push(("Ek türü", kind.test(f.attachments)));
+    }
+    if let Some(reply) = a.is_reply {
+        out.push(("Cevap", f.is_reply == reply));
+    }
+    if !a.roles_all.is_empty() {
+        out.push(("Rollerin hepsi", a.roles_all.iter().all(|r| has(&member_roles, *r))));
+    }
+    if !a.roles_none.is_empty() {
+        out.push(("Rollerin hiçbiri", !a.roles_none.iter().any(|r| has(&member_roles, *r))));
+    }
+    if !a.users.is_empty() {
+        out.push(("Belirli üyeler", f.user.is_some_and(|u| a.users.contains(&u))));
+    }
+    if let Some(category) = a.category {
+        out.push(("Kategori", f.category == Some(category)));
+    }
+    if let Some(days) = a.min_account_days {
+        out.push(("Hesap yaşı", f.account_days.is_some_and(|d| d >= u64::from(days))));
+    }
+    if let Some(days) = a.min_member_days {
+        out.push(("Sunucudaki süre", f.member_days.is_some_and(|d| d >= u64::from(days))));
+    }
+    out
+}
+
+/// "SS:DD" → (saat, dakika).
+pub fn parse_time(raw: &str) -> Option<(u32, u32)> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let (h, m) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some((h, m))
+}
+
+/// Zamanlı kural bu dakikada çalışmalı mı? `weekday`: 1 = Pazartesi … 7 = Pazar.
+pub fn due(automation: &Automation, weekday: u8, hour: u32, minute: u32) -> bool {
+    automation.enabled
+        && automation.trigger == Trigger::Scheduled
+        && automation.schedule_time.as_deref().and_then(parse_time) == Some((hour, minute))
+        && (automation.schedule_days.is_empty() || automation.schedule_days.contains(&weekday))
 }
 
 /// Şablon: `{kullanıcı}` (etiket), `{isim}`, `{sunucu}`, `{kanal}`, `{rol}`, `{mesaj}`, `{yayinci}`, `{baslik}`.
@@ -811,6 +1072,7 @@ pub async fn run_stream(
         member_roles: &[],
         streamer: Some(stream_ctx.streamer),
         platform: Some(stream_ctx.platform),
+        ..Facts::default()
     };
 
     let guild_name = cache.guild(stream_ctx.guild_id).map(|g| g.name.clone()).unwrap_or_default();
@@ -876,8 +1138,18 @@ pub struct Event<'a> {
     pub guild_id: GuildId,
     pub user: &'a User,
     pub facts: Facts<'a>,
-    /// Tetikleyen mesaj (mesaj tetikleyicisinde); tepki ekleme, silme ve alt başlık bunu gerektirir.
+    /// Tetikleyen mesaj (mesaj ve tepki tetikleyicilerinde); tepki ekleme, silme ve alt başlık bunu gerektirir.
     pub message: Option<&'a Message>,
+    /// Düğme tetikleyicisinde basılan düğme (yalnız tıklayana cevap için).
+    pub interaction: Option<&'a serenity::ComponentInteraction>,
+    /// Tepki tetikleyicisinde eklenen tepki (kaldırmak için).
+    pub reaction: Option<&'a serenity::Reaction>,
+}
+
+impl<'a> Event<'a> {
+    pub fn new(guild_id: GuildId, user: &'a User, facts: Facts<'a>) -> Self {
+        Self { guild_id, user, facts, message: None, interaction: None, reaction: None }
+    }
 }
 
 /// Olaya uyan otomasyonları çalıştırır.
@@ -886,7 +1158,7 @@ pub async fn run(ctx: &serenity::Context, data: &Data, event: Event<'_>) {
 }
 
 /// `target`: kuralda kanal seçilmemişse mesajın gideceği kanal (alt başlıkta: alt başlığın kendisi).
-pub async fn run_with_target(ctx: &serenity::Context, data: &Data, event: Event<'_>, target: Option<ChannelId>) {
+pub async fn run_with_target(ctx: &serenity::Context, data: &Data, mut event: Event<'_>, target: Option<ChannelId>) {
     if event.user.bot {
         return;
     }
@@ -897,12 +1169,51 @@ pub async fn run_with_target(ctx: &serenity::Context, data: &Data, event: Event<
             return;
         }
     };
+    if !settings.automations.iter().any(|a| a.enabled && a.trigger == event.facts.trigger) {
+        return;
+    }
+    fill_member_facts(ctx, &mut event);
+    let mut delayed: Vec<&Automation> = Vec::new();
     for automation in settings.automations.iter().filter(|a| matches(a, &event.facts)) {
         if !claim_run(event.guild_id, event.user.id) {
             debug!(guild = %event.guild_id, user = %event.user.id, "Otomasyon sınırı aşıldı, atlandı");
             return;
         }
+        if automation.delay_minutes > 0 {
+            delayed.push(automation);
+        } else {
+            execute(ctx, data, &event, automation, target).await;
+        }
+    }
+    // shortcut: bekleyen eylemler bellekte durur, bot yeniden başlarsa kaybolur; kalıcı kuyruk G10.1 zamanlayıcısıyla.
+    delayed.sort_by_key(|a| a.delay_minutes);
+    let started = Instant::now();
+    for automation in delayed {
+        let wait = Duration::from_secs(u64::from(automation.delay_minutes.min(MAX_DELAY_MINUTES)) * 60);
+        tokio::time::sleep(wait.saturating_sub(started.elapsed())).await;
         execute(ctx, data, &event, automation, target).await;
+    }
+}
+
+/// Üyeye bağlı koşul bilgileri (hesap yaşı, sunucudaki süre, kategori).
+fn fill_member_facts(ctx: &serenity::Context, event: &mut Event<'_>) {
+    let now = chrono::Utc::now().timestamp();
+    let days = |at: i64| u64::try_from((now - at) / 86_400).unwrap_or(0);
+    event.facts.user = Some(event.user.id.get());
+    event.facts.account_days = Some(days(event.user.id.created_at().unix_timestamp()));
+    if let Some(guild) = ctx.cache.guild(event.guild_id) {
+        event.facts.member_days = guild.members.get(&event.user.id).and_then(|m| m.joined_at).map(|at| days(at.unix_timestamp()));
+        let parent_of = |id: ChannelId| {
+            guild.channels.get(&id).and_then(|ch| ch.parent_id).or_else(|| guild.threads.iter().find(|t| t.id == id).and_then(|t| t.parent_id))
+        };
+        event.facts.category = event.facts.channel.and_then(|c| {
+            let mut id = parent_of(ChannelId::new(c))?;
+            // Alt başlığın üstü bir kanaldır; kategori onun da üstüdür.
+            if guild.channels.get(&id).is_some_and(|ch| ch.kind != serenity::ChannelType::Category) {
+                id = parent_of(id)?;
+            }
+            Some(id.get())
+        });
     }
 }
 
@@ -924,7 +1235,10 @@ async fn execute(
         if let Some(channel) = automation.message_channel.or(target.map(ChannelId::get)).or(event.facts.channel).filter(|c| *c != 0) {
             // Üye her zaman etiketlenebilir; rol etiketleri yalnızca kural izin veriyorsa bildirim gönderir.
             let mentions = CreateAllowedMentions::new().users(vec![event.user.id]).all_roles(automation.ping_roles);
-            let message = CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await).allowed_mentions(mentions);
+            let mut message = CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await).allowed_mentions(mentions);
+            if let Some(button) = automation.button_label.as_deref().map(button) {
+                message = message.components(vec![serenity::CreateActionRow::Buttons(vec![button])]);
+            }
             if let Err(e) = ChannelId::new(channel).send_message(&ctx.http, message).await {
                 failed("mesaj", e);
             }
@@ -935,6 +1249,7 @@ async fn execute(
             failed("özel mesaj", e);
         }
     }
+    member_actions(ctx, data, event, automation).await;
     for (list, add) in [(&automation.add_roles, true), (&automation.remove_roles, false)] {
         for role_id in list.iter().filter(|id| **id != 0).map(|id| RoleId::new(*id)) {
             let role = ctx.cache.guild(event.guild_id).and_then(|g| g.roles.get(&role_id).cloned());
@@ -977,11 +1292,207 @@ async fn execute(
             failed("alt başlık", e);
         }
     }
+    if automation.pin {
+        if let Err(e) = message.pin(&ctx.http).await {
+            failed("sabitleme", e);
+        }
+    }
+    if let Some(template) = automation.reply.as_deref().filter(|m| !m.trim().is_empty()) {
+        let text = crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await;
+        let mentions = CreateAllowedMentions::new().users(vec![event.user.id]).all_roles(automation.ping_roles);
+        if let Err(e) = message.channel_id.send_message(&ctx.http, CreateMessage::new().content(text).reference_message(message).allowed_mentions(mentions)).await {
+            failed("cevap", e);
+        }
+    }
+    if let Some(channel) = automation.copy_to.filter(|c| *c != 0) {
+        if let Err(e) = ChannelId::new(channel).send_message(&ctx.http, CreateMessage::new().embed(quote(message))).await {
+            failed("kopyalama", e);
+        }
+    }
     if automation.delete_message {
         if let Err(e) = message.delete(&ctx.http).await {
             failed("mesaj silme", e);
         }
     }
+}
+
+/// Tepki tetikleyicisi için tepki eklenen mesaj (içerik, güncel tepki sayısı). Yalnız sunucuda açık bir tepki
+/// otomasyonu varsa Discord'dan çekilir (önbellekteki tepki sayıları güncel değildir).
+pub async fn reaction_message(ctx: &serenity::Context, data: &Data, guild_id: GuildId, reaction: &serenity::Reaction) -> Option<Message> {
+    let settings: Arc<AutomationSettings> = data.settings.get(&data.db, guild_id).await.ok()?;
+    if !settings.automations.iter().any(|a| a.enabled && a.trigger == Trigger::Reaction) {
+        return None;
+    }
+    ctx.http.get_message(reaction.channel_id, reaction.message_id).await.ok()
+}
+
+/// Otomasyon düğmesine basıldı: önce etkileşim onaylanır (Discord 3 sn bekler), sonra kurallar çalışır.
+pub async fn on_button(ctx: &serenity::Context, data: &Data, component: &serenity::ComponentInteraction) {
+    if let Err(e) = component.create_response(&ctx.http, serenity::CreateInteractionResponse::Acknowledge).await {
+        debug!(error = %e, "Otomasyon düğmesi onaylanamadı");
+        return;
+    }
+    let Some(guild_id) = component.guild_id else { return };
+    let label = component.data.custom_id.strip_prefix(BUTTON_PREFIX).unwrap_or_default();
+    let roles = component.member.as_ref().map_or(&[][..], |m| m.roles.as_slice());
+    let facts = Facts { trigger: Trigger::ButtonPress, channel: Some(component.channel_id.get()), content: label, member_roles: roles, ..Facts::default() };
+    let event = Event { message: Some(&component.message), interaction: Some(component), ..Event::new(guild_id, &component.user, facts) };
+    run(ctx, data, event).await;
+}
+
+/// Ses kanalına giriş / çıkış (kanal değişimi ikisini birden tetikler).
+pub async fn on_voice(ctx: &serenity::Context, data: &Data, old: Option<&serenity::VoiceState>, new: &serenity::VoiceState) {
+    let (Some(guild_id), Some(member)) = (new.guild_id, new.member.as_ref()) else { return };
+    let (before, after) = (old.and_then(|o| o.channel_id), new.channel_id);
+    if before == after {
+        return;
+    }
+    for (trigger, channel) in [(Trigger::VoiceLeave, before), (Trigger::VoiceJoin, after)] {
+        let Some(channel) = channel else { continue };
+        let facts = Facts { trigger, channel: Some(channel.get()), member_roles: &member.roles, ..Facts::default() };
+        run(ctx, data, Event::new(guild_id, &member.user, facts)).await;
+    }
+}
+
+/// Zamanlı otomasyonlar: 20 sn'de bir bakılır; aynı dakikada iki kez çalışmasın diye Redis kilidi tutulur.
+pub fn spawn_scheduler(ctx: serenity::Context, db: PgPool, redis: redis::aio::ConnectionManager, settings: crate::settings::PluginSettings, http_client: reqwest::Client) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            crate::supervise::round("zamanlı otomasyonlar", Duration::from_secs(120), scheduled_round(&ctx, &db, &redis, &settings, &http_client)).await;
+        }
+    });
+}
+
+async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, settings: &crate::settings::PluginSettings, http_client: &reqwest::Client) {
+    use chrono::{Datelike, Timelike};
+    // Türkiye saati (UTC+3, yaz saati yok).
+    let now = chrono::Utc::now() + chrono::Duration::hours(3);
+    let weekday = u8::try_from(now.weekday().number_from_monday()).unwrap_or(1);
+    for guild_id in ctx.cache.guilds() {
+        let Ok(rules) = settings.get::<AutomationSettings>(db, guild_id).await else { continue };
+        for automation in rules.automations.iter().filter(|a| due(a, weekday, now.hour(), now.minute())) {
+            let lock = format!("auto:zaman:{guild_id}:{}:{}", automation.id, now.format("%Y%m%d%H%M"));
+            let mut conn = redis.clone();
+            let first: Option<String> = redis::cmd("SET").arg(lock).arg(1).arg("NX").arg("EX").arg(180).query_async(&mut conn).await.unwrap_or(None);
+            if first.is_some() {
+                run_scheduled(ctx, redis, http_client, guild_id, automation).await;
+            }
+        }
+    }
+}
+
+/// Zamanlı kuralda üye yoktur: yalnız kanal mesajı (düğmesiyle) ve webhook yapılır.
+async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, http_client: &reqwest::Client, guild_id: GuildId, automation: &Automation) {
+    let me = User::from(ctx.cache.current_user().clone());
+    let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    let vars = vars(&me, &guild, automation.message_channel, None, "");
+    if let (Some(template), Some(channel)) = (automation.message.as_deref().filter(|m| !m.trim().is_empty()), automation.message_channel.filter(|c| *c != 0)) {
+        let content = crate::script::run(redis, guild_id, template, &vars, &[]).await;
+        let mut message = CreateMessage::new().content(content).allowed_mentions(CreateAllowedMentions::new().all_roles(automation.ping_roles));
+        if let Some(button) = automation.button_label.as_deref().map(button) {
+            message = message.components(vec![serenity::CreateActionRow::Buttons(vec![button])]);
+        }
+        if let Err(e) = ChannelId::new(channel).send_message(&ctx.http, message).await {
+            debug!(guild = %guild_id, automation = automation.id, error = %e, "Zamanlı otomasyon mesajı gönderilemedi");
+        }
+    }
+    if automation.webhook_url.is_some() {
+        let payload = serde_json::json!({ "event": automation.trigger.label(), "trigger": automation.trigger, "guild_id": guild_id.get() });
+        send_webhook(http_client, automation, &payload).await;
+    }
+}
+
+/// Otomasyon düğmesi: `custom_id` düğme yazısından türetilir; aynı yazılı düğmeler aynı kuralları tetikler.
+pub fn button(label: &str) -> serenity::CreateButton {
+    let label: String = label.trim().chars().take(80).collect();
+    serenity::CreateButton::new(format!("{BUTTON_PREFIX}{label}")).label(label).style(serenity::ButtonStyle::Primary)
+}
+
+/// Mesajın alıntı embed'i (kopyalama eylemi).
+fn quote(message: &Message) -> serenity::CreateEmbed {
+    let author = serenity::CreateEmbedAuthor::new(message.author.global_name.clone().unwrap_or_else(|| message.author.name.clone())).icon_url(message.author.face());
+    let mut embed = serenity::CreateEmbed::new()
+        .author(author)
+        .description(message.content.chars().take(4000).collect::<String>())
+        .field("Kaynak", format!("[Mesaja git]({})", message.link()), true)
+        .timestamp(message.timestamp);
+    if let Some(image) = message.attachments.iter().find(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/"))) {
+        embed = embed.image(image.url.clone());
+    }
+    embed
+}
+
+/// Üyeye ve olaya yönelik eylemler (mesaj gerektirmeyen).
+async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>, automation: &Automation) {
+    let (guild_id, user) = (event.guild_id, event.user.id);
+    let quiet = |what: &str, e: &dyn std::fmt::Display| debug!(guild = %guild_id, automation = automation.id, error = %e, "Otomasyon eylemi başarısız: {what}");
+    if let (Some(text), Some(interaction)) = (automation.ephemeral.as_deref().filter(|t| !t.trim().is_empty()), event.interaction) {
+        let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+        let text = render(text, event.user, &guild, event.facts.channel, event.facts.role, event.facts.content);
+        if let Err(e) = interaction.create_followup(&ctx.http, serenity::CreateInteractionResponseFollowup::new().content(text).ephemeral(true)).await {
+            quiet("gizli cevap", &e);
+        }
+    }
+    if let (true, Some(reaction)) = (automation.remove_reaction, event.reaction) {
+        if let Err(e) = reaction.delete(&ctx.http).await {
+            quiet("tepki kaldırma", &e);
+        }
+    }
+    if automation.xp != 0 {
+        if let Err(e) = data.leveling.add_xp(&data.db, &data.redis, guild_id, user, automation.xp).await {
+            quiet("XP", &e);
+        }
+    }
+    if automation.money != 0 {
+        if let Err(e) = crate::economy::add(&data.db, guild_id, user, automation.money).await {
+            quiet("para", &e);
+        }
+    }
+    if let Some(thread) = automation.thread_add.filter(|t| *t != 0) {
+        if let Err(e) = ChannelId::new(thread).add_thread_member(&ctx.http, user).await {
+            quiet("alt başlığa ekleme", &e);
+        }
+    }
+    let current = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&user).and_then(|m| m.nick.clone()));
+    if let Some(nick) = nickname(current.as_deref(), event.user.global_name.as_deref().unwrap_or(&event.user.name), automation.nick_add.as_deref(), automation.nick_remove.as_deref()) {
+        if let Err(e) = guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().nickname(nick).audit_log_reason("Otomasyon")).await {
+            quiet("takma ad", &e);
+        }
+    }
+    if automation.timeout_minutes > 0 {
+        let minutes = i64::from(automation.timeout_minutes.min(MAX_TIMEOUT_MINUTES));
+        let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        if let Ok(until) = serenity::Timestamp::from_unix_timestamp(until.timestamp()) {
+            if let Err(e) = guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().disable_communication_until_datetime(until).audit_log_reason("Otomasyon")).await {
+                quiet("susturma", &e);
+            }
+        }
+    }
+}
+
+/// Önek eklenip / kaldırılınca yeni takma ad; değişiklik yoksa `None`. Boş dize takma adı sıfırlar.
+fn nickname(current: Option<&str>, name: &str, add: Option<&str>, remove: Option<&str>) -> Option<String> {
+    let mut nick = current.unwrap_or(name).to_owned();
+    if let Some(prefix) = remove.filter(|p| !p.is_empty()) {
+        if let Some(rest) = nick.strip_prefix(prefix) {
+            nick = rest.to_owned();
+        }
+    }
+    if let Some(prefix) = add.filter(|p| !p.is_empty()) {
+        if !nick.starts_with(prefix) {
+            nick = format!("{prefix}{nick}");
+        }
+    }
+    let nick: String = nick.chars().take(32).collect();
+    let unchanged = nick == current.unwrap_or(name);
+    if unchanged {
+        return None;
+    }
+    // Önek kaldırılınca geriye yalnız asıl ad kaldıysa takma ad tamamen sıfırlanır.
+    Some(if nick == name { String::new() } else { nick })
 }
 
 #[cfg(test)]
@@ -1023,6 +1534,80 @@ mod tests {
         assert!(matches(&rule(Trigger::Reaction), &reaction));
         assert!(matches(&Automation { emoji: Some("⭐\u{FE0F}".to_owned()), ..rule(Trigger::Reaction) }, &reaction));
         assert!(!matches(&Automation { emoji: Some("🎮".to_owned()), ..rule(Trigger::Reaction) }, &reaction));
+    }
+
+    #[test]
+    fn automation2_conditions() {
+        let roles = [RoleId::new(5), RoleId::new(6)];
+        let facts = Facts {
+            trigger: Trigger::Message,
+            channel: Some(10),
+            content: "gg",
+            member_roles: &roles,
+            attachments: ATT_IMAGE,
+            is_reply: true,
+            user: Some(42),
+            category: Some(9),
+            account_days: Some(30),
+            member_days: Some(2),
+            ..Facts::default()
+        };
+        let base = rule(Trigger::Message);
+        let exact = |mode| Automation { keyword: Some("GG".to_owned()), keyword_mode: mode, ..base.clone() };
+        assert!(matches(&exact(KeywordMode::Exact), &facts));
+        assert!(!matches(&exact(KeywordMode::NotContains), &facts));
+        assert!(!matches(&Automation { keyword: Some("ggwp".to_owned()), keyword_mode: KeywordMode::Exact, ..base.clone() }, &facts));
+        assert!(matches(&Automation { attachment: Some(Attach::Image), ..base.clone() }, &facts));
+        assert!(!matches(&Automation { attachment: Some(Attach::Text), ..base.clone() }, &facts));
+        assert!(!matches(&Automation { is_reply: Some(false), ..base.clone() }, &facts));
+        assert!(matches(&Automation { roles_all: vec![5, 6], ..base.clone() }, &facts));
+        assert!(!matches(&Automation { roles_all: vec![5, 7], ..base.clone() }, &facts));
+        assert!(!matches(&Automation { roles_none: vec![6], ..base.clone() }, &facts));
+        assert!(matches(&Automation { users: vec![42], category: Some(9), ..base.clone() }, &facts));
+        assert!(!matches(&Automation { users: vec![43], ..base.clone() }, &facts));
+        assert!(matches(&Automation { min_account_days: Some(30), ..base.clone() }, &facts));
+        assert!(!matches(&Automation { min_member_days: Some(7), ..base.clone() }, &facts));
+        // "veya": biri yeterli; hiçbiri sağlanmazsa çalışmaz.
+        let either = Automation { any: true, users: vec![43], min_member_days: Some(1), ..base.clone() };
+        assert!(matches(&either, &facts));
+        assert!(!matches(&Automation { min_member_days: Some(7), ..either }, &facts));
+
+        let pins = Facts { trigger: Trigger::Reaction, reactions: Some(5), ..Facts::default() };
+        let vote = Automation { reaction_cmp: Some(Cmp::Gt), reaction_count: 4, ..rule(Trigger::Reaction) };
+        assert!(matches(&vote, &pins));
+        assert!(!matches(&vote, &Facts { reactions: Some(4), ..pins }));
+        assert!(!matches(&vote, &Facts { reactions: None, ..pins }));
+        assert_eq!(attachment_bits(&[]), 0);
+    }
+
+    #[test]
+    fn schedule_and_nickname() {
+        assert_eq!(parse_time("09:05"), Some((9, 5)));
+        assert_eq!(parse_time("24:00"), None);
+        assert_eq!(parse_time("9"), None);
+        let daily = Automation { schedule_time: Some("09:05".to_owned()), ..rule(Trigger::Scheduled) };
+        assert!(due(&daily, 3, 9, 5));
+        assert!(!due(&daily, 3, 9, 6));
+        let weekend = Automation { schedule_days: vec![6, 7], ..daily.clone() };
+        assert!(due(&weekend, 7, 9, 5));
+        assert!(!due(&weekend, 1, 9, 5));
+        assert!(!due(&Automation { enabled: false, ..daily }, 3, 9, 5));
+
+        assert_eq!(nickname(None, "Ali", Some("[VIP] "), None).as_deref(), Some("[VIP] Ali"));
+        assert_eq!(nickname(Some("[VIP] Ali"), "Ali", Some("[VIP] "), None), None);
+        // Önek kaldırılınca takma ad asıl adla aynıysa sıfırlanır.
+        assert_eq!(nickname(Some("[VIP] Ali"), "Ali", None, Some("[VIP] ")).as_deref(), Some(""));
+        assert_eq!(nickname(Some("[VIP] Kral"), "Ali", None, Some("[VIP] ")).as_deref(), Some("Kral"));
+        assert_eq!(nickname(None, "Ali", None, Some("[VIP] ")), None);
+        let long = "x".repeat(40);
+        assert_eq!(nickname(None, &long, Some("[VIP] "), None).map(|n| n.chars().count()), Some(32));
+
+        let actions = Automation { xp: 25, pin: true, delay_minutes: 5, ..rule(Trigger::Message) };
+        assert!(actions.has_action());
+        assert!(!Automation { delay_minutes: 5, button_label: Some("x".to_owned()), ..rule(Trigger::Message) }.has_action());
+        for trigger in [Trigger::ButtonPress, Trigger::LevelUp, Trigger::AchievementUnlocked] {
+            assert!(trigger.has_text());
+        }
     }
 
     #[test]
