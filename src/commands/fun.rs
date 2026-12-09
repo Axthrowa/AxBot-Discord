@@ -42,7 +42,7 @@ fn fresh(guild: u64, kind: &'static str, len: usize, keep: usize) -> usize {
 }
 
 /// Kanal başına tek sohbet oyunu (adam asmaca / bilgi yarışması) — mesajlar karışmasın.
-struct ChannelLock<'a> {
+pub(super) struct ChannelLock<'a> {
     ctx: Context<'a>,
 }
 
@@ -52,7 +52,7 @@ impl Drop for ChannelLock<'_> {
     }
 }
 
-async fn lock_channel(ctx: Context<'_>) -> Result<Option<ChannelLock<'_>>, Error> {
+pub(super) async fn lock_channel(ctx: Context<'_>) -> Result<Option<ChannelLock<'_>>, Error> {
     if !ctx.data().game_channels.insert(ctx.channel_id()) {
         reply_private(ctx, "Bu kanalda zaten bir oyun sürüyor; bitmesini bekle.").await?;
         return Ok(None);
@@ -60,7 +60,7 @@ async fn lock_channel(ctx: Context<'_>) -> Result<Option<ChannelLock<'_>>, Error
     Ok(Some(ChannelLock { ctx }))
 }
 
-async fn reject(ctx: Context<'_>, press: &ComponentInteraction, text: &str) -> Result<(), Error> {
+pub(super) async fn reject(ctx: Context<'_>, press: &ComponentInteraction, text: &str) -> Result<(), Error> {
     press
         .create_response(
             ctx,
@@ -71,7 +71,7 @@ async fn reject(ctx: Context<'_>, press: &ComponentInteraction, text: &str) -> R
 }
 
 /// Kazananı (bot değilse) ödüllendirir; saatlik sınır dolduysa ödül verilmez.
-async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> String {
+pub(super) async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> String {
     let Some(guild) = ctx.guild_id() else {
         return String::new();
     };
@@ -93,7 +93,10 @@ async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> String {
 #[poise::command(
     slash_command,
     guild_only,
-    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara", "super::ai::yz_yarisma", "super::ai::roast"),
+    subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara", "super::ai::yz_yarisma", "super::ai::roast",
+        "super::arcade::mayin", "super::arcade::kelime", "super::arcade::tkm", "super::arcade::sayi", "super::arcade::hafiza", "super::arcade::oyun_2048",
+        "super::arcade::othello", "super::arcade::rulet", "super::arcade::rumble", "super::arcade::baskin", "super::arcade::macera",
+        "super::sim::satranc", "super::sim::evcil", "super::sim::ciftlik", "super::sim::gacha", "super::sim::klan"),
     subcommand_required,
     category = "Eğlence"
 )]
@@ -114,6 +117,18 @@ async fn oyun_panel(ctx: Context<'_>) -> Result<(), Error> {
         ("🪢", "Adam asmaca", "adam_asmaca"),
         ("🧠", "Bilgi yarışması", "bilgi_yarismasi"),
         ("🎧", "Müzik yarışması", "muzik_yarismasi"),
+        ("💣", "Mayın tarlası", "mayin"),
+        ("🟩", "Günün kelimesi", "kelime"),
+        ("🪨", "Taş-kağıt-makas", "tkm"),
+        ("🔢", "Sayı tahmini", "sayi"),
+        ("🧠", "Hafıza", "hafiza"),
+        ("🧮", "2048", "oyun_2048"),
+        ("⚫", "Othello", "othello"),
+        ("🔫", "Rus ruleti", "rulet"),
+        ("⚔️", "Rumble", "rumble"),
+        ("🐉", "Haftalık baskın", "baskin"),
+        ("🗺️", "Macera", "macera"),
+        ("♟️", "Satranç", "satranc"),
     ];
     super::hub::run(ctx, intro, &items, true).await
 }
@@ -134,7 +149,7 @@ impl Players {
     }
 }
 
-fn opponent(ctx: Context<'_>, rakip: Option<serenity::User>) -> Result<Option<UserId>, String> {
+pub(super) fn opponent(ctx: Context<'_>, rakip: Option<serenity::User>) -> Result<Option<UserId>, String> {
     match rakip {
         None => Ok(None),
         Some(u) if u.bot => Ok(None),
@@ -243,7 +258,7 @@ async fn xox(
     Ok(())
 }
 
-fn game_embed(title: &str, description: impl Into<String>) -> CreateEmbed {
+pub(super) fn game_embed(title: &str, description: impl Into<String>) -> CreateEmbed {
     CreateEmbed::new().title(title).description(description).colour(serenity::Colour::BLURPLE)
 }
 
@@ -880,11 +895,31 @@ fn tod_buttons() -> Vec<CreateActionRow> {
         CreateButton::new("tod:truth").label("Doğruluk").emoji('😇').style(ButtonStyle::Success),
         CreateButton::new("tod:dare").label("Cesaret").emoji('😈').style(ButtonStyle::Danger),
         CreateButton::new("tod:random").label("Rastgele").emoji('🎲').style(ButtonStyle::Primary),
+    ]), CreateActionRow::Buttons(vec![
+        CreateButton::new("tod:wyr").label("Hangisini seçerdin?").emoji('🤔').style(ButtonStyle::Secondary),
+        CreateButton::new("tod:nhie").label("Hiç … yapmadım").emoji('🙊').style(ButtonStyle::Secondary),
+        CreateButton::new("tod:para").label("Paranoya").emoji('🫣').style(ButtonStyle::Secondary),
     ])]
 }
 
 fn tod_embed(guild: u64, kind: &str, requester: UserId) -> CreateEmbed {
+    let wyr;
     let (title, text, colour) = match kind {
+        "wyr" => {
+            let i = fresh(guild, "wyr", crate::engage::WOULD_YOU_RATHER.len(), 15);
+            let (a, b) = crate::engage::WOULD_YOU_RATHER.get(i).copied().unwrap_or_default();
+            wyr = format!("🅰️ {a}
+🅱️ {b}");
+            ("🤔 Hangisini seçerdin?", wyr.as_str(), serenity::Colour::from_rgb(88, 101, 242))
+        }
+        "nhie" => {
+            let i = fresh(guild, "nhie", content::NEVER_HAVE_I.len(), 15);
+            ("🙊 Hiç … yapmadım", content::NEVER_HAVE_I.get(i).copied().unwrap_or_default(), serenity::Colour::from_rgb(254, 231, 92))
+        }
+        "para" => {
+            let i = fresh(guild, "para", content::PARANOIA.len(), 10);
+            ("🫣 Paranoya", content::PARANOIA.get(i).copied().unwrap_or_default(), serenity::Colour::from_rgb(155, 89, 182))
+        }
         "dare" => {
             let i = fresh(guild, "dare", content::DARES.len(), 20);
             ("😈 Cesaret", content::DARES.get(i).copied().unwrap_or_default(), serenity::Colour::from_rgb(237, 66, 69))
@@ -914,6 +949,9 @@ pub async fn handle_tod(ctx: &serenity::Context, press: &ComponentInteraction) -
     let kind = match press.data.custom_id.as_str() {
         "tod:truth" => "truth",
         "tod:dare" => "dare",
+        "tod:wyr" => "wyr",
+        "tod:nhie" => "nhie",
+        "tod:para" => "para",
         _ => {
             if crate::rand_util::below(2) == 0 { "truth" } else { "dare" }
         }
