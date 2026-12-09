@@ -2,6 +2,7 @@
 //!
 //! Sözdizimi `{ad}` ya da `{ad:argüman}`; içe içe yazılabilir. Bilinmeyen `{…}` olduğu gibi kalır.
 //! - Değişkenler: çağıran verir (`{kullanıcı}`, `{isim}`, `{kanal}`…); `{1}`…`{9}` ve `{argümanlar}` argümanlardır.
+//! - `{saat}` (0-23) ve `{gün}` (pazartesi…pazar): Türkiye saati; `{eğer:{saat}<12|Günaydın|İyi günler}` gibi.
 //! - `{rastgele:a|b|c}` · `{sayı:1-100}` · `{küçük:…}` · `{büyük:…}`
 //! - `{ata:ad=değer}` (çıktı vermez) ve `{$ad}`: yalnızca bu çalışmada geçerli değişken.
 //! - `{sayaç:ad}` bir artırıp gösterir, `{sayaç-oku:ad}` gösterir, `{sayaç-sıfırla:ad}` sıfırlar: sunucuda kalıcıdır (Redis).
@@ -151,7 +152,10 @@ impl<'a> Script<'a> {
         if matches!(name, "argümanlar" | "argumanlar" | "args") {
             return Some(self.args.join(" "));
         }
-        self.vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone())
+        if let Some((_, value)) = self.vars.iter().find(|(key, _)| *key == name) {
+            return Some(value.clone());
+        }
+        clock(name, chrono::Utc::now().timestamp())
     }
 
     /// Sayacı artırır; sunucu sınırı doluysa yeni sayaç açılmaz.
@@ -275,6 +279,20 @@ pub async fn run(redis: &ConnectionManager, guild_id: GuildId, template: &str, v
     out
 }
 
+/// `{saat}` / `{gün}`: Türkiye saatiyle (UTC+3).
+fn clock(name: &str, unix: i64) -> Option<String> {
+    use chrono::Datelike as _;
+    let local = chrono::DateTime::from_timestamp(unix + 3 * 3600, 0)?;
+    match name {
+        "saat" | "hour" => Some(chrono::Timelike::hour(&local).to_string()),
+        "gün" | "gun" | "day" => {
+            let days = ["pazartesi", "salı", "çarşamba", "perşembe", "cuma", "cumartesi", "pazar"];
+            days.get(usize::try_from(local.weekday().num_days_from_monday()).ok()?).map(|d| (*d).to_owned())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +313,15 @@ mod tests {
         assert_eq!(render("{bilinmez} {x:y}", &[]), "{bilinmez} {x:y}");
         assert_eq!(render("{1} ve {argümanlar}", &["a", "b"]), "a ve a b");
         assert_eq!(render("{büyük:{isim}}", &[]), "ALİ");
+    }
+
+    #[test]
+    fn clock_variables() {
+        // 2026-12-07 06:00 UTC = Pazartesi 09:00 Türkiye.
+        let unix = 1_796_623_200;
+        assert_eq!(clock("saat", unix).as_deref(), Some("9"));
+        assert_eq!(clock("gün", unix).as_deref(), Some("pazartesi"));
+        assert_eq!(clock("yok", unix), None);
     }
 
     #[test]

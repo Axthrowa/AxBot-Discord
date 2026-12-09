@@ -88,6 +88,7 @@ async fn handle_inner(
                 crate::community::on_clip(ctx, data, guild_id, msg).await;
             }
             if msg.author.bot || msg.webhook_id.is_some() {
+                crate::engage::on_bot_message(ctx, data, guild_id, msg).await;
                 return Ok(());
             }
             let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
@@ -127,6 +128,7 @@ async fn handle_inner(
                         data.animals.on_message(ctx, msg.channel_id).await;
                     }
                 }
+                crate::engage::on_thanks(ctx, data, guild_id, msg).await;
                 // Ekonomi sohbet sandığı (ayar önbellekte; kapalıysa hemen döner).
                 if let Ok(eco) = crate::economy::load_settings(&data.settings, &data.db, guild_id).await {
                     crate::economy::progress::on_message(ctx, guild_id, msg.channel_id, &eco).await;
@@ -280,6 +282,8 @@ async fn handle_inner(
                 appeals::handle_button(ctx, data, component).await?;
             } else if id.starts_with(applications::PREFIX) {
                 applications::handle_button(ctx, data, component).await?;
+            } else if id.starts_with(crate::teamup::PREFIX) {
+                crate::teamup::handle_button(ctx, &data.redis, component).await?;
             } else if id.starts_with(crate::economy::progress::CRATE_PREFIX) {
                 crate::economy::progress::on_button(ctx, &data.db, component).await?;
             } else if id.starts_with(crate::games::animals::PREFIX) {
