@@ -10,7 +10,7 @@ use tracing::warn;
 use super::auth;
 use super::can_manage;
 use super::pages::forbidden;
-use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs, MESSAGE_MAX, TEMPLATE_HINT};
+use super::plugins::{checkbox, checklist, field, message_editor_as, section, Embed, Preview, Input, Options, Tabs, MESSAGE_MAX, TEMPLATE_HINT};
 use crate::cards::{self, WelcomeSettings, DEFAULT_SUBTITLE, DEFAULT_TITLE};
 use crate::guild_config::Setting;
 use crate::members::DEFAULT_DM;
@@ -56,7 +56,9 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             field("Kanal", &options.channel_select("welcome_channel", cfg.welcome_channel), "")
                 + &field(
                     "Mesaj",
-                    &message_editor("welcome_message", cfg.welcome_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, JOIN_VARS),
+                    &message_editor_as(
+                        Preview::Embed(Embed { colour: "#57f287", mention: true, avatar: true, ..Embed::DEFAULT }),
+                        "welcome_message", cfg.welcome_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, JOIN_VARS),
                     TEMPLATE_HINT,
                 ),
         ),
@@ -68,7 +70,9 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             field("Kanal", &options.channel_select("goodbye_channel", cfg.goodbye_channel), "")
                 + &field(
                     "Mesaj",
-                    &message_editor("goodbye_message", cfg.goodbye_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
+                    &message_editor_as(
+                        Preview::Embed(Embed { colour: "#ed4245", avatar: true, ..Embed::DEFAULT }),
+                        "goodbye_message", cfg.goodbye_message.as_deref(), "Boş: temalı hazır mesajlar", MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
                     "Ayrılan kişi etiketlenmez; <code>{isim}</code> kullan.",
                 ),
         ),
@@ -80,7 +84,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             checkbox("dm", settings.dm, "Yeni üyeye özel mesaj gönder")
                 + &field(
                     "Özel mesaj",
-                    &message_editor("dm_message", settings.dm_message.as_deref(), DEFAULT_DM, MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
+                    &message_editor_as(Preview::Dm, "dm_message", settings.dm_message.as_deref(), DEFAULT_DM, MESSAGE_MAX, &["{isim}", "{sunucu}", "{üye}"]),
                     "Değişkenler: <code>{isim}</code>, <code>{sunucu}</code>, <code>{üye}</code>. Üyenin özel mesajları kapalıysa gönderilemez.",
                 ),
         ),

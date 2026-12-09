@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{self as serenity, ChannelId, CreateMessage, EditMessage, GuildId, MessageId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, form_preview, message_editor, message_editor_as, section, Embed, Preview, Input, Options, Tabs};
 use crate::customcmd::{self, Command, CustomCommandSettings};
 use crate::embeds::{self, EmbedSettings, SavedEmbed};
 use crate::reaction_roles::{self, Menu, Mode, Pair, ReactionRoleSettings};
@@ -77,6 +77,20 @@ fn ids_to_delete(input: &Input<'_>, key: &str) -> Result<Vec<u64>, &'static str>
     input.all(key).into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect()
 }
 
+/// Discord'daki mesajın yayın zamanı (mesaj kimliğindeki zaman damgası, Türkiye saati): "3.12.2026 14:05".
+fn published(message_id: u64) -> String {
+    let ms = (message_id >> 22) + 1_420_070_400_000;
+    let at = i64::try_from(ms).ok().and_then(chrono::DateTime::from_timestamp_millis);
+    match (at, chrono::FixedOffset::east_opt(3 * 3600)) {
+        (Some(at), Some(tr)) => at.with_timezone(&tr).format("%-d.%m.%Y %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Yeni / düzenlenen yayın formunun başındaki taslak etiketi; shell.js form değişince gösterir.
+const DRAFT_BADGE: &str = "<p class=\"draft\" data-draft hidden><span class=\"badge b-off\">TASLAK</span> \
+                           Değişiklikler Kaydet'e basınca Discord'a gönderilir; o zamana dek yayınlanmadı.</p>";
+
 // ---------------------------------------------------------------- Rol menüleri
 
 pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
@@ -85,13 +99,14 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
     if settings.menus.is_empty() {
         list.push_str("<p class=\"note\">Henüz rol menüsü yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Tür</th><th>Rol</th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Tür</th><th>Rol</th><th>Yayın</th><th>Sil</th></tr>");
         for menu in &settings.menus {
             let behavior = if menu.behavior == reaction_roles::Behavior::Normal { String::new() } else { format!(" · {}", menu.behavior.label()) };
             let _ = write!(
                 list,
                 "<tr><td><a href=\"https://discord.com/channels/{guild_id}/{}/{}\" target=\"_blank\" rel=\"noopener\">{}</a></td>\
-                 <td>{}</td><td>{}{}{}</td><td>{}</td><td><input type=\"checkbox\" name=\"menu_del\" value=\"{}\"></td></tr>",
+                 <td>{}</td><td>{}{}{}</td><td>{}</td><td><span class=\"badge b-ok\">YAYINDA</span> <small>{}</small></td>\
+                 <td><input type=\"checkbox\" name=\"menu_del\" value=\"{}\"></td></tr>",
                 menu.channel_id,
                 menu.message_id,
                 escape(&menu.title),
@@ -100,6 +115,7 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
                 if menu.unique { " · tek seçim" } else { "" },
                 behavior,
                 menu.pairs.len(),
+                published(menu.message_id),
                 menu.message_id
             );
         }
@@ -130,9 +146,10 @@ pub async fn role_menu_fields(state: &WebState, guild_id: GuildId, options: &Opt
     rows.push_str("</table>");
     tabs.add("Yeni menü", &section(
         "Yeni rol menüsü",
-        field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
+        DRAFT_BADGE.to_owned()
+            + &field("Kanal", &options.channel_select("channel", None), "Menü mesajı bu kanala gönderilir. Boş bırakırsan yeni menü oluşturulmaz.")
             + &field("Başlık", &text_input("title", "", "Rollerini seç", 100), "")
-            + &field("Açıklama", &message_editor("description", None, "İsteğe bağlı", 500, &[]), "")
+            + &field("Açıklama", &message_editor_as(Preview::Embed(Embed { title_from: "title", ..Embed::DEFAULT }), "description", None, "İsteğe bağlı", 500, &[]), "")
             + &field("Tür", &modes, "Emoji tepkileri: üyeler mesajın altındaki emojilere tıklar. Butonlar ve açılır menüde emoji isteğe bağlıdır.")
             + &field("Davranış", &behaviors, "Doğrulama: rol bırakılamaz. Ters: tepki verince rol alınır. Bağlayıcı: menüden bir kez tek rol seçilir. Geçici: rol aşağıdaki süre sonunda alınır.")
             + &field("Geçici rol süresi (dakika)", "<input type=\"number\" name=\"temp_minutes\" value=\"60\" min=\"1\" max=\"43200\">", "Yalnızca Geçici davranışta kullanılır (en fazla 30 gün).")
@@ -273,7 +290,10 @@ pub async fn command_fields(state: &WebState, guild_id: GuildId, options: &Optio
         field("Komut adı", &text_input("cmd_name", "", "kurallar", 32), "Sohbette <code>!kurallar</code> yazınca çalışır. Harf, rakam, <code>-</code> ve <code>_</code>; boşluk olmaz.")
             + &field(
                 "Cevap",
-                &message_editor("cmd_response", None, "Komut yazılınca gönderilecek metin", customcmd::MAX_RESPONSE, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{üye_sayısı}", "{argümanlar}"]),
+                &message_editor_as(
+                    Preview::Embed(Embed { when: "cmd_embed", ..Embed::DEFAULT }),
+                    "cmd_response",
+                    None, "Komut yazılınca gönderilecek metin", customcmd::MAX_RESPONSE, &["{kullanıcı}", "{isim}", "{sunucu}", "{kanal}", "{üye_sayısı}", "{argümanlar}"]),
                 &("Değişkenler: <code>{kullanıcı}</code> (etiket), <code>{isim}</code>, <code>{kimlik}</code>, <code>{sunucu}</code>, <code>{kanal}</code>, \
                  <code>{üye_sayısı}</code>, <code>{argümanlar}</code> (komuttan sonra yazılanlar), <code>{1}</code>…<code>{9}</code> (tek tek kelimeler ya da \
                  regex grupları), <code>{rastgele:a|b|c}</code> (biri rastgele seçilir).<br>".to_owned() + super::plugins::SCRIPT_HINT),
@@ -456,18 +476,20 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
     if settings.embeds.is_empty() {
         list.push_str("<p class=\"note\">Henüz gömülü mesaj yok.</p>");
     } else {
-        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th></th><th>Sil</th></tr>");
+        list.push_str("<table><tr><th>Başlık</th><th>Kanal</th><th>Yayın</th><th></th><th>Sil</th></tr>");
         for embed in &settings.embeds {
             let title = if embed.title.is_empty() { preview(&embed.description, 60) } else { embed.title.clone() };
             let _ = write!(
                 list,
                 "<tr><td><a href=\"https://discord.com/channels/{guild_id}/{}/{}\" target=\"_blank\" rel=\"noopener\">{}</a></td><td>{}</td>\
+                 <td><span class=\"badge b-ok\">YAYINDA</span> <small>{}</small></td>\
                  <td><a href=\"/panel/sunucu/{guild_id}/eklenti/gomulu-mesaj?duzenle={}\">Düzenle</a></td>\
                  <td><input type=\"checkbox\" name=\"embed_del\" value=\"{}\"></td></tr>",
                 embed.channel_id,
                 embed.message_id,
                 escape(&title),
                 escape(&channel_name(options, embed.channel_id)),
+                published(embed.message_id),
                 embed.message_id,
                 embed.message_id
             );
@@ -509,27 +531,10 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
     }
     fields_html.push_str("</div>");
 
-    let preview_html = format!(
-        "<div class=\"embed-preview-wrapper\" style=\"margin-top:20px;\">\
-         <h4>Canlı Önizleme (Discord Görünümü)</h4>\
-         <div id=\"embed-preview\" style=\"border-left: 4px solid {colour}; background: #2b2d31; padding: 14px 16px; border-radius: 4px; max-width: 520px; font-family: sans-serif;\">\
-           <div id=\"prev-author\" style=\"font-size:0.85em; font-weight:600; color:#dbdee1; margin-bottom:4px; display:{author_display};\">{}</div>\
-           <div id=\"prev-title\" style=\"font-weight:700; font-size:1.05em; color:var(--text-strong); margin-bottom:6px;\">{}</div>\
-           <div id=\"prev-desc\" style=\"font-size:0.9em; color:#dbdee1; line-height:1.4; white-space:pre-wrap;\">{}</div>\
-           <div id=\"prev-footer\" style=\"font-size:0.75em; color:#949ba4; margin-top:8px; display:{footer_display};\">{}</div>\
-         </div>\
-         </div>",
-        escape(shown.author.as_deref().unwrap_or_default()),
-        escape(if shown.title.is_empty() { "Gömülü Mesaj Başlığı" } else { &shown.title }),
-        escape(if shown.description.is_empty() { "Mesaj açıklaması burada görünecektir." } else { &shown.description }),
-        escape(shown.footer.as_deref().unwrap_or_default()),
-        author_display = if shown.author.as_deref().unwrap_or_default().is_empty() { "none" } else { "block" },
-        footer_display = if shown.footer.as_deref().unwrap_or_default().is_empty() { "none" } else { "block" }
-    );
-
     out.push_str(&section(
         if editing.is_some() { "Mesajı düzenle" } else { "Yeni gömülü mesaj" },
-        target
+        DRAFT_BADGE.to_owned()
+            + &target
             + &field("Yazar (Author)", &text_input("embed_author", shown.author.as_deref().unwrap_or_default(), "Yazar adı veya başlığı", 256), "")
             + &field("Başlık (Title)", &text_input("embed_title", &shown.title, "Sunucu kuralları", 256), "")
             + &field("Başlık Bağlantısı (URL)", &text_input("embed_url", shown.url.as_deref().unwrap_or_default(), "https://...", 300), "")
@@ -540,7 +545,7 @@ pub async fn embed_fields(state: &WebState, guild_id: GuildId, options: &Options
             + &fields_html
             + &field("Alt yazı (Footer)", &text_input("embed_footer", shown.footer.as_deref().unwrap_or_default(), "", 200), "")
             + &checkbox("embed_timestamp", shown.timestamp, "Şu anki zaman damgasını ekle (Timestamp)")
-            + &preview_html,
+            + &form_preview("gomulu"),
     ));
     Ok((out, !settings.embeds.is_empty()))
 }
@@ -648,6 +653,9 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
 
 // ---------------------------------------------------------------- Doğum günü
 
+/// Kutlama embed'i (bkz. `birthdays::check`): üstte doğum günü olanların etiketi.
+const BIRTHDAY_PREVIEW: Preview = Preview::Embed(Embed { title: "🎂 Doğum günü kutlaması!", colour: "#ff73fa", mention: true, ..Embed::DEFAULT });
+
 pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     use crate::birthdays::{BirthdaySettings, DEFAULT_AGE_MESSAGE, DEFAULT_MESSAGE};
     let cfg = state.configs.get(&state.db, guild_id).await?;
@@ -664,13 +672,13 @@ pub async fn birthday_fields(state: &WebState, guild_id: GuildId, options: &Opti
             + &field("Kutlama saati (Türkiye saati)", &hours, "Mesaj bu saatten sonraki ilk kontrolde gönderilir (kontrol 15 dakikada bir).")
             + &field(
                 "Kutlama mesajı",
-                &message_editor("message", settings.message.as_deref(), DEFAULT_MESSAGE, 1500, &["{kullanıcı}"]),
+                &message_editor_as(BIRTHDAY_PREVIEW, "message", settings.message.as_deref(), DEFAULT_MESSAGE, 1500, &["{kullanıcı}"]),
                 "Değişken: <code>{kullanıcı}</code> (bugün doğanların etiketleri). Boşsa hazır mesaj kullanılır.",
             )
             + &checkbox("allow_year", settings.allow_year, "Üyeler doğum yılını da kaydedebilsin (yaşla kutlama)")
             + &field(
                 "Yaşla kutlama mesajı",
-                &message_editor("age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
+                &message_editor_as(BIRTHDAY_PREVIEW, "age_message", settings.age_message.as_deref(), DEFAULT_AGE_MESSAGE, 1500, &["{kullanıcı}", "{yaş}"]),
                 "Yılını yazmış üyeler için. Değişkenler: <code>{kullanıcı}</code>, <code>{yaş}</code>.",
             )
             + "<p class=\"note\">Üyeler doğum günlerini Discord'da <code>/doğum-günü ayarla</code> ile kaydeder.</p>",
@@ -788,7 +796,15 @@ pub async fn ticket_fields(state: &WebState, guild_id: GuildId, options: &Option
             "Doluysa bilet açılmadan önce tek pencerelik form çıkar; cevaplar biletin ilk mesajına, dosyalar ona ek olarak düşer.              En fazla 5 soru. Öneksiz satır yazılı cevap (45 karakter), <code>[seç] Soru | A | B</code> tek seçim,              <code>[çoklu] Soru | A | B</code> çoklu seçim, <code>[onay] Metin</code> onay kutusu, <code>[dosya] Soru</code> dosya. Boş bırakırsan form yok.",
         ) + &field(
             "Bilet açılınca gösterilecek mesaj",
-            &message_editor("intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
+            &message_editor_as(
+                Preview::Embed(Embed {
+                    title: "🎫 Bilet #0001",
+                    footer: "Açan: {isim}",
+                    mention: true,
+                    buttons: "🔒 Bileti Kapat:danger|🙋 Üstlen:secondary",
+                    ..Embed::DEFAULT
+                }),
+                "intro", extras.intro.as_deref(), "Destek ekibi en kısa sürede seninle ilgilenecek. Sorununu ayrıntılı şekilde yaz.", 1500, &[]),
             "",
         ),
     ));
@@ -1200,6 +1216,13 @@ pub async fn news_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_reads_snowflake_time_in_turkey() {
+        // Discord belgelerindeki örnek kimlik: 2016-04-30 11:18:25.796 UTC.
+        assert_eq!(published(175_928_847_299_117_063), "30.04.2016 14:18");
+    }
+
 
     fn options() -> Options {
         Options {

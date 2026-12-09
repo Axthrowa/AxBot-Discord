@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use poise::serenity_prelude::{ChannelId, GuildId, RoleId};
 use tracing::warn;
 
-use super::plugins::{checkbox, checklist, field, message_editor, section, Input, Options, Tabs};
+use super::plugins::{checkbox, checklist, field, message_editor, section, Embed, Input, Options, Preview, Tabs};
 use crate::autoresponder::{self, MatchMode};
 use super::schema::{self, Field, Kind};
 use crate::community::{self, CommunitySettings};
@@ -56,7 +56,11 @@ static STICKY: Field = Field {
                 key: "text",
                 label: "Mesaj",
                 hint: "Kanala her birkaç mesajda bir yeniden gönderilir, eskisi silinir; böylece hep en altta kalır. Kimseyi etiketlemez.",
-                kind: Kind::Text { max: community::MAX_STICKY_LEN, placeholder: "Kuralları okumadan yazmayın!" },
+                kind: Kind::Text {
+                    max: community::MAX_STICKY_LEN,
+                    placeholder: "Kuralları okumadan yazmayın!",
+                    preview: Preview::Embed(Embed { colour: "#faa61a", footer: "📌 Sabit mesaj", ..Embed::DEFAULT }),
+                },
             },
         ],
         max: community::MAX_STICKY,

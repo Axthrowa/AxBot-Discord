@@ -528,7 +528,7 @@ async fn open_inner(
     let mut welcome = CreateEmbed::new()
         .title(format!("🎫 Bilet #{number:04}"))
         .description(intro)
-        .colour(serenity::Colour::BLURPLE)
+        .colour(crate::presence::embed_colour(data, guild_id).await)
         .footer(CreateEmbedFooter::new(format!("Açan: {}", user.tag())));
     if let Some(topic) = topic {
         welcome = welcome.field("Konu", topic, false);

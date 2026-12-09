@@ -133,10 +133,12 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let mut list = String::new();
     if let Some(guild) = &guild {
         let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
-        let row = |href: String, label: &str, on: bool, off: bool| {
+        // `keys`: Ctrl+K paletinin de aradığı görünmeyen anahtar kelimeler (modül açıklaması, komutlar).
+        let row = |href: String, label: &str, on: bool, off: bool, keys: &str| {
             format!(
-                "<a class=\"li{}\" href=\"{href}\">{}{}</a>",
+                "<a class=\"li{}\" href=\"{href}\"{}>{}{}</a>",
                 if on { " on" } else { "" },
+                if keys.is_empty() { String::new() } else { format!(" data-k=\"{}\"", escape(keys)) },
                 label,
                 if off { format!("<span class=\"dot off\" title=\"{}\"></span>", escape(&tr("panel.commands_off"))) } else { String::new() }
             )
@@ -160,7 +162,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         );
         for (path, icon, label) in general {
             let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
-            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false));
+            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false, ""));
         }
         list.push_str("</div>");
         for (key, _, name) in crate::modules::AREAS {
@@ -177,6 +179,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
                     &label,
                     guild.active == plugin.slug,
                     modules.is_disabled(plugin.slug),
+                    &format!("{} /{}", plugin.about, plugin.commands.join(" /")),
                 ));
             }
             list.push_str("</div>");
@@ -717,44 +720,10 @@ const SCRIPT: &str = r#"(() => {
     };
   }
   connect();
-})();
-(() => {
-  const preview = document.getElementById('embed-preview');
-  if (!preview) return;
-  const inTitle = document.querySelector('input[name="embed_title"]');
-  const inDesc = document.querySelector('textarea[name="embed_description"]');
-  const inColour = document.querySelector('input[name="embed_colour"]');
-  const inAuthor = document.querySelector('input[name="embed_author"]');
-  const inFooter = document.querySelector('input[name="embed_footer"]');
-  const pTitle = document.getElementById('prev-title');
-  const pDesc = document.getElementById('prev-desc');
-  const pAuthor = document.getElementById('prev-author');
-  const pFooter = document.getElementById('prev-footer');
-
-  const en = document.documentElement.lang === 'en';
-  function update() {
-    if (inColour && preview) preview.style.borderLeftColor = inColour.value;
-    if (inTitle && pTitle) pTitle.textContent = inTitle.value || (en ? 'Embed title' : 'Gömülü Mesaj Başlığı');
-    if (inDesc && pDesc) pDesc.textContent = inDesc.value || (en ? 'The message description will appear here.' : 'Mesaj açıklaması burada görünecektir.');
-    if (inAuthor && pAuthor) {
-      pAuthor.textContent = inAuthor.value;
-      pAuthor.style.display = inAuthor.value ? 'block' : 'none';
-    }
-    if (inFooter && pFooter) {
-      pFooter.textContent = inFooter.value;
-      pFooter.style.display = inFooter.value ? 'block' : 'none';
-    }
-  }
-  ['input', 'change'].forEach(ev => {
-    document.addEventListener(ev, (e) => {
-      if (e.target && e.target.name && e.target.name.startsWith('embed_')) update();
-    });
-  });
-  update();
 })();"#;
 
 pub async fn shell_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("shell.js")).into_response()
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], concat!(include_str!("discord.js"), "\n", include_str!("shell.js"))).into_response()
 }
 
 /// Pico CSS (v2.0.6, MIT): panelin temel öğe stilleri. Renkleri `tokens.css` panel temalarına bağlar.

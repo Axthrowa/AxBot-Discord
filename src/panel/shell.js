@@ -43,8 +43,25 @@
     seen[href + label] = true;
     var group = a.closest(".area");
     var area = group && group.querySelector(".lt");
-    items.push({ href: href, label: label, hint: area ? area.textContent : "" });
+    items.push({ href: href, label: label, hint: area ? area.textContent : "", keys: a.getAttribute("data-k") || "" });
   });
+  // Bu sayfanın ayarları (alan ve bölüm adları): seçilince sekmesi açılır, alana gidilir.
+  var here = en ? "This page" : "Bu sayfa";
+  document.querySelectorAll("main label.field > span, main label.check, main .sect > h3").forEach(function (node) {
+    var label = node.textContent.trim().slice(0, 80);
+    var target = node.closest("label") || node.closest(".sect");
+    if (!label || !target || seen["#" + label]) return;
+    seen["#" + label] = true;
+    items.push({ el: target, label: label, hint: here, keys: "" });
+  });
+  function go(it) {
+    if (!it.el) { location.href = it.href; return; }
+    close();
+    it.el.dispatchEvent(new CustomEvent("ax:reveal", { bubbles: true }));
+    it.el.scrollIntoView({ block: "center" });
+    var control = it.el.querySelector("input:not([type=hidden]), select, textarea");
+    if (control) control.focus({ preventScroll: true });
+  }
 
   var overlay = document.createElement("div");
   overlay.className = "palette";
@@ -64,7 +81,7 @@
   }
   function render() {
     var q = fold(input.value.trim());
-    shown = items.filter(function (it) { return !q || fold(it.label + " " + it.hint).indexOf(q) >= 0; }).slice(0, 12);
+    shown = items.filter(function (it) { return !q || fold(it.label + " " + it.hint + " " + it.keys).indexOf(q) >= 0; }).slice(0, 12);
     cursor = Math.min(cursor, Math.max(shown.length - 1, 0));
     list.innerHTML = "";
     if (!shown.length) {
@@ -84,7 +101,7 @@
         small.textContent = it.hint;
         li.appendChild(small);
       }
-      li.addEventListener("mousedown", function (e) { e.preventDefault(); location.href = it.href; });
+      li.addEventListener("mousedown", function (e) { e.preventDefault(); go(it); });
       list.appendChild(li);
     });
   }
@@ -105,7 +122,7 @@
   input.addEventListener("keydown", function (e) {
     if (e.key === "ArrowDown") { e.preventDefault(); cursor = Math.min(cursor + 1, shown.length - 1); render(); }
     else if (e.key === "ArrowUp") { e.preventDefault(); cursor = Math.max(cursor - 1, 0); render(); }
-    else if (e.key === "Enter" && shown[cursor]) location.href = shown[cursor].href;
+    else if (e.key === "Enter" && shown[cursor]) { e.preventDefault(); go(shown[cursor]); }
   });
   overlay.addEventListener("mousedown", function (e) { if (e.target === overlay) close(); });
   document.querySelectorAll("[data-palette]").forEach(function (b) { b.addEventListener("click", open); });
@@ -164,6 +181,8 @@
     function update() {
       form._dirty = changed(start, snapshot(form));
       bar.classList.toggle("on", form._dirty > 0);
+      // Discord'a yayın yapan formlarda (gömülü mesaj, rol menüsü) "taslak" etiketi.
+      form.querySelectorAll("[data-draft]").forEach(function (d) { d.hidden = !form._dirty; });
       undo.hidden = !form._dirty;
       info.textContent = form._dirty ? label(form._dirty) : "";
       refresh();
@@ -266,9 +285,12 @@
     });
   });
   // Geçersiz alan gizli sekmedeyse tarayıcı onu gösteremez ve form sessizce gönderilmez: o sekmeye geç.
-  document.addEventListener("invalid", function (e) {
-    panels.forEach(function (p, j) { if (p && p.hidden && p.contains(e.target)) show(j, false); });
-  }, true);
+  // Ctrl+K paleti de gizli sekmedeki bir ayara gidince (`ax:reveal`) aynısı.
+  ["invalid", "ax:reveal"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      panels.forEach(function (p, j) { if (p && p.hidden && p.contains(e.target)) show(j, false); });
+    }, true);
+  });
   // Geniş ekrana dönülünce önizleme sekmesi kaybolur: ilk sekmeye dön.
   window.addEventListener("resize", function () {
     if (prev && prev.classList.contains("on") && tabs[tabs.length - 1].offsetParent === null) show(0, false);
@@ -281,43 +303,173 @@
   show(start > 0 ? start : 0, false);
 })();
 
-/* Mesaj oluşturucu: değişken düğmeleri imlecin olduğu yere ekler; sağdaki önizleme son seçilen
-   kutuyu örnek değerlerle (panele giren üye, sunucu adı) ve Discord biçimlemesiyle gösterir. */
+/* Mesaj oluşturucu: değişken düğmeleri imlecin olduğu yere ekler; sağdaki önizleme son seçilen kutuyu
+   botun gerçekte göndereceği biçimde (düz metin / embed / DM, butonlar) örnek değerlerle çizer (AxDiscord).
+   Biçim metin kutusunun `data-pv-*` özniteliklerinden okunur (bkz. plugins.rs `Preview`). */
 (function () {
   var box = document.getElementById("onizleme");
-  if (!box) return;
+  if (!box || typeof AxDiscord === "undefined") return;
   var en = document.documentElement.lang === "en";
   var out = box.querySelector("[data-prev]"), note = box.querySelector("[data-prev-note]");
   var current = document.querySelector("textarea[data-msg]");
   var user = box.dataset.user || "", guild = box.dataset.guild || "", members = box.dataset.members || "0";
+  var bot = box.dataset.bot || "AxBot";
+  var ctx = { en: en, user: user };
+  // {kullanıcı}, {kanal}, {rol} çizici tarafından hap olarak gösterilir; burada yalnız düz değerler.
   var sample = {
     "{isim}": user, "{sunucu}": guild, "{üye}": members, "{üye_sayısı}": members, "{seviye}": "5", "{yaş}": "20", "{sayı}": "3",
-    "{kanal}": "#" + (en ? "general" : "genel"), "{rol}": "@" + (en ? "Member" : "Üye"), "{mesaj}": en ? "hello" : "merhaba",
+    "{mesaj}": en ? "hello" : "merhaba", "{kimlik}": "123456789012345678",
     "{argümanlar}": en ? "hello world" : "merhaba dünya", "{başlık}": en ? "Sample headline" : "Örnek başlık",
     "{bağlantı}": "https://example.com/haber", "{kaynak}": "RSS"
   };
   // Yalnızca karşılama / veda metinleri `|` ile birden çok metne bölünür (bkz. greetings).
   var SPLIT = ["welcome_message", "goodbye_message"];
-  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
-  function md(s) {
-    s = esc(s).split("{kullanıcı}").join("<span class=\"dmention\">@" + esc(user) + "</span>");
-    Object.keys(sample).forEach(function (k) { s = s.split(k).join(esc(sample[k])); });
-    s = s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/__(.+?)__/g, "<u>$1</u>").replace(/\*(.+?)\*/g, "<i>$1</i>")
-      .replace(/~~(.+?)~~/g, "<s>$1</s>").replace(/`([^`]+)`/g, "<code>$1</code>");
-    return s.replace(/\n/g, "<br>");
+  function fill(s) {
+    Object.keys(sample).forEach(function (k) { s = s.split(k).join(sample[k]); });
+    return s;
+  }
+  // Formun tamamından kurulan önizlemeler (plugins.rs `form_preview`): model alanlardan okunur.
+  var marker = document.querySelector("[data-pv-form]"), formKind = marker && marker.dataset.pvForm;
+  var form = marker && marker.closest("form");
+  function val(name) {
+    var e = form && form.elements[name];
+    if (!e) return "";
+    return e.type === "checkbox" ? e.checked : String(e.value || "").trim();
+  }
+  // Seçilen <option>'ın görünen adı (rol adı gibi); boş seçimde "".
+  function label(name) {
+    var e = form && form.elements[name];
+    return e && e.value && e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].textContent.replace(/^@\s*/, "") : "";
+  }
+  var FORMS = {
+    anket: function () {
+      var answers = val("poll_answers").split("\n").map(function (a) { return a.trim(); }).filter(Boolean).slice(0, 10);
+      return { poll: { question: val("poll_question") || (en ? "Your question" : "Sorun"), answers: answers.length ? answers : ["…"], multi: val("poll_multi"), hours: val("poll_hours") || "24" } };
+    },
+    cekilis: function () {
+      var mult = { minutes: 60, hours: 3600, days: 86400 }[val("gw_unit")] || 3600;
+      var ends = Math.floor(Date.now() / 1000) + (parseInt(val("gw_every"), 10) || 0) * mult;
+      var req = [];
+      if (label("gw_role")) req.push("🎭 " + (en ? "Required role: @" : "Gereken rol: @") + label("gw_role"));
+      if (+val("gw_level") > 0) req.push("⭐ " + (en ? "Minimum level: **" : "En az seviye: **") + val("gw_level") + "**");
+      if (+val("gw_days") > 0) req.push("📅 " + (en ? "Account must be at least **" + val("gw_days") + "** days old" : "Hesap en az **" + val("gw_days") + "** günlük olmalı"));
+      if (label("gw_bonus")) req.push("🍀 @" + label("gw_bonus") + (en ? " members are **2x** luckier" : " rolündekiler **2 kat** şanslı"));
+      return {
+        embeds: [{
+          colour: "#f1c40f", title: "🎉 " + (val("gw_prize") || (en ? "Prize" : "Ödül")), footer: en ? "Giveaway #1" : "Çekiliş #1",
+          description: (en ? "Press **Join** to enter!" : "Katılmak için **Katıl** butonuna bas!") + "\n\n⏰ " + (en ? "Ends" : "Bitiş") + ": <t:" + ends + ":f>\n🏆 "
+            + (en ? "Winners" : "Kazanan sayısı") + ": **" + (val("gw_winners") || "1") + "**\n👤 " + (en ? "Host" : "Düzenleyen") + ": {kullanıcı}"
+            + (req.length ? "\n\n**" + (en ? "Requirements" : "Şartlar") + "**\n" + req.join("\n") : "")
+        }],
+        components: [{ label: "🎉 " + (en ? "Join" : "Katıl"), style: "success" }]
+      };
+    },
+    gomulu: function () {
+      var fields = [0, 1, 2].map(function (i) { return { name: val("embed_fn_" + i), value: val("embed_fv_" + i), inline: val("embed_fi_" + i) }; })
+        .filter(function (f) { return f.name && f.value; });
+      var title = val("embed_title"), desc = val("embed_description");
+      return {
+        muted: !title && !desc,
+        embeds: [{
+          colour: val("embed_colour"), author: val("embed_author"), title: title || (en ? "Embed title" : "Gömülü mesaj başlığı"),
+          description: desc || (en ? "The message text appears here." : "Mesaj metni burada görünür."), fields: fields,
+          image: !!val("embed_image"), thumb: val("embed_thumbnail") ? "🖼" : "",
+          footer: [val("embed_footer"), val("embed_timestamp") ? (en ? "Today" : "Bugün") : ""].filter(Boolean).join(" • ")
+        }]
+      };
+    }
+  };
+  function renderForm() {
+    var model = FORMS[formKind]();
+    model.author = bot;
+    AxDiscord.render(out, model, ctx);
+    note.textContent = "";
+  }
+  if (FORMS[formKind] && !current) {
+    form.addEventListener("input", renderForm);
+    form.addEventListener("change", renderForm);
+    form.addEventListener("reset", function () { setTimeout(renderForm, 0); });
+  }
+  // Bir mesaj kutusunun önizleme modeli (botun gerçek gönderim biçimiyle).
+  function modelFor(ta) {
+    var ds = ta.dataset, kind = ds.pvKind || "text";
+    // `data-pv-when`: embed yalnızca o onay kutusu işaretliyse (ör. özel komutta "embed olarak gönder").
+    if (ds.pvWhen) {
+      var cb = ta.form && ta.form.elements[ds.pvWhen];
+      if (!cb || !cb.checked) kind = "text";
+    }
+    var text = ta.value, empty = !text.trim();
+    if (empty) text = ta.placeholder;
+    var parts = SPLIT.indexOf(ta.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
+    var many = !empty && parts.length > 1;
+    text = fill(many ? parts[0].trim() : text);
+    var model = { author: bot, dm: kind === "dm", muted: empty, ephemeral: ds.pvEphemeral === "1", components: AxDiscord.buttons(ds.pvButtons) };
+    if (kind === "embed") {
+      model.content = ds.pvMention === "1" ? "{kullanıcı}" : "";
+      model.embeds = [{
+        colour: ds.pvColour || box.dataset.colour, description: text,
+        title: fill(ds.pvTitleFrom ? String((ta.form && ta.form.elements[ds.pvTitleFrom] || {}).value || "") : ds.pvTitle || ""),
+        footer: fill(ds.pvFooter || ""), thumb: ds.pvAvatar === "1" ? user : "", image: ds.pvImage === "1"
+      }];
+    } else {
+      model.content = text;
+    }
+    return { model: model, empty: empty, many: many, count: parts.length };
   }
   function render() {
-    if (!current) return;
-    var text = current.value, empty = !text.trim();
-    if (empty) text = current.placeholder;
-    var parts = SPLIT.indexOf(current.name) >= 0 ? text.split("|").filter(function (p) { return p.trim(); }) : [text];
-    var many = !empty && parts.length > 1;
-    out.innerHTML = md(many ? parts[0].trim() : text);
-    out.classList.toggle("dmuted", empty);
-    note.textContent = empty
+    if (!current) { if (FORMS[formKind]) renderForm(); return; }
+    var r = modelFor(current);
+    AxDiscord.render(out, r.model, ctx);
+    note.textContent = r.empty
       ? (en ? "Empty: a ready-made text is sent." : "Boş bırakılırsa hazır metin gönderilir.")
-      : many ? (en ? "One of " + parts.length + " texts is picked at random; showing the first."
-                   : parts.length + " metinden biri rastgele seçilir; ilki gösteriliyor.") : "";
+      : r.many ? (en ? "One of " + r.count + " texts is picked at random; showing the first."
+                     : r.count + " metinden biri rastgele seçilir; ilki gösteriliyor.") : "";
+  }
+
+  /* "Dene" simülasyonu: modülün olayı (üye girişi, komut, seviye atlama…) ve ardından botun mesajları,
+     oynatıcıyla adım adım; zamanlayıcıda aradaki süre atlanır. Sunucuya istek atmaz. */
+  function field(name) { var e = document.querySelector("form [name=\"" + name + "\"]"); return e; }
+  function msg(name) { var ta = field(name); return ta && ta.matches("textarea[data-msg]") ? modelFor(ta).model : null; }
+  function said(text) { return { author: user || (en ? "Member" : "Üye"), bot: false, content: text }; }
+  function sys(icon, text) { return { system: text, icon: icon }; }
+  function checked(name) { var e = field(name); return !!(e && e.checked); }
+  function v(name) { var e = field(name); return e ? String(e.value || "").trim() : ""; }
+  var SIMS = {
+    karsilama: function () {
+      return [sys("📥", en ? "{kullanıcı} joined the server." : "{kullanıcı} sunucuya katıldı."), msg("welcome_message"),
+        checked("dm") ? msg("dm_message") : null, { skip: en ? "a few days" : "birkaç gün" },
+        sys("📤", en ? "{kullanıcı} left the server." : "{kullanıcı} sunucudan ayrıldı."), msg("goodbye_message")];
+    },
+    "ozel-komutlar": function () { return [said("!" + (v("cmd_name") || "komut") + (en ? " hello" : " merhaba")), msg("cmd_response")]; },
+    otocevap: function () { return [said(v("reply_trigger") || (en ? "hello" : "selam")), msg("reply_text")]; },
+    seviye: function () {
+      var m = msg("message"), dm = v("announce") === "dm";
+      if (m && dm) m.dm = true;
+      return [said(en ? "gg everyone!" : "herkese iyi oyunlar!"), sys("⭐", en ? "{kullanıcı} reached level 5." : "{kullanıcı} 5. seviyeye ulaştı."), m];
+    },
+    zamanlayici: function () {
+      var every = (v("timer_every") || "1") + " " + (v("timer_unit") === "minutes" ? (en ? "minutes" : "dakika") : (en ? "hours" : "saat"));
+      return [msg("timer_message"), { skip: every }, msg("timer_message"), { skip: every }, msg("timer_message")];
+    },
+    "dogum-gunu": function () {
+      return [sys("🎂", en ? "It's {kullanıcı}'s birthday today." : "Bugün {kullanıcı} kullanıcısının doğum günü."), msg("message")];
+    },
+    biletler: function () { return [sys("🎫", en ? "{kullanıcı} opened a ticket." : "{kullanıcı} bir bilet açtı."), msg("intro")]; },
+    topluluk: function () { return [sys("💎", en ? "{kullanıcı} boosted the server." : "{kullanıcı} sunucuya takviye yaptı."), msg("boost_message")]; }
+  };
+  var sim = SIMS[box.dataset.slug];
+  if (sim) {
+    var tryBtn = document.createElement("button");
+    tryBtn.type = "button";
+    tryBtn.className = "btn ghost dsimbtn";
+    tryBtn.textContent = en ? "▶ Try it" : "▶ Dene";
+    var stage = document.createElement("div");
+    stage.hidden = true;
+    tryBtn.addEventListener("click", function () {
+      stage.hidden = false;
+      AxDiscord.play(stage, sim().filter(Boolean), ctx);
+    });
+    box.append(tryBtn, stage);
   }
   document.querySelectorAll(".msged").forEach(function (ed) {
     var ta = ed.querySelector("textarea");
@@ -331,7 +483,12 @@
       });
     });
   });
-  // "Geri al" (form.reset) sonrası önizleme de dönsün.
+  // Biçimi değiştiren onay kutusu (data-pv-when) ve "Geri al" (form.reset) sonrası önizleme de dönsün.
+  ["change", "input"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (current && e.target.name && (e.target.name === current.dataset.pvWhen || e.target.name === current.dataset.pvTitleFrom)) render();
+    });
+  });
   document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
   render();
 })();
@@ -460,13 +617,88 @@
     box.append(ul);
     return box;
   };
-  function render(box, data) {
+  // Seçicilerdeki adlar: akıştaki <@&id> / <#id> hapları gerçek rol / kanal adıyla görünsün.
+  const names = pick => {
+    const map = {};
+    document.querySelectorAll("select[data-pick=" + pick + "] option").forEach(o => {
+      if (o.value) map[o.value] = o.textContent.replace(/^[@#]\s*/, "").trim();
+    });
+    return map;
+  };
+  const simCtx = () => ({ en, user: T("Test üyesi", "Test member"), roles: names("rol"), channels: names("kanal") });
+  const botName = () => (document.getElementById("onizleme") || { dataset: {} }).dataset.bot || "AxBot";
+  // Tetikleyici olayın akıştaki ilk adımı (automations::Trigger kodları).
+  const EVENTS = {
+    member_join: ["📥", T("{kullanıcı} sunucuya katıldı.", "{kullanıcı} joined the server.")],
+    member_leave: ["📤", T("{kullanıcı} sunucudan ayrıldı.", "{kullanıcı} left the server.")],
+    role_added: ["➕", T("{kullanıcı} bir rol aldı.", "{kullanıcı} got a role.")],
+    role_removed: ["➖", T("{kullanıcı} bir rolü kaybetti.", "{kullanıcı} lost a role.")],
+    reaction: ["😀", T("{kullanıcı} bir mesaja tepki verdi.", "{kullanıcı} reacted to a message.")],
+    thread_created: ["🧵", T("{kullanıcı} bir alt başlık açtı.", "{kullanıcı} created a thread.")],
+    stream_went_live: ["🔴", T("Yayın başladı.", "The stream went live.")],
+    stream_went_offline: ["⚫", T("Yayın bitti.", "The stream ended.")]
+  };
+  /* Otomasyon adımları: { trigger, content, emoji, matched, actions: [{ kind, preview }] } → oynatıcı adımları.
+     Sunucudaki deneme (dry-run) sonucu da hazır şablonların kayıtlı demosu da bunu kullanır. */
+  function automationSteps(spec) {
+    const steps = [], sys = (icon, text, muted) => steps.push({ system: text, icon, muted });
+    if (spec.trigger === "message") steps.push({ author: T("Test üyesi", "Test member"), bot: false, content: spec.content || T("merhaba", "hello") });
+    else {
+      const ev = EVENTS[spec.trigger] || ["⚡", T("Olay: ", "Event: ") + (spec.trigger || "?")];
+      sys(ev[0], ev[1] + (spec.trigger === "reaction" && spec.emoji ? " " + spec.emoji : ""));
+    }
+    if (spec.matched === false) { sys("⏸", T("Koşullar eşleşmedi; bot hiçbir şey yapmaz.", "Conditions not matched; the bot does nothing."), true); return steps; }
+    const rest = text => String(text || "").replace(/^[^:]*:\s*/, "");
+    (spec.actions || []).forEach(a => {
+      switch (a.kind) {
+        case "message": steps.push({ author: botName(), content: a.preview }); break;
+        case "dm": steps.push({ author: botName(), dm: true, content: a.preview }); break;
+        case "add_roles": sys("➕", T("{kullanıcı} rol aldı: ", "{kullanıcı} got roles: ") + rest(a.preview)); break;
+        case "remove_roles": sys("➖", T("{kullanıcı} rolü alındı: ", "{kullanıcı} lost roles: ") + rest(a.preview)); break;
+        case "react": sys("😀", T("Mesaja tepki eklendi: ", "Reaction added: ") + rest(a.preview)); break;
+        case "thread": sys("🧵", T("Alt başlık açıldı: ", "Thread created: ") + rest(a.preview)); break;
+        case "delete": sys("🗑", T("Tetikleyen mesaj silindi.", "The triggering message was deleted.")); break;
+        case "webhook": sys("🔗", T("Webhook isteği gönderilir.", "A webhook request is sent.")); break;
+        default: sys("•", (a.action_type || a.kind) + ": " + a.preview);
+      }
+    });
+    return steps;
+  }
+  // Simülatör akışı (G5.5): sunucunun deneme sonucu, oynatıcıyla adım adım.
+  function timeline(data, trigger, content) {
+    const view = el("div");
+    if (typeof AxDiscord === "undefined") return view;
+    AxDiscord.play(view, automationSteps({ trigger, content, matched: data.matched, actions: data.planned_actions }), simCtx());
+    return view;
+  }
+  // Hazır otomasyon şablonlarının kayıtlı demosu: şablon alanlarından (a_*) adımlar, sunucuya gitmeden.
+  document.querySelectorAll("[data-demo]").forEach(b => b.addEventListener("click", () => {
+    let f = {};
+    try { f = JSON.parse(b.dataset.demo); } catch (e) { return; }
+    const fill = s => String(s || "").split("{isim}").join(T("Test üyesi", "Test member")).split("{sunucu}").join(document.querySelector("#onizleme")?.dataset.guild || T("Sunucu", "Server"));
+    const actions = [];
+    if (f.a_message) actions.push({ kind: "message", preview: fill(f.a_message) });
+    if (f.a_dm) actions.push({ kind: "dm", preview: fill(f.a_dm) });
+    if (f.a_react) actions.push({ kind: "react", preview: ": " + f.a_react });
+    if (f.a_thread) actions.push({ kind: "thread", preview: ": " + fill(f.a_thread) });
+    const box = document.getElementById("demo-box");
+    if (!box || typeof AxDiscord === "undefined") return;
+    box.hidden = false;
+    const title = document.createElement("p");
+    title.className = "note";
+    title.textContent = T("Kayıtlı demo: ", "Recorded demo: ") + b.textContent.replace(/^▶\s*/, "");
+    const view = document.createElement("div");
+    box.replaceChildren(title, view);
+    AxDiscord.play(view, automationSteps({ trigger: f.a_trigger, content: f.a_keyword ? T("Bir sorum var", "I have a question") + " " + f.a_keyword : "", emoji: f.a_emoji, actions }), simCtx());
+  }));
+  function render(box, data, trigger, content) {
     const wrap = el("div");
     wrap.style.cssText = "background:var(--sunken);border:1px solid var(--line);border-radius:6px;padding:10px;font-size:.85em";
     const badge = data.matched
       ? el("b", T("● Koşullar eşleşti (eylemler çalıştırılır)", "● Conditions matched (actions would run)"), "var(--ok)")
       : el("b", T("○ Koşullar eşleşmedi (eylemler çalıştırılmaz)", "○ Conditions not matched (actions would not run)"), "var(--err)");
     const head = el("div"); head.style.marginBottom = "8px"; head.append(badge); wrap.append(head);
+    wrap.append(timeline(data, trigger, content));
     wrap.append(list(T("Koşul kontrolleri:", "Condition checks:"), (data.condition_results || []).map(c => {
       const li = el("li");
       li.append(el("span", c.passed ? "✓ " : "✗ ", c.passed ? "var(--ok)" : "var(--err)"), el("b", c.name + ": "), document.createTextNode(c.reason));
@@ -528,7 +760,7 @@
         }),
       });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      render(box, await r.json());
+      render(box, await r.json(), run.dataset.trigger, value("content").value);
     } catch (err) {
       box.replaceChildren(el("span", T("Simülasyon isteği başarısız: ", "Simulation request failed: ") + err.message, "var(--err)"));
     } finally {
