@@ -24,6 +24,8 @@ mod customcmd;
 mod data;
 mod db;
 mod economy;
+mod engage;
+mod teamup;
 mod error;
 mod eventlog;
 mod events;
@@ -534,9 +536,11 @@ async fn run() -> anyhow::Result<()> {
                     let redis = redis.clone();
                     let settings = plugin_settings.clone();
                     let leveling = Arc::clone(&leveling);
+                    let ai = Arc::clone(&ai);
                     async move {
                         tokio::time::sleep(Duration::from_secs(65)).await;
-                        community::spawn_seasons(ctx, db, redis, settings, leveling);
+                        community::spawn_seasons(ctx.clone(), db.clone(), redis.clone(), settings.clone(), leveling);
+                        engage::spawn(ctx, db, redis, settings, ai);
                     }
                 });
                 tokio::spawn({

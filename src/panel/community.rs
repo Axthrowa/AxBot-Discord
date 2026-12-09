@@ -157,6 +157,46 @@ pub async fn community_fields(state: &WebState, guild_id: GuildId, options: &Opt
             "Discord'un kendi takviyeci rolüne ek olarak verilir (isteğe bağlı). Takviye bitince Discord kendi rolünü alır; bu rol kalır.",
         ),
     ));
+    let mode_options: String = crate::engage::QuestionMode::ALL
+        .iter()
+        .map(|m| format!("<option value=\"{}\"{}>{}</option>", m.key(), if crate::engage::QuestionMode::from_key(&settings.qotd_mode) == *m { " selected" } else { "" }, m.label()))
+        .collect();
+    tabs.add("Etkileşim", &section(
+        "Günün sorusu",
+        field("Kanal", &channel_opt(options, "qotd_channel", settings.qotd_channel), "Her gün bir soru ya da \"hangisini seçerdin?\" anketi gönderilir. Boşsa kapalı.")
+            + &field("Tür", &format!("<select name=\"qotd_mode\">{mode_options}</select>"), "")
+            + &field(
+                "Saat (Türkiye)",
+                &format!("<input type=\"number\" name=\"qotd_hour\" value=\"{}\" min=\"0\" max=\"23\">", settings.qotd_hour.unwrap_or(crate::engage::DEFAULT_QOTD_HOUR)),
+                "",
+            )
+            + &checkbox("qotd_thread", settings.qotd_thread, "Her soruya tartışma alt başlığı aç")
+            + "<p class=\"note\">Saate göre cevap: otomatik cevap ve özel komutlarda <code>{saat}</code> ve <code>{gün}</code> kullanılabilir,                ör. <code>{eğer:{saat}&lt;12|Günaydın ☀️ https://…/sabah.gif|İyi akşamlar 🌙}</code>.</p>"
+            + &field(
+                "Kendi soruların",
+                &format!("<textarea name=\"qotd_questions\" rows=\"5\" placeholder=\"Satır başına bir soru\">{}</textarea>", escape(&settings.qotd_questions.join("\n"))),
+                &format!("Satır başına bir soru (en fazla {}). Önce bunlar sorulur, sonra hazır Türkçe liste.", crate::engage::MAX_CUSTOM_QUESTIONS),
+            ),
+    ));
+    tabs.add("Etkileşim", &section(
+        "Haftalık özet ve haftanın üyesi",
+        field("Özet kanalı", &channel_opt(options, "recap_channel", settings.recap_channel), "Her Pazartesi geçen haftanın mesaj, ses, giriş / çıkış sayıları ile en aktif kanal ve üyeleri yazılır.")
+            + &field(
+                "Haftanın üyesi rolü",
+                &Options::select("weekly_role", &options.roles, "@ ", settings.weekly_role, "— Yok —"),
+                "Haftanın XP birincisine verilir, bir sonraki hafta yeni birinciye geçer. Ödüller sekmesindeki sezon kanalı seçili olmalı.",
+            )
+            + &checkbox("recap_ai", settings.recap_ai, "Özete yapay zekâ yorumu ekle (modele yalnız sayılar gider)")
+            + &checkbox("thanks_rep", settings.thanks_rep, "Teşekkür puanı: \"teşekkürler @üye\" yazılınca ya da teşekkürle yanıt verilince üyeye itibar ver (günde bir, 💖)"),
+    ));
+    tabs.add("Etkileşim", &section(
+        "DISBOARD öne çıkarma hatırlatıcısı",
+        checkbox("bump_enabled", settings.bump_enabled, "Açık: <code>/bump</code> yapana teşekkür et, 2 saat sonra hatırlat")
+            + &field("Hatırlatmada etiketlenecek rol", &Options::select("bump_role", &options.roles, "@ ", settings.bump_role, "— Etiketleme —"), "")
+            + &field("Öne çıkarana para", &format!("<input type=\"number\" name=\"bump_reward\" value=\"{}\" min=\"0\" max=\"{}\">", settings.bump_reward, crate::engage::MAX_BUMP_REWARD), "0 = yok.")
+            + &field("Öne çıkarana XP", &format!("<input type=\"number\" name=\"bump_xp\" value=\"{}\" min=\"0\" max=\"{}\">", settings.bump_xp, crate::engage::MAX_BUMP_REWARD), "0 = yok.")
+            + "<p class=\"note\">DISBOARD botu sunucuda olmalı. Hatırlatma, öne çıkarmanın yapıldığı kanala gönderilir.</p>",
+    ));
     Ok((tabs.render(), settings.is_active()))
 }
 
@@ -176,6 +216,10 @@ pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'
         return Err("metin");
     }
     let boost_role = input.id("boost_role", &input.options.roles, "rol")?;
+    let qotd_questions = crate::engage::parse_questions(input.raw("qotd_questions"))?;
+    let qotd_hour = u8::try_from(input.number("qotd_hour", 0, 23)?).map_err(|_| "sayi")?;
+    let bump_reward = if input.raw("bump_reward").is_empty() { 0 } else { input.number("bump_reward", 0, crate::engage::MAX_BUMP_REWARD)? };
+    let bump_xp = if input.raw("bump_xp").is_empty() { 0 } else { input.number("bump_xp", 0, crate::engage::MAX_BUMP_REWARD)? };
 
     let current = state.settings.get::<CommunitySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let mut settings = (*current).clone();
@@ -197,6 +241,19 @@ pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'
     settings.boost_channel = boost_channel;
     settings.boost_message = boost_message;
     settings.boost_role = boost_role;
+    settings.qotd_channel = input.channel("qotd_channel")?.map(ChannelId::get);
+    settings.qotd_mode = crate::engage::QuestionMode::from_key(input.raw("qotd_mode")).key().to_owned();
+    settings.qotd_hour = Some(qotd_hour);
+    settings.qotd_thread = input.checked("qotd_thread");
+    settings.qotd_questions = qotd_questions;
+    settings.recap_channel = input.channel("recap_channel")?.map(ChannelId::get);
+    settings.weekly_role = input.id("weekly_role", &input.options.roles, "rol")?;
+    settings.bump_enabled = input.checked("bump_enabled");
+    settings.recap_ai = input.checked("recap_ai");
+    settings.thanks_rep = input.checked("thanks_rep");
+    settings.bump_role = input.id("bump_role", &input.options.roles, "rol")?;
+    settings.bump_reward = bump_reward;
+    settings.bump_xp = bump_xp;
     state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
 }
 

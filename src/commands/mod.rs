@@ -39,6 +39,7 @@ mod social;
 mod stocks;
 mod streams;
 mod tools;
+mod teamup;
 mod tickets;
 mod utility;
 mod voice_tools;

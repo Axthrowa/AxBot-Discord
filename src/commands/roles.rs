@@ -27,6 +27,7 @@ const MAX_PENDING: i64 = 500;
         "super::community::otorol",
         "super::community::rol_paneli",
         "super::utility::rol_bilgi",
+        "super::teamup::etiket_paneli",
         "sureli_ver",
         "sureli_al",
         "sureliler",
