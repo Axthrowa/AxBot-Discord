@@ -1822,5 +1822,20 @@
  "Sunucu kuralları (isteğe bağlı)": "Server rules (optional)",
  "Kanallar arası spam": "Cross-channel spam",
  "Aşırı ek": "Too many attachments",
- "Nasıl çalışır?": "How does it work?"
+ "Nasıl çalışır?": "How does it work?",
+ "Ya da günün saatleri": "Or times of day",
+ "Hangi günler (saatli gönderimde; boşsa her gün)": "Which days (for timed sending; empty = every day)",
+ "Başlangıç": "Start",
+ "Bitiş": "End",
+ "Şimdi dene": "Try now",
+ "Doğum yılı zorunlu (yukarıdaki seçenek açıkken)": "Birth year required (when the option above is on)",
+ "Sunucu yıldönümü": "Server anniversary",
+ "Üyelerin katılım yıldönümünü kutla": "Celebrate members' join anniversaries",
+ "Yıldönümü kanalı": "Anniversary channel",
+ "Yıldönümü mesajı": "Anniversary message",
+ "Yeni odaların varsayılanları": "Defaults for new rooms",
+ "Oda adı": "Room name",
+ "Kişi sınırı": "User limit",
+ "Ses kalitesi (kbps)": "Audio quality (kbps)",
+ "Para / hesap": "Coin / account"
 }

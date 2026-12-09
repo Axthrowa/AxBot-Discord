@@ -25,6 +25,42 @@ pub const PREFIX: &str = "tempvoice:";
 /// Butonla açılan odaya katılmak için süre; içine hiç girilmemiş oda bu süreden önce silinmez.
 const GRACE: Duration = Duration::from_secs(60);
 
+/// Yeni odaların varsayılanları (panelden). Oda kanalı `guild_settings.tempvoice_hub_id`'dedir.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TempVoiceSettings {
+    /// Boşsa `DEFAULT_NAME`. Değişkenler: `{kullanıcı}`, `{sayı}` (sunucudaki kaçıncı oda).
+    pub name_template: String,
+    /// Kişi sınırı (0 = sınırsız, en fazla 99).
+    pub user_limit: u32,
+    /// Ses kalitesi kbps (0 = Discord varsayılanı); takviye seviyesinin izin verdiğine indirilir.
+    pub bitrate_kbps: u32,
+}
+
+impl crate::settings::PluginConfig for TempVoiceSettings {
+    const KEY: &'static str = "tempvoice";
+}
+
+pub const DEFAULT_NAME: &str = "🔊 {kullanıcı} odası";
+
+impl TempVoiceSettings {
+    pub fn room_name(&self, display: &str, number: usize) -> String {
+        let template = if self.name_template.trim().is_empty() { DEFAULT_NAME } else { self.name_template.as_str() };
+        let name = template.replace("{kullanıcı}", display).replace("{kullanici}", display).replace("{sayı}", &number.to_string()).replace("{sayi}", &number.to_string());
+        name.chars().take(100).collect()
+    }
+}
+
+/// Takviye seviyesine göre en yüksek ses kalitesi (kbps).
+pub fn max_bitrate_kbps(tier: serenity::PremiumTier) -> u32 {
+    match tier {
+        serenity::PremiumTier::Tier1 => 128,
+        serenity::PremiumTier::Tier2 => 256,
+        serenity::PremiumTier::Tier3 => 384,
+        _ => 96,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Room {
     guild_id: GuildId,
@@ -101,7 +137,8 @@ impl TempVoice {
         let _guard = self.lock.lock().await;
         if let (Some(hub), Some(joined)) = (hub, new.channel_id) {
             if hub == joined {
-                if let Err(e) = self.open_room(ctx, &data.db, guild_id, hub, new.user_id, new.member.as_ref()).await {
+                let defaults = data.settings.get::<TempVoiceSettings>(&data.db, guild_id).await.unwrap_or_default();
+                if let Err(e) = self.open_room(ctx, &data.db, &defaults, guild_id, hub, new.user_id, new.member.as_ref()).await {
                     warn!(guild = %guild_id, error = ?e, "Geçici oda açılamadı");
                 }
             }
@@ -110,10 +147,12 @@ impl TempVoice {
     }
 
     /// Yeni geçici ses odası açar ve üyeyi oraya taşır.
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_room(
         &self,
         ctx: &serenity::Context,
         db: &PgPool,
+        defaults: &TempVoiceSettings,
         guild_id: GuildId,
         hub: ChannelId,
         user: UserId,
@@ -129,8 +168,9 @@ impl TempVoice {
             let _ = self.forget(db, room).await;
         }
 
-        let (category, display, avatar_url) = {
+        let (category, display, avatar_url, max_kbps) = {
             let guild = ctx.cache.guild(guild_id);
+            let max_kbps = guild.as_ref().map_or(96, |g| max_bitrate_kbps(g.premium_tier));
             let category = guild.as_ref().and_then(|g| g.channels.get(&hub)).and_then(|c| c.parent_id);
             let display = member
                 .map(|m| m.display_name().to_owned())
@@ -139,7 +179,7 @@ impl TempVoice {
             let avatar = member.and_then(|m| m.user.avatar_url()).unwrap_or_else(|| {
                 guild.as_ref().and_then(|g| g.members.get(&user)).and_then(|m| m.user.avatar_url()).unwrap_or_default()
             });
-            (category, display, avatar)
+            (category, display, avatar, max_kbps)
         };
 
         let manage = Permissions::VIEW_CHANNEL
@@ -160,11 +200,17 @@ impl TempVoice {
                 kind: PermissionOverwriteType::Member(bot_id),
             },
         ];
-        let name = format!("🔊 {display} odası").chars().take(100).collect::<String>();
-        let mut builder = CreateChannel::new(name)
+        let number = self.rooms.iter().filter(|r| r.guild_id == guild_id).count() + 1;
+        let mut builder = CreateChannel::new(defaults.room_name(&display, number))
             .kind(ChannelType::Voice)
             .permissions(overwrites)
             .audit_log_reason("Geçici ses odası");
+        if defaults.user_limit > 0 {
+            builder = builder.user_limit(defaults.user_limit.min(99));
+        }
+        if defaults.bitrate_kbps > 0 {
+            builder = builder.bitrate(defaults.bitrate_kbps.clamp(8, max_kbps) * 1000);
+        }
         if let Some(category) = category {
             builder = builder.category(category);
         }
@@ -415,7 +461,8 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
         interaction
             .create_response(ctx, CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true)))
             .await?;
-        let channel_id = match data.tempvoice.open_room(ctx, &data.db, guild_id, hub, user, interaction.member.as_ref()).await {
+        let defaults = data.settings.get::<TempVoiceSettings>(&data.db, guild_id).await.unwrap_or_default();
+        let channel_id = match data.tempvoice.open_room(ctx, &data.db, &defaults, guild_id, hub, user, interaction.member.as_ref()).await {
             Ok(c) => c,
             Err(e) => {
                 warn!(guild = %guild_id, error = ?e, "Geçici oda açılamadı");
@@ -702,4 +749,19 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn room_names_and_bitrate() {
+        let defaults = TempVoiceSettings::default();
+        assert_eq!(defaults.room_name("Ali", 2), "🔊 Ali odası");
+        let custom = TempVoiceSettings { name_template: "🎮 Oda #{sayı} · {kullanıcı}".to_owned(), ..TempVoiceSettings::default() };
+        assert_eq!(custom.room_name("Ali", 3), "🎮 Oda #3 · Ali");
+        assert_eq!(max_bitrate_kbps(serenity::PremiumTier::Tier0), 96);
+        assert_eq!(max_bitrate_kbps(serenity::PremiumTier::Tier2), 256);
+    }
 }
