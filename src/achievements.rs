@@ -332,7 +332,16 @@ pub async fn bump(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user:
         settings: &data.settings,
         leveling: &data.leveling,
     };
-    bump_with(actx, guild_id, user, kind, amount, channel).await;
+    let unlocked = bump_with(actx, guild_id, user, kind, amount, channel).await;
+    for title in unlocked {
+        let facts = crate::automations::Facts {
+            trigger: crate::automations::Trigger::AchievementUnlocked,
+            channel: channel.map(ChannelId::get),
+            content: &title,
+            ..crate::automations::Facts::default()
+        };
+        crate::automations::run(ctx, data, crate::automations::Event::new(guild_id, user, facts)).await;
+    }
 }
 
 /// Arka plan görevleri veya kısmi durumlar için `Data` referansı olmadan başarım sayacını artıran yardımcı.
@@ -343,19 +352,20 @@ pub async fn bump_with(
     kind: Kind,
     amount: u64,
     channel: Option<ChannelId>,
-) {
+) -> Vec<String> {
+    let mut unlocked = Vec::new();
     if user.bot || amount == 0 {
-        return;
+        return unlocked;
     }
     let settings: Arc<AchievementSettings> = match actx.settings.get(actx.db, guild_id).await {
         Ok(settings) => settings,
         Err(e) => {
             warn!(guild = %guild_id, error = ?e, "Başarım ayarları okunamadı");
-            return;
+            return unlocked;
         }
     };
     if !settings.enabled {
-        return;
+        return unlocked;
     }
     let mut conn = actx.redis.clone();
     let new: redis::RedisResult<i64> = redis::cmd("HINCRBY")
@@ -368,15 +378,17 @@ pub async fn bump_with(
         Ok(new) => u64::try_from(new).unwrap_or(0),
         Err(e) => {
             debug!(error = %e, "Başarım sayacı güncellenemedi");
-            return;
+            return unlocked;
         }
     };
     let old = new.saturating_sub(amount);
     let now = serenity::Timestamp::now().unix_timestamp();
     let definitions = settings.definitions();
     for (definition, step) in crossed(&definitions, kind, old, new, now) {
-        if let Err(e) = unlock_with(&actx, guild_id, user, definition, &step, &settings, channel).await {
-            warn!(guild = %guild_id, user = %user.id, key = definition.key, error = ?e, "Başarım kaydedilemedi");
+        match unlock_with(&actx, guild_id, user, definition, &step, &settings, channel).await {
+            Ok(true) => unlocked.push(definition.title(&step)),
+            Ok(false) => {}
+            Err(e) => warn!(guild = %guild_id, user = %user.id, key = definition.key, error = ?e, "Başarım kaydedilemedi"),
         }
     }
     if settings.near_notice && settings.announce {
@@ -385,6 +397,7 @@ pub async fn bump_with(
             deliver(&actx, user, &settings, channel, text).await;
         }
     }
+    unlocked
 }
 
 async fn unlock_with(
@@ -395,7 +408,7 @@ async fn unlock_with(
     step: &Step,
     settings: &AchievementSettings,
     channel: Option<ChannelId>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let inserted = sqlx::query("INSERT INTO member_achievements (guild_id, user_id, key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
         .bind(snowflake(guild_id.get())?)
         .bind(snowflake(user.id.get())?)
@@ -405,7 +418,7 @@ async fn unlock_with(
         .rows_affected();
     // Sayaç sıfırlanıp yeniden geçildiyse başarım ikinci kez verilmez.
     if inserted == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut rewards = Vec::new();
@@ -418,7 +431,7 @@ async fn unlock_with(
         let text = render_message(template, (&user.id.mention().to_string(), &name), &definition.title(step), step, definition.kind, step.threshold, &rewards);
         deliver(actx, user, settings, channel, text).await;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Ödülleri verir; duyuruda gösterilecek açıklamaları döner.

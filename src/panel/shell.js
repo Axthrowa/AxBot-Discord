@@ -658,13 +658,20 @@
     reaction: ["😀", T("{kullanıcı} bir mesaja tepki verdi.", "{kullanıcı} reacted to a message.")],
     thread_created: ["🧵", T("{kullanıcı} bir alt başlık açtı.", "{kullanıcı} created a thread.")],
     stream_went_live: ["🔴", T("Yayın başladı.", "The stream went live.")],
-    stream_went_offline: ["⚫", T("Yayın bitti.", "The stream ended.")]
+    stream_went_offline: ["⚫", T("Yayın bitti.", "The stream ended.")],
+    button_press: ["🔘", T("{kullanıcı} düğmeye bastı.", "{kullanıcı} pressed the button.")],
+    message_deleted: ["🗑", T("{kullanıcı} bir mesajını sildi.", "{kullanıcı} deleted a message.")],
+    voice_join: ["🎙", T("{kullanıcı} ses kanalına girdi.", "{kullanıcı} joined a voice channel.")],
+    voice_leave: ["🔇", T("{kullanıcı} ses kanalından çıktı.", "{kullanıcı} left a voice channel.")],
+    scheduled: ["⏰", T("Saat geldi.", "It is time.")],
+    level_up: ["🆙", T("{kullanıcı} seviye atladı.", "{kullanıcı} levelled up.")],
+    achievement_unlocked: ["🏆", T("{kullanıcı} bir başarım açtı.", "{kullanıcı} unlocked an achievement.")]
   };
   /* Otomasyon adımları: { trigger, content, emoji, matched, actions: [{ kind, preview }] } → oynatıcı adımları.
      Sunucudaki deneme (dry-run) sonucu da hazır şablonların kayıtlı demosu da bunu kullanır. */
   function automationSteps(spec) {
     const steps = [], sys = (icon, text, muted) => steps.push({ system: text, icon, muted });
-    if (spec.trigger === "message") steps.push({ author: T("Test üyesi", "Test member"), bot: false, content: spec.content || T("merhaba", "hello") });
+    if (spec.trigger === "message" || spec.trigger === "message_edited") steps.push({ author: T("Test üyesi", "Test member"), bot: false, content: spec.content || T("merhaba", "hello") });
     else {
       const ev = EVENTS[spec.trigger] || ["⚡", T("Olay: ", "Event: ") + (spec.trigger || "?")];
       sys(ev[0], ev[1] + (spec.trigger === "reaction" && spec.emoji ? " " + spec.emoji : ""));
@@ -681,6 +688,15 @@
         case "thread": sys("🧵", T("Alt başlık açıldı: ", "Thread created: ") + rest(a.preview)); break;
         case "delete": sys("🗑", T("Tetikleyen mesaj silindi.", "The triggering message was deleted.")); break;
         case "webhook": sys("🔗", T("Webhook isteği gönderilir.", "A webhook request is sent.")); break;
+        case "wait": sys("⏳", a.preview, true); break;
+        case "reply": steps.push({ author: botName(), content: a.preview }); break;
+        case "ephemeral": steps.push({ author: botName(), ephemeral: true, content: a.preview }); break;
+        case "xp": sys("✨", "{kullanıcı}: " + a.preview); break;
+        case "money": sys("💰", "{kullanıcı}: " + a.preview); break;
+        case "pin": sys("📌", T("Mesaj sabitlendi.", "The message was pinned.")); break;
+        case "unreact": sys("↩", T("Tepki kaldırıldı.", "The reaction was removed.")); break;
+        case "nick": sys("🏷", T("Takma ad: ", "Nickname: ") + a.preview.split("{isim}").join(T("Test üyesi", "Test member"))); break;
+        case "timeout": sys("🔇", T("{kullanıcı} susturuldu: ", "{kullanıcı} timed out: ") + a.preview); break;
         default: sys("•", (a.action_type || a.kind) + ": " + a.preview);
       }
     });
@@ -704,6 +720,13 @@
     if (f.a_react) actions.push({ kind: "react", preview: ": " + f.a_react });
     if (f.a_thread) actions.push({ kind: "thread", preview: ": " + fill(f.a_thread) });
     if (f.a_delete === "1") actions.push({ kind: "delete", preview: "" });
+    if (f.a_delay) actions.unshift({ kind: "wait", preview: T("Eylemler " + f.a_delay + " dakika sonra yapılır.", "Actions run after " + f.a_delay + " minutes.") });
+    if (f.a_reply) actions.push({ kind: "reply", preview: fill(f.a_reply).split("{mesaj}").join("5") });
+    if (f.a_ephemeral) actions.push({ kind: "ephemeral", preview: fill(f.a_ephemeral) });
+    if (f.a_xp) actions.push({ kind: "xp", preview: "+" + f.a_xp + " XP" });
+    if (f.a_pin === "1") actions.push({ kind: "pin", preview: "" });
+    if (f.a_unreact === "1") actions.push({ kind: "unreact", preview: "" });
+    if (f.a_nick_add) actions.push({ kind: "nick", preview: f.a_nick_add + "{isim}" });
     const box = document.getElementById("demo-box");
     if (!box || typeof AxDiscord === "undefined") return;
     box.hidden = false;
