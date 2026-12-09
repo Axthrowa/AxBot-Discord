@@ -30,7 +30,12 @@ mod welcome;
 mod templates;
 mod translate;
 mod recordings;
+mod board_admin;
+mod notices;
 mod role_invite;
+mod welcome_channel;
+mod verify_wizard;
+mod slash;
 mod transcripts;
 pub mod transfer;
 mod wizard;
@@ -191,10 +196,14 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}", get(pages::guild))
         .route("/panel/sunucu/{guild}/eklenti/{slug}", get(plugins::page).post(plugins::save))
         .route("/panel/sunucu/{guild}/modul/{slug}", post(plugins::toggle_module))
-        .route("/panel/sunucu/{guild}/siralama", get(levels::leaderboard))
+        .route("/panel/sunucu/{guild}/siralama", get(levels::leaderboard).post(board_admin::action))
         .route("/panel/sunucu/{guild}/kart-onizleme", get(welcome::card_preview))
         .route("/panel/sunucu/{guild}/davet-olustur", get(role_invite::page).post(role_invite::create))
+        .route("/panel/sunucu/{guild}/dogrulama-sihirbazi", post(verify_wizard::run))
+        .route("/panel/sunucu/{guild}/komutlar", get(slash::page).post(slash::resync))
         .route("/siralama/{guild}", get(levels::public_leaderboard))
+        .route("/siralama/{guild}/afis.jpg", get(board_admin::banner))
+        .route("/davet/{code}", get(board_admin::invite_page))
         .route("/panel/loglar", get(pages::logs))
         .route("/panel/api/loglar", get(pages::logs_api))
         .route("/panel/sistem", get(pages::system))
@@ -210,6 +219,8 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/sablon-olustur", post(templates::create_template))
         .route("/panel/sunucu/{guild}/sablon-disa-aktar", get(templates::export_json))
         .route("/panel/sunucu/{guild}/saglik", get(health::page))
+        .route("/panel/bildirimler", get(notices::page))
+        .route("/panel/sunucu/{guild}/karsilama-kanali", get(welcome_channel::page).post(welcome_channel::save))
         .route("/panel/sunucu/{guild}/kurulum", get(wizard::page))
         .route("/panel/sunucu/{guild}/ayarlar-disa-aktar", get(transfer::export))
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))

@@ -156,6 +156,12 @@ pub fn card_text(template: &str, name: &str, guild: &str, members: u64) -> Strin
         .replace("{uye}", &members.to_string())
 }
 
+/// Sıralama afişi: resmi 1200x300'e kırparak sığdırır (JPEG).
+pub fn render_banner(img: &RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let fitted = image::DynamicImage::ImageRgba8(img.clone()).resize_to_fill(1200, 300, image::imageops::FilterType::Triangle);
+    encode_jpeg(fitted.to_rgba8())
+}
+
 fn encode_jpeg(img: RgbaImage) -> anyhow::Result<Vec<u8>> {
     let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
     let mut out = Cursor::new(Vec::new());

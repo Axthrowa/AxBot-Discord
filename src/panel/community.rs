@@ -212,7 +212,10 @@ pub async fn settings_fields(state: &WebState, guild_id: GuildId, options: &Opti
             "Sunucu sahibi ile 'Yönetici' ya da 'Sunucuyu Yönet' izni olanlar paneli zaten kullanabilir. Buradan seçtiğin rollerdeki üyeler de \
              bu sunucunun bütün panel ayarlarını değiştirebilir; yalnızca güvendiğin rolleri seç.",
         ) + "<p class=\"note\">Değişiklik en geç bir dakika içinde geçerli olur. Slash komutların izinleri Discord'dan ayarlanır: \
-             Sunucu Ayarları → Entegrasyonlar → AxBot.</p>",
+             Sunucu Ayarları → Entegrasyonlar → AxBot.</p>"
+            + &format!(
+                "<p class=\"note\">Komutlar Discord'da eksik ya da eski görünüyorsa: <a href=\"/panel/sunucu/{guild_id}/komutlar\">Slash komut tanısı ve yeniden eşitleme</a>.</p>"
+            ),
     );
     let mut out = out;
     let backup = state.settings.get::<crate::backup::BackupSettings>(&state.db, guild_id).await?;
