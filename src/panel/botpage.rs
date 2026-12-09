@@ -103,7 +103,12 @@ pub async fn ai_fields(state: &WebState, guild_id: GuildId, options: &Options) -
         super::plugins::checkbox("moderation", settings.moderation, "Gizlenmiş küfürleri yakala (ör. “a.q”, “4mk”, “s*k”)")
             + "<p class=\"note\">Kelime listesinin kaçırdığı, harflerin arasına nokta / yıldız / rakam konmuş yazımlar yapay zekâya sorulur; açıkça küfürse mesaj silinir \
                ve olay kayıt kanalına yazılır. Yalnızca şüpheli görünen mesajlar sorulur (dakikada en fazla 15), emin olunamayan mesaj silinmez. \
-               Otomatik moderasyondan muaf roller burada da muaftır.</p>",
+               Otomatik moderasyondan muaf roller burada da muaftır.</p>"
+            + &super::plugins::field(
+                "Sunucu kuralları (isteğe bağlı)",
+                &super::plugins::textarea("moderation_rules", Some(&settings.moderation_rules), "1. Hakaret yok\n2. Siyaset konuşulmaz\n3. Reklam yok"),
+                "Doluysa şüpheli mesaj bu kurallara göre de değerlendirilir; yalnız açıkça çiğneyen mesaj silinir. En fazla 1500 karakter.",
+            ),
     ));
 
     let choices = settings.choices();
@@ -163,6 +168,11 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
     let mut settings = (*current).clone();
     settings.persona = persona;
     settings.moderation = input.checked("moderation");
+    let rules = input.raw("moderation_rules").replace("\r\n", "\n");
+    if rules.chars().count() > 1500 {
+        return Err("metin");
+    }
+    settings.moderation_rules = rules.trim().to_owned();
     let knowledge = input.raw("knowledge").replace("\r\n", "\n");
     if knowledge.chars().count() > characters::MAX_KNOWLEDGE {
         return Err("metin");

@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-08", "Moderasyon eklemeleri", "Tuzak kanal, kanallar arası spam, ek sınırı, özel regex kalıpları, resim kara listesi, kelime içi yasaklı liste, bildirim önemi, acil kilit istisnaları ve kurallara bakan yapay zekâ moderasyonu."),
     ("2026-12-08", "Otomasyon 2.0", "Yeni tetikleyiciler (düğme, düzenleme, silme, ses, zamanlı, seviye, başarım), “ve / veya” koşulları, XP / para, sabitleme, kopyalama, takma ad, susturma, bekletme eylemleri ve 13 yeni şablon."),
     ("2026-12-08", "Başarımlar 2.0 ve kartlar", "10 eylem türü, kademeli başarımlar, para / rol alma ödülleri, rozet oluşturucu, herkese açık başarım sayfası; sunucunun varsayılan rütbe kartı ve seviye atlama kartı."),
     ("2026-12-07", "Kurulum araçları", "Doğrulama kurulum sihirbazı (geri alınabilir), sıralama sayfasında afiş / XP sıfırlama / \"Sunucuya katıl\", yeni rol menüsü ve otomasyon şablonları, slash komut tanısı."),

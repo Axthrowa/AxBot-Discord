@@ -125,6 +125,49 @@ pub async fn cevap_taslagi(ctx: Context<'_>, message: serenity::Message) -> Resu
     .await
 }
 
+/// Bildirim önemleri: (anahtar, ad, embed rengi).
+const SEVERITIES: [(&str, &str, u32); 3] = [("dusuk", "🟢 Düşük", 0x57F287), ("orta", "🟠 Orta", 0xE67E22), ("yuksek", "🔴 Yüksek", 0xED4245)];
+
+/// Resmi sunucunun kara listesine ekler; aynı resim yeniden yüklenince otomatik moderasyon siler (G9.4).
+#[poise::command(context_menu_command = "Resmi kara listeye al", guild_only, required_permissions = "MANAGE_MESSAGES", default_member_permissions = "MANAGE_MESSAGES")]
+pub async fn resim_kara_liste(ctx: Context<'_>, message: serenity::Message) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let images: Vec<&serenity::Attachment> = message.attachments.iter().filter(|a| a.content_type.as_deref().is_some_and(|t| t.starts_with("image/"))).collect();
+    if images.is_empty() {
+        return reply_private(ctx, "Bu mesajda resim eki yok.").await;
+    }
+    ctx.defer_ephemeral().await?;
+    let data = ctx.data();
+    let mut entries = Vec::new();
+    for image in images {
+        match crate::automod::extra::image_entry(&data.http_client, image).await {
+            Ok(entry) => entries.push(entry),
+            Err(e) => return reply_private(ctx, format!("❌ Resim okunamadı: {e}.")).await,
+        }
+    }
+    let current = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await?;
+    let mut settings = (*current).clone();
+    let before = settings.blocked_images.len();
+    for entry in entries {
+        if !settings.blocked_images.iter().any(|b| b.hash == entry.hash) {
+            settings.blocked_images.push(entry);
+        }
+    }
+    if settings.blocked_images.len() > crate::automod::rules::MAX_BLOCKED_IMAGES {
+        return reply_private(ctx, "Kara liste dolu (en fazla 100 resim); panelden eskileri kaldır.").await;
+    }
+    let added = settings.blocked_images.len() - before;
+    data.settings.set(&data.db, guild_id, settings).await?;
+    if let Err(e) = message.delete(ctx.http()).await {
+        tracing::debug!(error = %e, "Kara listeye alınan resmin mesajı silinemedi");
+    }
+    let off = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await.is_ok_and(|s| s.actions.blocked_images == crate::automod::rules::RuleAction::Off);
+    let hint = if off { " Panel → Moderasyon → Kurallar'da \"Kara listedeki resimler\" kuralını açmayı unutma." } else { "" };
+    reply_private(ctx, format!("✅ {added} resim kara listeye alındı ve mesaj silindi.{hint}")).await
+}
+
 /// Mesajı yetkililere bildirir (olay kayıt kanalına düşer).
 #[poise::command(context_menu_command = "Yetkiliye bildir", guild_only, user_cooldown = 60)]
 pub async fn bildir(ctx: Context<'_>, message: serenity::Message) -> Result<(), Error> {
@@ -139,17 +182,46 @@ pub async fn bildir(ctx: Context<'_>, message: serenity::Message) -> Result<(), 
     if message.author.id == ctx.author().id {
         return reply_private(ctx, "Kendi mesajını bildiremezsin.").await;
     }
+    // Önem derecesi (G9.8): üye seçer; 60 sn içinde seçmezse "orta" sayılır.
+    let prefix = format!("bildir:{}:", ctx.id());
+    let buttons: Vec<serenity::CreateButton> = SEVERITIES
+        .iter()
+        .map(|(key, label, _)| serenity::CreateButton::new(format!("{prefix}{key}")).label(*label).style(if *key == "yuksek" { serenity::ButtonStyle::Danger } else { serenity::ButtonStyle::Secondary }))
+        .collect();
+    let ask = ctx
+        .send(CreateReply::default().content("Bu bildirim ne kadar acil?").components(vec![serenity::CreateActionRow::Buttons(buttons)]).ephemeral(true))
+        .await?;
+    let press = serenity::ComponentInteractionCollector::new(ctx.serenity_context())
+        .author_id(ctx.author().id)
+        .filter(move |i| i.data.custom_id.starts_with(&prefix))
+        .timeout(std::time::Duration::from_secs(60))
+        .await;
+    let key = press.as_ref().and_then(|p| p.data.custom_id.rsplit(':').next()).unwrap_or("orta").to_owned();
+    if let Some(press) = &press {
+        let done = serenity::CreateInteractionResponseMessage::new().content("⏳ Gönderiliyor…").components(Vec::new());
+        let _ = press.create_response(ctx.http(), serenity::CreateInteractionResponse::UpdateMessage(done)).await;
+    } else {
+        let _ = ask.edit(ctx, CreateReply::default().content("⌛ Önem seçilmedi; \"Orta\" olarak gönderiliyor.").components(Vec::new())).await;
+    }
+    let (_, severity, colour) = SEVERITIES.iter().find(|(k, ..)| *k == key).copied().unwrap_or(SEVERITIES[1]);
+    let settings = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await?;
+    let ping = settings.report_role.filter(|r| *r != 0 && key == "yuksek").map(serenity::RoleId::new);
     let preview: String = message.content.chars().take(1000).collect();
     let embed = CreateEmbed::new()
         .title("🚩 Mesaj bildirildi")
+        .field("Önem", severity, true)
         .author(CreateEmbedAuthor::new(message.author.tag()).icon_url(message.author.face()))
         .description(if preview.is_empty() { "_(yazısız mesaj: ek ya da gömülü içerik)_".to_owned() } else { preview })
         .field("Yazan", format!("{} (`{}`)", message.author.id.mention(), message.author.id), true)
         .field("Bildiren", format!("{} (`{}`)", ctx.author().id.mention(), ctx.author().id), true)
         .field("Mesaj", format!("[Mesaja git]({})", message.link()), true)
-        .colour(serenity::Colour::RED);
-    // Bildirilen metindeki etiketler kimseyi bildirmez.
-    let sent = log.send_message(ctx.http(), CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await;
+        .colour(serenity::Colour::new(colour));
+    // Bildirilen metindeki etiketler kimseyi bildirmez; yalnız "yüksek" önemde yetkili rolü etiketlenir.
+    let mut report = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().roles(ping));
+    if let Some(role) = ping {
+        report = report.content(role.mention().to_string());
+    }
+    let sent = log.send_message(ctx.http(), report).await;
     reply_private(ctx, if sent.is_ok() { "✅ Mesaj yetkililere bildirildi. Teşekkürler." } else { "❌ Bildirim gönderilemedi; bir yetkiliye doğrudan yaz." }).await
 }
 

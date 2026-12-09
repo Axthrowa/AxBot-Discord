@@ -104,6 +104,7 @@ async fn handle_inner(
                     content: &msg.content,
                     is_edit: false,
                     media: media_of(&msg.attachments, &msg.embeds),
+                    attachments: &msg.attachments,
                 },
             )
             .await?;
@@ -205,6 +206,7 @@ async fn handle_inner(
                     content,
                     is_edit: true,
                     media,
+                    attachments: update.attachments.as_deref().unwrap_or_default(),
                 },
             )
             .await?;

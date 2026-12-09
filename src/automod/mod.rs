@@ -9,6 +9,7 @@
 //! Spam sayaçları doğrudan Redis'te tutulur.
 
 pub mod config;
+pub mod extra;
 mod filter;
 pub mod rules;
 mod spam;
@@ -135,6 +136,8 @@ pub struct Candidate<'a> {
     pub is_edit: bool,
     /// Eklerin özeti (kısıtlı kanallar için).
     pub media: Media,
+    /// Ekler (ek sınırı ve resim kara listesi için).
+    pub attachments: &'a [serenity::Attachment],
 }
 
 /// Mesaj silindiyse `true` döner.
@@ -162,6 +165,10 @@ pub async fn inspect(ctx: &serenity::Context, data: &Data, msg: Candidate<'_>) -
     if msg.roles.iter().any(|role| settings.exempt_roles.contains(&role.get())) {
         return Ok(false);
     }
+    // Tuzak kanal: başka hiçbir kurala bakılmadan.
+    if extra::honeypot(ctx, data, &msg, &settings).await {
+        return Ok(true);
+    }
 
     // Kısıtlı kanal: içerik türü uymuyorsa başka hiçbir kurala bakılmadan silinir.
     if let Some(kind) = settings.restriction(msg.channel_id.get()) {
@@ -174,6 +181,10 @@ pub async fn inspect(ctx: &serenity::Context, data: &Data, msg: Candidate<'_>) -
         if let Some(deleted) = flagged_media(ctx, data, &msg, legacy, &settings).await? {
             return Ok(deleted);
         }
+    }
+    // Ek kuralları içerik boş olsa da çalışır (yalnız resimden oluşan mesaj).
+    if let Some((violation, action)) = attachment_violation(data, &msg, legacy, &settings).await {
+        return enforce(ctx, data, &msg, violation, action, &settings).await;
     }
     if msg.content.is_empty() {
         return Ok(false);
@@ -313,8 +324,13 @@ async fn find_violation(
         }
     }
     if let Some(a) = action(Rule::BadWords) {
-        if filter.has_profanity(&automod.base, content) {
+        if filter.has_profanity(&automod.base, content) || extra::substring_hit(&settings.substring_words, content) {
             return Some((Violation::Profanity, a));
+        }
+    }
+    if let Some(a) = action(Rule::Regex) {
+        if extra::regex_hit(msg.guild_id, &settings.regex_patterns, content) {
+            return Some((Violation::Regex, a));
         }
     }
     if let Some(a) = action(Rule::Zalgo) {
@@ -346,6 +362,11 @@ async fn find_violation(
     if msg.is_edit {
         return None;
     }
+    if let Some(a) = action(Rule::CrossChannel) {
+        if extra::cross_channel(msg.guild_id, msg.author.id, msg.channel_id, content, settings.cross_channel_limit, settings.cross_channel_secs) {
+            return Some((Violation::CrossChannel, a));
+        }
+    }
     if let Some(a) = action(Rule::Repeated) {
         if content.chars().count() >= REPEAT_MIN_CHARS && is_repeated(data, msg, settings.repeat_limit).await {
             return Some((Violation::Repeated, a));
@@ -354,6 +375,25 @@ async fn find_violation(
     if let Some(a) = action(Rule::Spam) {
         if let Some(violation) = check_spam(data, msg, legacy).await {
             return Some((violation, a));
+        }
+    }
+    None
+}
+
+/// Ek sınırı ve resim kara listesi (yeni mesajlarda; düzenleme ek eklemez).
+async fn attachment_violation(data: &Data, msg: &Candidate<'_>, legacy: &AutoModSettings, settings: &ModSettings) -> Option<(Violation, RuleAction)> {
+    if msg.is_edit || msg.attachments.is_empty() {
+        return None;
+    }
+    let action = |rule: Rule| Some(settings.action(rule, legacy)).filter(|a| *a != RuleAction::Off);
+    if let Some(a) = action(Rule::Attachments) {
+        if extra::too_many_attachments(msg.attachments, settings.attachment_limit) {
+            return Some((Violation::Attachments, a));
+        }
+    }
+    if let Some(a) = action(Rule::BlockedImages) {
+        if !settings.blocked_images.is_empty() && extra::blocked_image(&data.http_client, &settings.blocked_images, msg.attachments).await {
+            return Some((Violation::BlockedImage, a));
         }
     }
     None
