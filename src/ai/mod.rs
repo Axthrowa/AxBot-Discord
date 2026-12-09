@@ -8,9 +8,12 @@
 //!   (NVIDIA: Tavily aracı, Gemini: yerleşik Google araması).
 
 pub mod assist;
+pub mod assistant;
 pub mod build;
 pub mod characters;
+pub mod modules;
 pub mod provider;
+pub mod quota;
 pub mod search;
 
 use std::collections::HashSet;
@@ -170,11 +173,28 @@ pub async fn handle_message(
         return Ok(());
     };
     // Kanalda oyun sürüyorsa yazılanlar tahmindir (adam asmaca harfleri vb.); yapay zekâ karışmaz.
-    if data.game_channels.contains(&msg.channel_id) || !ai.channels(&data.db, guild_id).await?.contains(&msg.channel_id) {
+    if data.game_channels.contains(&msg.channel_id) {
         return Ok(());
     }
-
     let bot_id = ctx.cache.current_user().id;
+    // Karakter ayarı bellekteki önbellekten okunur.
+    let characters = data.settings.get::<characters::AiSettings>(&data.db, guild_id).await.ok();
+    let chat_channel = ai.channels(&data.db, guild_id).await?.contains(&msg.channel_id);
+    // Etiket kanalları: bot yalnız etiketlenince cevap verir.
+    let mentioned = msg.mentions_user_id(bot_id) && characters.as_deref().is_some_and(|c| c.mention_channels.contains(&msg.channel_id.get()));
+    if !chat_channel && !mentioned {
+        return Ok(());
+    }
+    if let Some(settings) = characters.as_deref() {
+        let roles = msg.member.as_ref().map(|m| m.roles.clone()).unwrap_or_default();
+        if let quota::Quota::Exceeded { limit } = quota::consume(&data.redis, settings, guild_id, msg.author.id, &roles, quota::Use::Chat).await {
+            if !chat_channel || mentioned {
+                reply(ctx, msg, &quota::exceeded_text(limit)).await;
+            }
+            return Ok(());
+        }
+    }
+
     let content = msg
         .content
         .replace(&format!("<@{bot_id}>"), "")
@@ -223,8 +243,6 @@ pub async fn handle_message(
         .guild(guild_id)
         .map(|g| g.name.clone())
         .unwrap_or_else(|| "bu".to_owned());
-    // Karakter ayarı bellekteki önbellekten okunur.
-    let characters = data.settings.get::<characters::AiSettings>(&data.db, guild_id).await.ok();
     let persona = characters.as_deref().and_then(|c| c.persona_for(msg.channel_id.get()));
     let mut system = system_prompt(config, &guild_name, persona);
     if let Some(facts) = characters.as_deref().and_then(|c| characters::relevant_knowledge(&c.knowledge, &content)) {

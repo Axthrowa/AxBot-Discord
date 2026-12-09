@@ -772,6 +772,31 @@
     }
     box.replaceChildren(wrap);
   }
+  // Yapay zekâ karakter denemesi (G13).
+  document.addEventListener("click", async e => {
+    const btn = e.target.closest("[data-yz-dene]");
+    if (!btn) return;
+    const out = document.getElementById("yz-dene-sonuc");
+    const message = document.getElementById("yz-dene-mesaj")?.value || "";
+    if (!out || !message.trim()) return;
+    const csrf = btn.closest("form")?.querySelector("input[name=csrf]")?.value || "";
+    btn.disabled = true;
+    out.textContent = T("Yazıyor…", "Typing…");
+    try {
+      const r = await fetch("/panel/sunucu/" + btn.dataset.yzDene + "/yz/dene", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF": csrf },
+        body: JSON.stringify({ character: document.getElementById("yz-dene-karakter")?.value || "", message }),
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      out.textContent = (await r.json()).text;
+    } catch (err) {
+      out.textContent = T("Deneme başarısız: ", "Test failed: ") + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
   document.addEventListener("click", async e => {
     const toggle = e.target.closest("[data-dryrun-toggle]");
     if (toggle) {

@@ -55,6 +55,17 @@ C | ai otomasyon | automation | Turns a rule you describe into an automation; sa
 P | ai otomasyon | istek | request | What should happen? (e.g. give the Member role to new members)
 C | ai sunucu-kur | server-setup | AI suggests roles and channels; confirm to create the missing ones.
 P | ai sunucu-kur | açıklama | description | What kind of server? (e.g. a Valorant team server)
+C | ai asistan | assistant | AxBot Assistant: ask about or change your server (channels, roles, announcements, welcome).
+P | ai asistan | istek | request | What do you want? (e.g. open an events channel and post an announcement)
+P | ai asistan | hızlı | quick | A ready-made request
+K | ai asistan | hızlı | Sunucumda neler oluyor? | What's happening on my server?
+K | ai asistan | hızlı | Karşılama akışı kur | Set up a welcome flow
+K | ai asistan | hızlı | Starboard kur | Set up a starboard
+K | ai asistan | hızlı | Duyuru yaz ve gönder | Write and post an announcement
+K | ai asistan | hızlı | Oyun topluluğu kur | Set up a gaming community
+K | ai asistan | hızlı | Sık sorulanlara otomatik cevap kur | Set up auto-replies for FAQs
+C | ai karakter-üret | generate-character | Has the AI generate a random personality; save it as a custom character.
+P | ai karakter-üret | tema | theme | Theme (e.g. space pirate, grumpy librarian). Empty = fully random.
 C | yaz | write | Has the AI write a short text (announcement, poem, description...).
 P | yaz | istek | prompt | What should it write? (e.g. a short announcement for the server rules)
 C | hayal-et | imagine | Has the AI draw a picture of what you describe.
@@ -910,6 +921,10 @@ P | kartım referans | yorum | comment | Short comment
 C | oyun takım-ara | find-team | Look for teammates: joiners are listed, everyone is pinged when the team is full.
 P | oyun takım-ara | oyun | game | Which game / activity
 P | oyun takım-ara | kişi | size | Team size including you
+C | oyun yz-yarışma | ai-quiz | The AI asks a question and grades free-text answers written within 30 seconds.
+P | oyun yz-yarışma | konu | topic | Topic (e.g. history, football, science). Empty = general knowledge.
+C | oyun roast | roast | Roast duel: both of you roast each other, the AI judges.
+P | oyun roast | rakip | opponent | Your opponent
 P | oyun takım-ara | not | note | Extra info (rank, time, mode…)
 C | eğlence sıra | queue | Start a queue: members join / leave, the creator or staff calls the next one.
 P | eğlence sıra | başlık | title | What the queue is for
