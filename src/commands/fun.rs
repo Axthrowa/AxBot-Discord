@@ -95,7 +95,8 @@ pub(super) async fn reward(ctx: Context<'_>, user: UserId, amount: i64) -> Strin
     guild_only,
     subcommands("oyun_panel", "xox", "dort_bagla", "adam_asmaca", "bilgi_yarismasi", "muzik_yarismasi", "super::teamup::takim_ara", "super::ai::yz_yarisma", "super::ai::roast",
         "super::arcade::mayin", "super::arcade::kelime", "super::arcade::tkm", "super::arcade::sayi", "super::arcade::hafiza", "super::arcade::oyun_2048",
-        "super::arcade::othello", "super::arcade::rulet", "super::arcade::rumble", "super::arcade::baskin", "super::arcade::macera"),
+        "super::arcade::othello", "super::arcade::rulet", "super::arcade::rumble", "super::arcade::baskin", "super::arcade::macera",
+        "super::sim::satranc", "super::sim::evcil", "super::sim::ciftlik", "super::sim::gacha", "super::sim::klan"),
     subcommand_required,
     category = "Eğlence"
 )]
