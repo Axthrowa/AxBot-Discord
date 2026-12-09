@@ -77,6 +77,12 @@ pub fn youtube_video_id(url: &str) -> Option<String> {
     re.captures(url).and_then(|c| c.get(1)).map(|m| m.as_str().to_owned())
 }
 
+/// Süresi yt-dlp'den öğrenilebilen tekil şarkı bağlantısı mı (YouTube videosu, SoundCloud parçası)? Canlı yayın ve
+/// radyo adresleri değildir.
+pub fn has_known_length(url: &str) -> bool {
+    youtube_video_id(url).is_some() || (url.contains("soundcloud.com/") && !url.contains("/sets/"))
+}
+
 /// YouTube video kapağı (her videoda bulunan orta boy görsel).
 pub fn youtube_cover(video_id: &str) -> String {
     format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
@@ -102,10 +108,15 @@ pub struct Related {
     pub url: String,
     pub title: String,
     pub duration: Option<Duration>,
+    /// Yükleyen kanal (şarkıcı engeli için).
+    pub channel: Option<String>,
 }
 
+/// Otomatik çalmada atlanacak şarkı: (başlık, bağlantı, kanal) → engelli mi?
+pub type Skip<'a> = &'a (dyn Fn(&str, &str, Option<&str>) -> bool + Send + Sync);
+
 /// YouTube'un "Mix" listesinden son çalınanlarda olmayan ilk şarkı.
-pub async fn related_track(ytdlp: &str, args: &[String], seed: &str, recent: &[String]) -> anyhow::Result<Option<Related>> {
+pub async fn related_track(ytdlp: &str, args: &[String], seed: &str, recent: &[String], skip: Skip<'_>) -> anyhow::Result<Option<Related>> {
     let url = format!("https://www.youtube.com/watch?v={seed}&list=RD{seed}");
     let output = tokio::time::timeout(
         MIX_TIMEOUT,
@@ -122,23 +133,27 @@ pub async fn related_track(ytdlp: &str, args: &[String], seed: &str, recent: &[S
         return Err(anyhow!("yt-dlp: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    Ok(pick_related(&json, seed, recent))
+    Ok(pick_related(&json, seed, recent, skip))
 }
 
-fn pick_related(json: &serde_json::Value, seed: &str, recent: &[String]) -> Option<Related> {
+fn pick_related(json: &serde_json::Value, seed: &str, recent: &[String], skip: Skip<'_>) -> Option<Related> {
     json.get("entries")?.as_array()?.iter().find_map(|e| {
         let id = e.get("id")?.as_str()?;
         let title = e.get("title")?.as_str()?;
         let duration = e.get("duration").and_then(serde_json::Value::as_f64);
+        let channel = e.get("channel").or_else(|| e.get("uploader")).and_then(serde_json::Value::as_str);
+        let url = format!("https://www.youtube.com/watch?v={id}");
         // Aynı şarkı, son çalınanlar, canlı yayınlar (süresiz) ve 10 dakikadan uzunlar atlanır.
         let usable = id != seed
             && !recent.iter().any(|r| r == id)
             && duration.is_some_and(|d| d > 30.0 && d < 600.0)
-            && !title.starts_with('[');
+            && !title.starts_with('[')
+            && !skip(title, &url, channel);
         usable.then(|| Related {
-            url: format!("https://www.youtube.com/watch?v={id}"),
+            url,
             title: title.to_owned(),
             duration: duration.map(Duration::from_secs_f64),
+            channel: channel.map(str::to_owned),
         })
     })
 }
@@ -586,8 +601,11 @@ mod tests {
             { "id": "livelivelive", "title": "Canlı", "duration": null },
             { "id": "goodgoodgoo", "title": "Bu", "duration": 210.0 }
         ]});
-        let picked = pick_related(&json, "seedseedsee", &["recentrecen".to_owned()]);
+        let picked = pick_related(&json, "seedseedsee", &["recentrecen".to_owned()], &|_, _, _| false);
         assert_eq!(picked.map(|r| r.title), Some("Bu".to_owned()));
+        // Engelli şarkı atlanır.
+        let picked = pick_related(&json, "seedseedsee", &["recentrecen".to_owned()], &|title, _, _| title == "Bu");
+        assert!(picked.is_none());
     }
 
     #[test]
@@ -703,7 +721,7 @@ mod live_tests {
         let found = found.ok_or_else(|| anyhow!("şarkı sözü bulunamadı"))?;
         println!("Sözler: {} - {} ({} karakter)", found.artist, found.title, found.text.len());
 
-        let related = related_track("yt-dlp", &[], "cpp69ghR1IM", &["-CxauCeQ_SQ".to_owned()]).await?;
+        let related = related_track("yt-dlp", &[], "cpp69ghR1IM", &["-CxauCeQ_SQ".to_owned()], &|_, _, _| false).await?;
         let related = related.ok_or_else(|| anyhow!("benzer şarkı bulunamadı"))?;
         println!("Otomatik çalma (Şımarık'tan sonra): {} {}", related.title, related.url);
         assert!(!related.url.contains("cpp69ghR1IM") && !related.url.contains("-CxauCeQ_SQ"));

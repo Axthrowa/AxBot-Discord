@@ -61,9 +61,18 @@ impl EventHandler for TrackNotifier {
                     if let Some((guild, title)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone())) {
                         Shared::show_status(&music, &self.http, guild, &title);
                     }
-                    if let Some(info) = info.filter(|i| music.settings.get(&i.guild_id).is_none_or(|s| s.track_notices)) {
+                    let notices = guild_id.is_some_and(|g| music.settings.get(&g).is_none_or(|s| s.track_notices));
+                    if let Some(info) = info.filter(|_| notices) {
                         // Kart çizimi kuyruk kilidi ister; olay görevinde değil, ayrı görevde yapılır.
                         tokio::spawn(Shared::post_card(Arc::clone(&music), Arc::clone(&self.http), info.guild_id));
+                    } else if let Some(guild_id) = guild_id {
+                        // Yeni kart gönderilmiyorsa mevcut kart hemen yeni şarkıya geçer (12 sn'lik turu beklemez).
+                        let (music, http) = (Arc::clone(&music), Arc::clone(&self.http));
+                        tokio::spawn(async move { music.refresh_card_now(&http, guild_id).await });
+                    }
+                    // Süresi bilinmeden sıraya giren şarkının (liste, otomatik çalma) süresi şimdi öğrenilir.
+                    if music.tracks.get(&id).is_some_and(|t| t.duration.is_none() && t.url.as_deref().is_some_and(extra::has_known_length)) {
+                        tokio::spawn(Shared::fill_duration(Arc::clone(&music), Arc::clone(&self.http), id));
                     }
                     if let Some(guild_id) = guild_id {
                         tokio::spawn(Shared::prefetch_next(Arc::clone(&music), guild_id));
@@ -154,7 +163,7 @@ impl EventHandler for IdleLeaver {
         let Some(music) = self.music.upgrade() else {
             return Some(Event::Cancel);
         };
-        let settings = music.settings.get(&self.guild_id).map(|s| *s).unwrap_or_default();
+        let settings = music.settings.get(&self.guild_id).map(|s| s.clone()).unwrap_or_default();
 
         // 1. Maksimum oturum süresi kontrolü (max_session_mins > 0)
         if settings.max_session_mins > 0 {
@@ -253,6 +262,8 @@ mod tests {
             requester: poise::serenity_prelude::UserId::new(1),
             announce: false,
             spotify_url: None,
+            artist: None,
+            filter: Default::default(),
         };
         let line = track_line(&info);
         assert!(line.contains("[Test Track](https://example.com/audio)"));
