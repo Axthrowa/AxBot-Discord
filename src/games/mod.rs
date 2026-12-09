@@ -3,5 +3,7 @@
 pub mod animals;
 pub mod arcade;
 pub mod boards;
+pub mod chess;
+pub mod collect;
 pub mod content;
 pub mod hangman;
