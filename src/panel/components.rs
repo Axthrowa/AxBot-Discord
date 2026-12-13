@@ -9,16 +9,17 @@ use super::pages::{layout, layout_public, Nav, Page};
 use crate::web::WebState;
 
 const THEMES: &[(&str, &str, &str, &str)] = &[
-    ("", "Sistem", "#10151F", "#F5F6F9"),
-    ("koyu", "Koyu", "#10151F", "#171D2A"),
+    ("", "Sistem", "#24262F", "#F5F6F9"),
+    ("koyu", "Koyu", "#24262F", "#1F2129"),
+    ("lacivert", "Lacivert", "#10151F", "#171D2A"),
     ("acik", "Açık", "#F5F6F9", "#FFFFFF"),
     ("siyah", "Siyah", "#000000", "#0B0B0E"),
     ("grafit", "Grafit", "#1B1C1F", "#232428"),
 ];
 
 const ACCENTS: &[(&str, &str, &str)] = &[
-    ("", "Deniz yosunu", "#2FB8A6"),
-    ("mavi", "Mavi", "#5B8DEF"),
+    ("", "Mavi", "#4C8DF6"),
+    ("yosun", "Deniz yosunu", "#2FB8A6"),
     ("mor", "Mor", "#A084F5"),
     ("pembe", "Pembe", "#EC79B0"),
     ("turuncu", "Turuncu", "#F29A50"),

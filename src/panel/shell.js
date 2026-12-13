@@ -1,4 +1,4 @@
-// Panel kabuğu: ikon şeridinden alan seçimi, Ctrl+K komut paleti, dil seçimi.
+// Panel kabuğu: kenar çubuğu (katlanır alanlar, dar ekranda çekmece), Ctrl+K komut paleti, dil seçimi.
 // Satır içi betik yasak (CSP), bu yüzden her şey burada olay dinleyicisiyle bağlanır.
 (function () {
   var shell = document.querySelector(".shell");
@@ -7,22 +7,34 @@
     ? { search: "Search modules and pages…", none: "No results", dialog: "Command palette" }
     : { search: "Modül ya da sayfa ara…", none: "Sonuç yok", dialog: "Komut paleti" };
 
-  // ---- Alan seçimi: şeritteki alan, modül listesinde o alanı gösterir (sayfa değişmez).
-  document.querySelectorAll(".rail [data-area]").forEach(function (link) {
-    link.addEventListener("click", function (e) {
-      var area = link.getAttribute("data-area");
-      var block = document.querySelector('.list .area[data-area="' + area + '"]');
-      if (!block) return;
-      e.preventDefault();
-      document.querySelectorAll(".list .area").forEach(function (a) { a.classList.toggle("on", a === block); });
-      document.querySelectorAll(".rail [data-area]").forEach(function (r) { r.classList.toggle("on", r === link); });
-      if (shell) shell.classList.add("listopen");
+  // ---- Katlanır alanlar: kapatılanlar tarayıcıda saklanır; açık sayfanın alanı her zaman açık.
+  var closedKey = "axbot-kapali-alanlar";
+  var closed = [];
+  try { closed = JSON.parse(localStorage.getItem(closedKey) || "[]"); } catch (e) { closed = []; }
+  document.querySelectorAll(".side details.sgrp").forEach(function (group) {
+    var area = group.getAttribute("data-area");
+    if (closed.indexOf(area) >= 0 && !group.querySelector(".li.on")) group.open = false;
+    group.addEventListener("toggle", function () {
+      closed = closed.filter(function (a) { return a !== area; });
+      if (!group.open) closed.push(area);
+      try { localStorage.setItem(closedKey, JSON.stringify(closed)); } catch (e) {}
     });
   });
-  // Dar ekranda liste açılır pencere gibi; içeride bir bağlantıya ya da dışarıya basınca kapanır.
+  var current = document.querySelector(".side .li.on");
+  if (current) current.scrollIntoView({ block: "nearest" });
+
+  // ---- Dar ekranda kenar çubuğu çekmece: menü düğmesi açar, dışarıya basınca ya da Esc ile kapanır.
+  var toggle = document.querySelector("[data-side]");
+  function setSide(open) {
+    if (!shell) return;
+    shell.classList.toggle("sideopen", open);
+    if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  if (toggle) toggle.addEventListener("click", function (e) { e.stopPropagation(); setSide(!shell.classList.contains("sideopen")); });
   document.addEventListener("click", function (e) {
-    if (shell && shell.classList.contains("listopen") && !e.target.closest(".list, .rail")) shell.classList.remove("listopen");
+    if (shell && shell.classList.contains("sideopen") && !e.target.closest(".side")) setSide(false);
   });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") setSide(false); });
 
   // ---- Dil seçimi.
   document.querySelectorAll("[data-lang]").forEach(function (link) {
@@ -36,13 +48,13 @@
   // ---- Komut paleti: sayfadaki bütün gezinme bağlantılarında arar.
   var items = [];
   var seen = {};
-  document.querySelectorAll(".rail a[href], .list a[href], .top .pop a[href]").forEach(function (a) {
+  document.querySelectorAll(".side .snav a[href], .top .pop a[href]").forEach(function (a) {
     var href = a.getAttribute("href");
     var label = (a.getAttribute("title") || a.textContent || "").trim();
     if (!label || href === "#" || seen[href + label]) return;
     seen[href + label] = true;
-    var group = a.closest(".area");
-    var area = group && group.querySelector(".lt");
+    var group = a.closest(".sgrp");
+    var area = group && group.querySelector(".lt span");
     items.push({ href: href, label: label, hint: area ? area.textContent : "", keys: a.getAttribute("data-k") || "" });
   });
   // Bu sayfanın ayarları (alan ve bölüm adları): seçilince sekmesi açılır, alana gidilir.
