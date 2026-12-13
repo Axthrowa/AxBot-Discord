@@ -587,6 +587,7 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("ad_bos") => "<div class=\"flash err\">❌ Komut adı boş. Regex kullansan da bir ad ver (listede ve silerken bu ad görünür).</div>",
         Some("ad") => "<div class=\"flash err\">❌ Komut adı geçersiz: en fazla 32 karakter; harf, rakam, - ve _ (boşluk olmaz).</div>",
         Some("gonder") => "<div class=\"flash err\">❌ Mesaj Discord'a gönderilemedi. Botun o kanalda 'Mesaj Gönder', 'Bağlantı Yerleştir' ve 'Tepki Ekle' izni var mı?</div>",
+        Some("resim") => "<div class=\"flash err\">❌ Rozet resmi https:// ile başlayan bir resim adresi olmalı.</div>",
         Some("renk") => "<div class=\"flash err\">❌ Renk geçersiz; #RRGGBB biçiminde olmalı.</div>",
         Some("adres") => "<div class=\"flash err\">❌ Resim adresi kabul edilmedi: https ile başlamalı ve herkese açık bir adres olmalı.</div>",
         Some("kelime") => "<div class=\"flash err\">❌ Kelimelerden biri geçersiz: 2-32 karakter olmalı; sadece harf, rakam, boşluk ve * içerebilir.</div>",

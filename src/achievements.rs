@@ -86,11 +86,16 @@ pub struct Badge {
     pub colour: String,
     /// Rozetin ortasındaki en fazla 3 karakter (boşsa başarım adının baş harfi).
     pub label: String,
+    /// Rozetin içine konan resim (https adresi; boşsa renk + yazı). Kademe rengi çerçevede kalır.
+    pub image: String,
 }
+
+/// Rozet resmi adresinin en fazla uzunluğu.
+pub const MAX_BADGE_IMAGE_URL: usize = 400;
 
 impl Default for Badge {
     fn default() -> Self {
-        Self { shape: "daire".to_owned(), colour: "#F1C40F".to_owned(), label: String::new() }
+        Self { shape: "daire".to_owned(), colour: "#F1C40F".to_owned(), label: String::new(), image: String::new() }
     }
 }
 
@@ -223,7 +228,7 @@ pub fn default_definition(key: &str, name: &str, kind: Kind, thresholds: &[u64])
 pub const MEDAL_COLOURS: [[u8; 3]; 4] = [[205, 127, 50], [192, 199, 208], [241, 196, 15], [93, 220, 255]];
 
 /// Kademesiz hazır/özel başarımın rozet rengi (türe göre).
-fn kind_colour(kind: Kind) -> [u8; 3] {
+pub fn kind_colour(kind: Kind) -> [u8; 3] {
     match kind {
         Kind::Messages => [88, 101, 242],
         Kind::Reactions => [241, 196, 15],
@@ -238,7 +243,7 @@ fn kind_colour(kind: Kind) -> [u8; 3] {
 }
 
 /// Özel rozeti olmayan başarımın şekli (türe göre; renkler kademeyi gösterdiği için şekil türü ayırır).
-fn kind_shape(kind: Kind) -> &'static str {
+pub fn kind_shape(kind: Kind) -> &'static str {
     match kind {
         Kind::Messages | Kind::Birthday => "daire",
         Kind::Reactions | Kind::Giveaways | Kind::Boosts => "yildiz",
@@ -247,15 +252,26 @@ fn kind_shape(kind: Kind) -> &'static str {
     }
 }
 
-/// Kademenin rozeti: (şekil, renk, yazı). Özel rozet her kademede aynı; yoksa kademe rengi (kademesizde tür rengi).
+/// Kademenin rozeti: (şekil, renk, yazı). Kademeli başarımda renk her zaman kademenin rengidir (bronz, gümüş…);
+/// tek kademelide özel renk ya da türün rengi. Şekil ve yazı özel rozetten, yoksa türden ve adın baş harfinden.
+/// Rozet resmi (`badge.image`) ayrıca çizilir.
 pub fn badge_look(definition: &Definition, index: usize) -> (String, [u8; 3], String) {
+    let custom = definition.badge != Badge::default();
     let label = if definition.badge.label.is_empty() { definition.name.chars().next().map(String::from).unwrap_or_default() } else { definition.badge.label.clone() };
-    if definition.badge != Badge::default() {
-        let colour = crate::cards::parse_hex(&definition.badge.colour).unwrap_or([241, 196, 15]);
-        return (definition.badge.shape.clone(), colour, label);
-    }
-    let colour = if definition.tiers.is_empty() { kind_colour(definition.kind) } else { MEDAL_COLOURS[index.min(MEDAL_COLOURS.len() - 1)] };
-    (kind_shape(definition.kind).to_owned(), colour, label)
+    let colour = if !definition.tiers.is_empty() {
+        MEDAL_COLOURS[index.min(MEDAL_COLOURS.len() - 1)]
+    } else if custom {
+        crate::cards::parse_hex(&definition.badge.colour).unwrap_or([241, 196, 15])
+    } else {
+        kind_colour(definition.kind)
+    };
+    let shape = if custom { definition.badge.shape.clone() } else { kind_shape(definition.kind).to_owned() };
+    (shape, colour, label)
+}
+
+/// Hazır başarımın panelde değiştirilmemiş rozeti (rozet sekmesi bununla karşılaştırır).
+pub fn default_badge(kind: Kind) -> Badge {
+    Badge { shape: kind_shape(kind).to_owned(), ..Badge::default() }
 }
 
 /// Kazanan üye oranına göre nadirlik.
@@ -360,6 +376,8 @@ pub struct AchievementSettings {
     pub public_page: bool,
     /// Kapatılmış hazır başarımların kimlikleri.
     pub disabled_defaults: Vec<String>,
+    /// Hazır başarımların panelden değiştirilmiş rozetleri (kimlik → rozet). Özel başarımın rozeti kendi tanımında.
+    pub badges: HashMap<String, Badge>,
     pub custom: Vec<Definition>,
 }
 
@@ -375,6 +393,7 @@ impl Default for AchievementSettings {
             near_notice: false,
             public_page: false,
             disabled_defaults: Vec::new(),
+            badges: HashMap::new(),
             custom: Vec::new(),
         }
     }
@@ -390,7 +409,13 @@ impl AchievementSettings {
         DEFAULTS
             .iter()
             .filter(|(key, ..)| !self.disabled_defaults.iter().any(|d| d == key))
-            .map(|(key, name, kind, thresholds)| default_definition(key, name, *kind, thresholds))
+            .map(|(key, name, kind, thresholds)| {
+                let mut definition = default_definition(key, name, *kind, thresholds);
+                if let Some(badge) = self.badges.get(*key) {
+                    definition.badge = badge.clone();
+                }
+                definition
+            })
             .chain(self.custom.iter().cloned())
             .collect()
     }
@@ -614,8 +639,13 @@ async fn unlock_card(actx: &AchievementContext<'_>, guild_id: GuildId, name: &st
     // Önbellek bu kazanımı henüz saymıyor olabilir: en az 1.
     let count = counts.get(&definition.step_key(step.index)).copied().unwrap_or(0).max(1);
     let rarity = Rarity::of(count, members);
+    let picture = match definition.badge.image.as_str() {
+        "" => None,
+        url => crate::cards::fetch_image_cached(url).await,
+    };
     let card = crate::cards::AchievementCard {
         badge: badge_look(definition, step.index),
+        picture,
         who: format!("GG {name}"),
         title: definition.title(step),
         detail: format!("{} {}", step.threshold, definition.kind.label()),
@@ -840,8 +870,17 @@ mod tests {
         assert_eq!(badge_look(&chat, 3).1, MEDAL_COLOURS[3]);
         let single = Definition { key: "x".into(), name: "Ödül".into(), kind: Kind::Voice, threshold: 1, ..Definition::default() };
         assert_eq!(badge_look(&single, 0), ("altigen".to_owned(), kind_colour(Kind::Voice), "Ö".to_owned()));
-        let custom = Definition { badge: Badge { shape: "kalkan".into(), colour: "#112233".into(), label: "AB".into() }, ..single };
-        assert_eq!(badge_look(&custom, 2), ("kalkan".to_owned(), [0x11, 0x22, 0x33], "AB".to_owned()));
+        let custom = Definition { badge: Badge { shape: "kalkan".into(), colour: "#112233".into(), label: "AB".into(), image: String::new() }, ..single };
+        assert_eq!(badge_look(&custom, 0), ("kalkan".to_owned(), [0x11, 0x22, 0x33], "AB".to_owned()));
+        // Kademeli başarımda özel rozet olsa da renk kademenin rengi.
+        let tiered = Definition { tiers: vec![Tier { name: "İki".into(), threshold: 5 }], ..custom };
+        assert_eq!(badge_look(&tiered, 1), ("kalkan".to_owned(), MEDAL_COLOURS[1], "AB".to_owned()));
+        // Hazır başarımın panelden değişen rozeti uygulanır.
+        let mut settings = AchievementSettings::default();
+        settings.badges.insert("msg_100".into(), Badge { image: "https://ornek.com/a.png".into(), ..default_badge(Kind::Messages) });
+        let chat = settings.definitions().into_iter().find(|d| d.key == "msg_100").unwrap_or_default();
+        assert_eq!(chat.badge.image, "https://ornek.com/a.png");
+        assert_eq!(badge_look(&chat, 2).1, MEDAL_COLOURS[2]);
     }
 
     #[test]

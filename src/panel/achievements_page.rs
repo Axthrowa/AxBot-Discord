@@ -61,8 +61,12 @@ pub async fn badge(State(state): State<WebState>, Path((guild, file)): Path<(u64
     let Ok(settings) = state.settings.get::<AchievementSettings>(&state.db, guild_id).await else { return not_found() };
     let Some(definition) = settings.definitions().into_iter().find(|d| d.key == key) else { return not_found() };
     let (shape, colour, label) = achievements::badge_look(&definition, query.k.unwrap_or(0).min(definition.tiers.len()));
+    let picture = match definition.badge.image.as_str() {
+        "" => None,
+        url => crate::cards::fetch_image_cached(url).await,
+    };
     let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
-    match tokio::task::spawn_blocking(move || crate::cards::render_badge(&shape, colour, &label)).await {
+    match tokio::task::spawn_blocking(move || crate::cards::render_badge(&shape, colour, &label, picture.as_ref())).await {
         Ok(Ok(png)) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=3600")], png).into_response(),
         _ => not_found(),
     }
