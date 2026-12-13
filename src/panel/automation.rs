@@ -489,10 +489,6 @@ pub async fn dry_run_handler(
 
 // ---------------------------------------------------------------- Başarımlar
 
-fn describe(definition_kind: Kind, threshold: u64) -> String {
-    format!("{threshold} {}", definition_kind.label())
-}
-
 pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<AchievementSettings>(&state.db, guild_id).await?;
     let mut tabs = Tabs::default();
@@ -529,17 +525,22 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
     ));
 
     let mut defaults = String::from("<div class=\"checks\" style=\"max-height:none\">");
-    for (key, name, kind, threshold) in DEFAULTS {
+    for (key, name, kind, thresholds) in DEFAULTS {
+        let steps: Vec<String> = thresholds.iter().zip(achievements::MEDALS).map(|(t, m)| format!("{m} {t}")).collect();
         let _ = write!(
             defaults,
-            "<label class=\"check\"><input type=\"checkbox\" name=\"default_on\" value=\"{key}\"{}> <span><b>{}</b> — {}</span></label>",
+            "<label class=\"check\"><input type=\"checkbox\" name=\"default_on\" value=\"{key}\"{}> <span><b>{}</b> — {}: {}</span></label>",
             if settings.disabled_defaults.iter().any(|d| d == key) { "" } else { " checked" },
             escape(name),
-            describe(*kind, *threshold)
+            kind.label(),
+            if steps.len() == 1 { thresholds.first().map(u64::to_string).unwrap_or_default() } else { steps.join(" · ") }
         );
     }
     defaults.push_str("</div>");
     tabs.add("Hazır başarımlar", &section("Hazır başarımlar", defaults));
+    let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
+    let view = super::achievements_page::server_view(state, guild_id, &settings, members, settings.enabled && settings.public_page).await;
+    tabs.add("Görünüm", &section("Sunucunun başarımları", view));
 
     let mut custom = String::new();
     if settings.custom.is_empty() {

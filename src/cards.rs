@@ -195,6 +195,14 @@ fn inside(points: &[(f32, f32)], x: f32, y: f32) -> bool {
 
 /// Başarım rozeti (şeffaf zeminli PNG, 256x256): şekil, renk geçişi, ortada en fazla 3 karakter.
 pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result<Vec<u8>> {
+    let img = badge_image(shape, colour, label)?;
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).context("rozet kodlanamadı")?;
+    Ok(out.into_inner())
+}
+
+/// Rozet resmi (`BADGE` x `BADGE`, saydam arka plan).
+fn badge_image(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result<RgbaImage> {
     let Some(fonts) = font_set("noto") else {
         anyhow::bail!("yazı tipleri yüklenemedi");
     };
@@ -227,9 +235,58 @@ pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result
         draw_text_mut(&mut img, Rgba([0, 0, 0, 90]), x + 3, y + 4, scale, fonts.bold, &text);
         draw_text_mut(&mut img, Rgba([255, 255, 255, 255]), x, y, scale, fonts.bold, &text);
     }
-    let mut out = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).context("rozet kodlanamadı")?;
-    Ok(out.into_inner())
+    Ok(img)
+}
+
+/// Başarım kazanma kartı.
+pub struct AchievementCard {
+    /// Rozet: şekil, renk, yazı.
+    pub badge: (String, [u8; 3], String),
+    /// "GG Ali" gibi üst satır.
+    pub who: String,
+    /// Başarım (kademe) adı.
+    pub title: String,
+    /// Koşul ("1.000 gönderilen mesaj").
+    pub detail: String,
+    /// Nadirlik adı ve rengi.
+    pub rarity: (String, [u8; 3]),
+    /// "Üyelerin %4'ü"
+    pub share: String,
+}
+
+const ACH_W: u32 = 1000;
+const ACH_H: u32 = 260;
+
+/// Başarım kazanma kartı (JPEG): solda rozet, sağda başlık, koşul ve nadirlik.
+pub fn render_achievement(card: &AchievementCard) -> anyhow::Result<Vec<u8>> {
+    let Some(FontSet { bold, semi, regular }) = font_set("noto") else {
+        anyhow::bail!("yazı tipleri yüklenemedi");
+    };
+    let (shape, colour, label) = &card.badge;
+    let cy = ACH_H as i32 / 2;
+    let mut img = glow_background(ACH_W, ACH_H, *colour, 130.0, cy as f32);
+    glass_panel(&mut img, 16, 16, ACH_W - 32, ACH_H - 32, false);
+    fill_circle_alpha(&mut img, 130, cy, 100, *colour, 0.16);
+    let badge = imageops::resize(&badge_image(shape, *colour, label)?, 176, 176, FilterType::Triangle);
+    imageops::overlay(&mut img, &badge, 42, i64::from(cy) - 88);
+
+    let (x, right) = (252, ACH_W as i32 - 48);
+    let max = (right - x) as u32;
+    let grey = Rgba([168, 174, 188, 255]);
+    draw_text_mut(&mut img, rgba(lighten(*colour, 0.4)), x, 40, PxScale::from(22.0), semi, &fit(&format!("BAŞARIM KAZANILDI · {}", card.who), semi, 22.0, max));
+    draw_text_mut(&mut img, Rgba([255, 255, 255, 255]), x, 72, PxScale::from(44.0), bold, &fit(&card.title, bold, 44.0, max));
+    draw_text_mut(&mut img, grey, x, 130, PxScale::from(24.0), regular, &fit(&card.detail, regular, 24.0, max));
+
+    // Nadirlik hapı + oran.
+    let (name, tone) = &card.rarity;
+    let scale = PxScale::from(22.0);
+    let (w, _) = text_size(scale, semi, name);
+    let (pw, ph) = (w + 36, 40);
+    fill_round_rect(&mut img, x as u32, 176, pw, ph, ph / 2, *tone, 0.22);
+    stroke_round_rect(&mut img, x as u32, 176, pw, ph, ph / 2, *tone, 0.7);
+    draw_text_mut(&mut img, rgba(lighten(*tone, 0.35)), x + 18, 183, scale, semi, name);
+    draw_text_mut(&mut img, grey, x + pw as i32 + 16, 184, PxScale::from(20.0), regular, &card.share);
+    encode_jpeg(img)
 }
 
 /// Sıralama afişi: resmi 1200x300'e kırparak sığdırır (JPEG).
@@ -635,6 +692,21 @@ mod tests {
 
     fn is_jpeg(bytes: &[u8]) -> bool {
         bytes.starts_with(&[0xFF, 0xD8]) && bytes.len() > 1000
+    }
+
+    #[test]
+    fn achievement_card_renders() -> anyhow::Result<()> {
+        let card = AchievementCard {
+            badge: ("daire".to_owned(), [241, 196, 15], "G".to_owned()),
+            who: "GG Ali".to_owned(),
+            title: "Geveze — Altın".to_owned(),
+            detail: "10000 gönderilen mesaj".to_owned(),
+            rarity: ("Destansı".to_owned(), [155, 89, 182]),
+            share: "Üyelerin %4'ü kazandı".to_owned(),
+        };
+        let jpeg = render_achievement(&card)?;
+        assert!(is_jpeg(&jpeg));
+        Ok(())
     }
 
     #[test]

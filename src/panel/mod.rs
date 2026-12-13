@@ -206,6 +206,7 @@ pub fn router() -> Router<WebState> {
         .route("/siralama/{guild}", get(levels::public_leaderboard))
         .route("/siralama/{guild}/afis.jpg", get(board_admin::banner))
         .route("/davet/{code}", get(board_admin::invite_page))
+        .route("/basarimlar/ara.js", get(achievements_page::script))
         .route("/basarimlar/{guild}", get(achievements_page::page))
         .route("/basarimlar/{guild}/{user}", get(achievements_page::member))
         .route("/basarimlar/{guild}/rozet/{file}", get(achievements_page::badge))
