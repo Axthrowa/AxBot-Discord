@@ -457,10 +457,12 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
         "<p><a href=\"/panel\">← Sunucular</a></p>\
          <div class=\"ghead\">{icon}<div><h1>{name}</h1>\
          <div class=\"sub\" style=\"margin:0\">{members} üye · <a href=\"https://discord.com/channels/{id}\" target=\"_blank\" rel=\"noopener\">Discord'da aç</a></div></div></div>\
-         <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\">\
+         <h2 class=\"phead\">Modüller</h2><div class=\"ptools\">{tabs}\
+         <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\"></div>\
          {plugins}<script src=\"/panel/panel.js\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
          <h2>Tüm özelliklerin durumu</h2><table><tr><th>Özellik</th><th>Durum</th><th>Discord'dan açmak / değiştirmek için</th></tr>{rows}</table>",
         icon = guild_icon(&report.guild_name, report.icon_url.as_deref()),
+        tabs = super::plugins::category_tabs(),
         name = escape(&report.guild_name),
         members = report.member_count,
         id = guild_id,
@@ -620,20 +622,34 @@ const SCRIPT: &str = r#"(() => {
       e.preventDefault(); filter.focus();
     }
   });
-  filter.addEventListener('input', () => {
+  // Arama ve alan sekmesi birlikte süzer; seçili sekme adreste (#alan-x) kalır.
+  let area = '';
+  const apply = () => {
     const q = filter.value.trim().toLocaleLowerCase('tr');
-    document.querySelectorAll('.pcards').forEach(grid => {
+    document.querySelectorAll('.pgsec').forEach(sec => {
       let any = false;
-      grid.querySelectorAll('.pcard').forEach(card => {
+      sec.querySelectorAll('.pcard').forEach(card => {
         const show = !q || (card.dataset.ara || '').includes(q);
         card.style.display = show ? '' : 'none';
         any = any || show;
       });
-      grid.style.display = any ? '' : 'none';
-      const title = grid.previousElementSibling;
-      if (title && title.classList.contains('pgroup')) title.style.display = any ? '' : 'none';
+      sec.style.display = any && (!area || sec.dataset.alan === area) ? '' : 'none';
     });
-  });
+  };
+  const tabs = document.querySelectorAll('.ctab');
+  const pick = (key) => {
+    area = key;
+    tabs.forEach(t => { const on = t.dataset.alan === key; t.classList.toggle('on', on); if (on) t.setAttribute('aria-current', 'true'); else t.removeAttribute('aria-current'); });
+    apply();
+  };
+  tabs.forEach(t => t.addEventListener('click', (e) => {
+    e.preventDefault();
+    pick(t.dataset.alan);
+    history.replaceState(null, '', t.dataset.alan ? '#alan-' + t.dataset.alan : location.pathname + location.search);
+  }));
+  const start = location.hash.startsWith('#alan-') ? location.hash.slice(6) : '';
+  if (start && document.querySelector('.pgsec[data-alan="' + start + '"]')) pick(start);
+  filter.addEventListener('input', apply);
 })();
 (() => {
   document.querySelectorAll('.tpl').forEach(button => button.addEventListener('click', () => {

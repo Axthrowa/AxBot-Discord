@@ -1969,5 +1969,8 @@
  "Çıkartmalar": "Stickers",
  "Sunucu çıkartmaları": "Server stickers",
  "İşaretlediklerimi kalıcı olarak sil (geri alınamaz)": "Permanently delete the ticked ones (cannot be undone)",
- "Sunucuda çıkartma yok. Çıkartma yüklemek için Discord'un Sunucu Ayarları → Çıkartmalar sayfasını kullan.": "No stickers. To upload stickers use Discord's Server Settings → Stickers page."
+ "Sunucuda çıkartma yok. Çıkartma yüklemek için Discord'un Sunucu Ayarları → Çıkartmalar sayfasını kullan.": "No stickers. To upload stickers use Discord's Server Settings → Stickers page.",
+ "Alanlar": "Areas",
+ "Lacivert": "Navy",
+ "Menü": "Menu"
 }

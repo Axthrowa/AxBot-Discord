@@ -59,7 +59,7 @@
   });
   // Bu sayfanın ayarları (alan ve bölüm adları): seçilince sekmesi açılır, alana gidilir.
   var here = en ? "This page" : "Bu sayfa";
-  document.querySelectorAll("main label.field > span, main label.check, main .sect > h3").forEach(function (node) {
+  document.querySelectorAll("main label.field > span, main label.check, main .sect > h3, main .sect > summary > h3").forEach(function (node) {
     var label = node.textContent.trim().slice(0, 80);
     var target = node.closest("label") || node.closest(".sect");
     if (!label || !target || seen["#" + label]) return;
@@ -70,10 +70,18 @@
     if (!it.el) { location.href = it.href; return; }
     close();
     it.el.dispatchEvent(new CustomEvent("ax:reveal", { bubbles: true }));
+    var fold = it.el.closest("details");
+    if (fold) fold.open = true;
     it.el.scrollIntoView({ block: "center" });
     var control = it.el.querySelector("input:not([type=hidden]), select, textarea");
     if (control) control.focus({ preventScroll: true });
   }
+
+  // Katlı bölümdeki hatalı alan: tarayıcı gösterebilsin diye bölüm açılır.
+  document.addEventListener("invalid", function (e) {
+    var fold = e.target.closest && e.target.closest("details");
+    if (fold) fold.open = true;
+  }, true);
 
   var overlay = document.createElement("div");
   overlay.className = "palette";
