@@ -106,6 +106,7 @@ mod tests {
         for name in [
             "blocks", "house", "layout-dashboard", "palette", "scroll-text", "server", "search", "settings", "bot", "key-round",
             "sparkles", "trophy", "wand-sparkles", "chart-column", "file-text", "layout-template", "heart-pulse",
+            "menu", "chevrons-up-down", "chevron-down", "check",
         ] {
             assert!(in_sprite(name), "{name}");
         }

@@ -201,33 +201,53 @@ pub fn cards(guild_id: GuildId, cfg: &GuildConfig, extra: Extra, modules: &crate
     for plugin in PLUGINS {
         if plugin.group != group {
             if !group.is_empty() {
-                out.push_str("</div>");
+                out.push_str("</div></section>");
             }
             group = plugin.group;
-            let (icon, name) = crate::modules::area(group).unwrap_or(("", group));
-            let _ = write!(out, "<h2 class=\"pgroup\" id=\"alan-{group}\">{icon} {}</h2><div class=\"pcards\">", escape(name));
+            let (_, name) = crate::modules::area(group).unwrap_or(("", group));
+            let _ = write!(
+                out,
+                "<section class=\"pgsec\" data-alan=\"{group}\"><h2 class=\"pgroup\" id=\"alan-{group}\">{}{}</h2><div class=\"pcards\">",
+                super::icons::icon(super::icons::area(group)),
+                escape(name)
+            );
         }
         let active = !modules.is_disabled(plugin.slug);
         let switch = command_switch(guild_id, plugin.slug, active, csrf, "<input type=\"hidden\" name=\"geri\" value=\"kartlar\">");
         let _ = write!(
             out,
             "<div class=\"pcard{on}{off}\" data-ara=\"{search}\"><div class=\"ptop\"><div class=\"pico\">{icon}</div>{switch}</div>\
-             <a class=\"ptitle cover\" href=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">{name} {badge}</a><div class=\"note\">{about}</div>\
-             <span class=\"plink\">{action} →</span></div>",
+             <a class=\"ptitle cover\" href=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">{name}</a><div class=\"note pabout\">{about}</div>\
+             <div class=\"pfoot\">{badge}<span class=\"plink\">{action} →</span></div></div>",
             on = if is_enabled(plugin.slug, cfg, extra) { " on" } else { "" },
             off = if active { "" } else { " moff" },
             action = if is_enabled(plugin.slug, cfg, extra) { "Ayarla" } else { "Etkinleştir" },
             search = escape(&format!("{} {}", plugin.name, plugin.about).to_lowercase()),
             slug = plugin.slug,
-            icon = plugin.icon,
+            icon = super::icons::icon(super::icons::module(plugin.slug)),
             name = escape(plugin.name),
             badge = badge(is_enabled(plugin.slug, cfg, extra)),
             about = escape(plugin.about),
         );
     }
     if !group.is_empty() {
-        out.push_str("</div>");
+        out.push_str("</div></section>");
     }
+    out
+}
+
+/// Kartların üstündeki alan sekmeleri. JS yoksa alana atlayan bağlantıdır; JS varsa sayfayı yenilemeden süzer.
+pub fn category_tabs() -> String {
+    let mut out = String::from("<nav class=\"ctabs\" aria-label=\"Alanlar\"><a class=\"ctab on\" href=\"#\" data-alan=\"\" aria-current=\"true\">Tümü</a>");
+    let mut group = "";
+    for plugin in PLUGINS {
+        if plugin.group != group {
+            group = plugin.group;
+            let (_, name) = crate::modules::area(group).unwrap_or(("", group));
+            let _ = write!(out, "<a class=\"ctab\" href=\"#alan-{group}\" data-alan=\"{group}\">{}</a>", escape(name));
+        }
+    }
+    out.push_str("</nav>");
     out
 }
 
@@ -330,8 +350,14 @@ impl Options {
 /// Script motorunun kısa özeti (özel komut, otomatik cevap ve otomasyon metinlerinin altında).
 pub const SCRIPT_HINT: &str = "<b>Script:</b> <code>{eğer:{1}==evet|tamam|olmaz}</code> koşul · <code>{sayı:1-100}</code> rastgele sayı ·      <code>{sayaç:ad}</code> kalıcı sayaç (<code>{sayaç-oku:ad}</code>, <code>{sayaç-sıfırla:ad}</code>) · <code>{ata:ad=değer}</code> ve      <code>{$ad}</code> geçici değişken · <code>{küçük:…}</code> <code>{büyük:…}</code>";
 
+/// Ayar bölümü: başlığa basınca katlanan akordeon satırı (`<details>`, JS'siz çalışır; varsayılan açık).
+/// Katlı bölümdeki alanlar da formla gönderilir.
 pub fn section(title: &str, body: String) -> String {
-    format!("<div class=\"box sect\"><h3>{}</h3>{body}</div>", escape(title))
+    format!(
+        "<details class=\"box sect acc\" open><summary><h3>{}</h3>{}</summary><div class=\"sbody\">{body}</div></details>",
+        escape(title),
+        super::icons::icon("chevron-down")
+    )
 }
 
 /// Onay kutusu (`value="1"`).

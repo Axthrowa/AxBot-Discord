@@ -251,6 +251,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + &field("Yalnız tıklayana görünen cevap", &textarea("a_ephemeral", None, "Rolün verildi."), "Sadece düğme tetikleyicisinde.")
             + &field("XP ver (eksi: al)", "<input type=\"number\" name=\"a_xp\" min=\"-100000\" max=\"100000\">", "")
             + &field("Para ver (eksi: al)", "<input type=\"number\" name=\"a_money\" min=\"-1000000\" max=\"1000000\">", "")
+            + &checkbox("a_reward_author", false, "XP / parayı tepki alan mesajın sahibine ver (tepki tetikleyicisi; kendi mesajına tepki sayılmaz)")
             + &checkbox("a_pin", false, "Tetikleyen mesajı sabitle")
             + &field("Mesajı şu kanala kopyala", &Options::select("a_copy_to", &options.channels, "# ", None, "— Kopyalama —"), "Alıntı embed'i olarak (yazar, içerik, bağlantı).")
             + &checkbox("a_unreact", false, "Eklenen tepkiyi kaldır (tepki tetikleyicisi)")
@@ -350,6 +351,7 @@ fn parse_extras(input: &Input<'_>, a: &mut Automation) -> Result<(), &'static st
     a.ephemeral = input.text("a_ephemeral")?;
     a.xp = signed(input, "a_xp", 100_000)?;
     a.money = signed(input, "a_money", 1_000_000)?;
+    a.reward_author = input.checked("a_reward_author");
     a.pin = input.checked("a_pin");
     a.copy_to = pick(input, "a_copy_to", &input.options.channels, "kanal")?;
     a.remove_reaction = input.checked("a_unreact");
