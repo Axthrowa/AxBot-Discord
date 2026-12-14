@@ -75,7 +75,7 @@ const CARD_REFRESH: Duration = Duration::from_secs(12);
 /// Kart görselinin dosya adı (her düzenlemede değiştirilir).
 const CARD_FILE: &str = "kart.jpg";
 /// Otomatik çalmada tekrar etmesin diye hatırlanan son şarkı sayısı.
-const HISTORY_LEN: usize = 30;
+const HISTORY_LEN: usize = 200;
 /// "Önceki şarkı" için saklanan biten şarkı sayısı.
 const PLAYED_LEN: usize = 20;
 
@@ -2088,11 +2088,13 @@ impl Shared {
         }
     }
 
-    /// Çalan YouTube şarkısını geçmişe ekler.
-    fn remember(&self, guild_id: GuildId, video_id: String) {
+    /// Çalan YouTube şarkısını (kimliği ve adı) geçmişe ekler; otomatik çalma ikisini de tekrar seçmez.
+    fn remember(&self, guild_id: GuildId, video_id: String, title: &str) {
         let mut history = self.history.entry(guild_id).or_default();
-        history.retain(|id| *id != video_id);
-        history.push_back(video_id);
+        for entry in [video_id, extra::song_key(title)] {
+            history.retain(|id| *id != entry);
+            history.push_back(entry);
+        }
         while history.len() > HISTORY_LEN {
             history.pop_front();
         }

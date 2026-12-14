@@ -15,8 +15,13 @@ use super::Shared;
 const CLEAR_DELAY: Duration = Duration::from_secs(4);
 const MAX_LEN: usize = 500;
 
+/// Yalnız "Şarkıcı - Şarkı" yazılır; "(Official Music Video)" gibi ekler kartla aynı kuralla atılır.
 pub(crate) fn text_for(title: &str) -> String {
-    format!("🎵 {title}").chars().take(MAX_LEN).collect()
+    let name = match super::card::split_title(title) {
+        (Some(artist), song) => format!("{artist} - {song}"),
+        (None, song) => song,
+    };
+    format!("🎵 {name}").chars().take(MAX_LEN).collect()
 }
 
 async fn put(http: &Http, channel: ChannelId, status: Option<&str>) {
@@ -77,6 +82,7 @@ mod tests {
     #[test]
     fn status_is_bounded() {
         assert_eq!(super::text_for("Şarkı"), "🎵 Şarkı");
+        assert_eq!(super::text_for("BLOK3 - GİT (Official Music Video)"), "🎵 BLOK3 - GİT");
         assert_eq!(super::text_for(&"a".repeat(600)).chars().count(), 500);
     }
 }
