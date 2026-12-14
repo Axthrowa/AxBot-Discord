@@ -629,7 +629,7 @@ pub async fn karistir(ctx: Context<'_>) -> Result<(), Error> {
     slash_command,
     guild_only,
     rename = "müzik",
-    subcommands("gec", "durdur", "ayril", "duraklat", "devam", "simdi", "sira", "ses", "dongu", "karistir", "m_247", "m_otomatik", "m_radyo", "m_sozler", "m_sar", "m_sil", "m_tasi", "m_dj", "m_liste_kaydet", "m_liste_cal", "m_listelerim", "m_liste_sil", "m_soyle", "m_filtre", "m_efekt"),
+    subcommands("gec", "durdur", "ayril", "duraklat", "devam", "simdi", "sira", "ses", "dongu", "karistir", "m_247", "m_otomatik", "m_radyo", "m_sozler", "m_sar", "m_sil", "m_tasi", "m_liste_kaydet", "m_liste_cal", "m_listelerim", "m_liste_sil", "m_soyle", "m_filtre", "m_efekt", "m_yonet"),
     subcommand_required,
     category = "Müzik"
 )]
@@ -1047,6 +1047,12 @@ async fn m_soyle(ctx: Context<'_>, #[description = "Okunacak metin (en fazla 200
     }
 }
 
+/// Müzik yönetimi (Sunucuyu Yönet izni gerekir): DJ rolü ve şarkı / şarkıcı engeli.
+#[poise::command(slash_command, guild_only, rename = "yönet", subcommands("m_dj", "m_engel"), subcommand_required, required_permissions = "MANAGE_GUILD")]
+async fn m_yonet(_ctx: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
 /// DJ rolünü ayarlar: ayarlıysa geç / durdur / ses gibi komutları yalnızca o roldekiler kullanır.
 #[poise::command(slash_command, guild_only, rename = "dj-rol", required_permissions = "MANAGE_GUILD")]
 async fn m_dj(
@@ -1075,6 +1081,96 @@ async fn m_dj(
             "🎧 DJ kısıtlaması kaldırıldı; müziği kanaldaki herkes yönetebilir. (Maks süre: {})",
             if settings.max_length_secs > 0 { format!("{} sn", settings.max_length_secs) } else { "sınırsız".to_owned() }
         ),
+    };
+    private(ctx, &text).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
+enum BlockAction {
+    #[name = "Ekle"]
+    Add,
+    #[name = "Kaldır"]
+    Remove,
+    #[name = "Listele"]
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
+enum BlockKind {
+    #[name = "Şarkı"]
+    Song,
+    #[name = "Şarkıcı"]
+    Artist,
+}
+
+/// Engel listesine girdi ekler ya da çıkarır; değişti mi döner. Sınırlar panelle aynıdır (`parse_entries`).
+fn edit_blocklist(list: &mut Vec<String>, action: BlockAction, value: &str) -> bool {
+    let key = crate::music::tidy::fold(value.trim());
+    let before = list.len();
+    match action {
+        BlockAction::Add => {
+            let mut lines = list.clone();
+            lines.push(value.to_owned());
+            *list = crate::music::blocklist::parse_entries(&lines.join("\n"));
+        }
+        BlockAction::Remove => list.retain(|e| crate::music::tidy::fold(e) != key),
+        BlockAction::List => {}
+    }
+    list.len() != before
+}
+
+/// Şarkı ve şarkıcı engeli: engelli olan hiçbir yoldan sıraya girmez (Sunucuyu Yönet izni gerekir).
+#[poise::command(slash_command, guild_only, rename = "engel", required_permissions = "MANAGE_GUILD")]
+async fn m_engel(
+    ctx: Context<'_>,
+    #[rename = "işlem"]
+    #[description = "Ekle, kaldır ya da listele"]
+    action: BlockAction,
+    #[rename = "tür"]
+    #[description = "Şarkı mı şarkıcı mı (listelerken boş bırakılabilir)"]
+    kind: Option<BlockKind>,
+    #[rename = "değer"]
+    #[description = "Şarkı: YouTube bağlantısı ya da adı; şarkıcı: adı"]
+    #[max_length = 100]
+    value: Option<String>,
+) -> Result<(), Error> {
+    let guild_id = guild_id(ctx)?;
+    let data = ctx.data();
+    let mut settings = data.music.settings(guild_id);
+    let show = |items: &[String]| if items.is_empty() { "—".to_owned() } else { items.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", ") };
+    if action == BlockAction::List {
+        let mut text = String::from("🚫 **Müzik engelleri**");
+        if kind != Some(BlockKind::Artist) {
+            text.push_str(&format!("\nŞarkılar: {}", show(&settings.blocked_songs)));
+        }
+        if kind != Some(BlockKind::Song) {
+            text.push_str(&format!("\nŞarkıcılar: {}", show(&settings.blocked_artists)));
+        }
+        let text: String = text.chars().take(1900).collect();
+        return private(ctx, &text).await;
+    }
+    let (Some(kind), Some(value)) = (kind, value.as_deref().map(str::trim).filter(|v| !v.is_empty())) else {
+        return private(ctx, "Eklemek ya da kaldırmak için **tür** ve **değer** gerekli.").await;
+    };
+    let list = match kind {
+        BlockKind::Song => &mut settings.blocked_songs,
+        BlockKind::Artist => &mut settings.blocked_artists,
+    };
+    if !edit_blocklist(list, action, value) {
+        let why = match action {
+            BlockAction::Add => "zaten listede ya da liste dolu",
+            _ => "listede yok",
+        };
+        return private(ctx, &format!("Değişiklik yok: `{value}` {why}.")).await;
+    }
+    data.music.save_settings(&data.db, guild_id, settings).await?;
+    let text = match action {
+        BlockAction::Add => {
+            let dropped = data.music.drop_blocked(guild_id).await;
+            let extra = if dropped > 0 { format!(" Sıradan {dropped} şarkı çıkarıldı.") } else { String::new() };
+            format!("🚫 `{value}` engellendi; artık sıraya girmez.{extra}")
+        }
+        _ => format!("✅ `{value}` engelden kaldırıldı."),
     };
     private(ctx, &text).await
 }
@@ -1168,4 +1264,19 @@ async fn private(ctx: Context<'_>, text: &str) -> Result<(), Error> {
     ctx.send(CreateReply::default().content(text).ephemeral(true))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod blocklist_command_tests {
+    use super::{edit_blocklist, BlockAction};
+
+    #[test]
+    fn add_and_remove_ignore_case_and_duplicates() {
+        let mut list = vec!["Tarkan".to_owned()];
+        assert!(!edit_blocklist(&mut list, BlockAction::Add, "TARKAN"));
+        assert!(edit_blocklist(&mut list, BlockAction::Add, "Sezen Aksu"));
+        assert!(edit_blocklist(&mut list, BlockAction::Remove, "tarkan"));
+        assert_eq!(list, vec!["Sezen Aksu".to_owned()]);
+        assert!(!edit_blocklist(&mut list, BlockAction::Remove, "yok"));
+    }
 }

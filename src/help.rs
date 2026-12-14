@@ -187,7 +187,7 @@ Panelde konular, SSS (YZ ilk cevabı dener), üye başına sınır, hareketsiz b
 **Etkinlik:** `/etkinlik oluştur başlık:… zaman:GG.AA.YYYY SS:DD` (Discord'un Etkinlikler listesine de eklenir; `tekrar`, `kontenjan`, `slotlar:Tank:2, DPS:6` isteğe bağlı) · `zaman-bul` (oylamayla tarih seç) · `takvim` (Google Takvim bağlantısı) · `iptal`\n\
 **Sayaç kanalları:** `/sayaç ekle tür:Tüm üyeler` · `sil` · `liste` · **Geçici odalar:** `/geçici-oda` · `/oda temizle`\n\
 **Doğum günü:** `/doğum-günü kanal kanal:#… rol:@…` · **Hayvan oyunu:** `/hayvan kanal kanal:#…`\n\
-**Müzik:** `/müzik 7-24` (bot kanaldan ayrılmaz) · `/müzik dj-rol rol:@…`",
+**Müzik:** `/müzik 7-24` (bot kanaldan ayrılmaz) · `/müzik yönet dj-rol rol:@…` · `/müzik yönet engel` (şarkı / şarkıcı engeli)",
     },
     Page {
         key: "a_level",

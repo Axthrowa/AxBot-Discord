@@ -231,14 +231,24 @@ P | müzik sil | sıra | position | Its position in the queue (number from the q
 C | müzik taşı | move | Changes a song's position in the queue.
 P | müzik taşı | nereden | from | The song's current position
 P | müzik taşı | nereye | to | New position (1 = next)
-C | müzik dj-rol | dj-role | Sets the DJ role: if set, only that role can use skip, stop, volume and similar.
-P | müzik dj-rol | rol | role | DJ role (leave empty to remove the restriction)
-P | müzik dj-rol | maks_süre | max_duration | Maximum track duration in seconds (0 = unlimited)
+C | müzik yönet | manage | Music management (needs Manage Server): DJ role and song / artist blocks.
+C | müzik yönet dj-rol | dj-role | Sets the DJ role: if set, only that role can use skip, stop, volume and similar.
+P | müzik yönet dj-rol | rol | role | DJ role (leave empty to remove the restriction)
+P | müzik yönet dj-rol | maks_süre | max_duration | Maximum track duration in seconds (0 = unlimited)
 C | müzik liste-kaydet | save-playlist | Saves the current queue as your own playlist.
 P | müzik liste-kaydet | ad | name | Playlist name
 C | müzik liste-çal | play-playlist | Adds your saved playlist to the queue.
 P | müzik liste-çal | ad | name | Playlist name
 C | müzik listelerim | my-playlists | Shows your saved playlists.
+C | müzik yönet engel | block | Song and artist blocks: blocked ones never enter the queue (needs Manage Server).
+P | müzik yönet engel | işlem | action | Add, remove or list
+K | müzik yönet engel | işlem | Ekle | Add
+K | müzik yönet engel | işlem | Kaldır | Remove
+K | müzik yönet engel | işlem | Listele | List
+P | müzik yönet engel | tür | kind | Song or artist (can be left empty when listing)
+K | müzik yönet engel | tür | Şarkı | Song
+K | müzik yönet engel | tür | Şarkıcı | Artist
+P | müzik yönet engel | değer | value | Song: YouTube link or title; artist: name
 C | müzik liste-sil | delete-playlist | Deletes one of your saved playlists.
 P | müzik liste-sil | ad | name | Playlist name
 C | müzik söyle | say | Reads your text aloud in the voice channel (for people without a mic).
