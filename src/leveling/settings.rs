@@ -98,6 +98,8 @@ pub struct LevelSettings {
     pub levelup_card: bool,
     /// Hafta sonu (Cumartesi-Pazar, Türkiye saati) XP yüzdesi (100 = artış yok).
     pub weekend_percent: u16,
+    /// Sunucudan ayrılan üyenin XP'si silinir (kapalıyken saklanır, dönünce kaldığı yerden devam eder).
+    pub reset_on_leave: bool,
 }
 
 impl Default for LevelSettings {
@@ -127,6 +129,7 @@ impl Default for LevelSettings {
             card_font: None,
             levelup_card: false,
             weekend_percent: 100,
+            reset_on_leave: false,
         }
     }
 }

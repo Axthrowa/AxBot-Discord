@@ -275,6 +275,39 @@ impl Leveling {
         Ok((old, new))
     }
 
+    /// Tek üyenin bu sunucudaki XP'sini (ve bu haftanın / ayın sıralamasındaki yerini) siler.
+    pub async fn reset_member(&self, db: &PgPool, redis: &ConnectionManager, guild_id: GuildId, user_id: UserId) -> anyhow::Result<()> {
+        self.ensure_loaded(db, redis, guild_id).await?;
+        let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
+        let mut conn = redis.clone();
+        // Önce Redis: bekleyen yazma turu skor bulamaz ve satırı geri yazmaz.
+        let _: () = redis::pipe()
+            .cmd("ZREM")
+            .arg(xp_key(guild_id.get()))
+            .arg(user_id.get())
+            .ignore()
+            .cmd("ZREM")
+            .arg(period_key(guild_id, Period::Week, now))
+            .arg(user_id.get())
+            .ignore()
+            .cmd("ZREM")
+            .arg(period_key(guild_id, Period::Month, now))
+            .arg(user_id.get())
+            .ignore()
+            .cmd("SREM")
+            .arg(DIRTY_KEY)
+            .arg(format!("{guild_id}:{user_id}"))
+            .ignore()
+            .query_async(&mut conn)
+            .await?;
+        sqlx::query("DELETE FROM member_xp WHERE guild_id = $1 AND user_id = $2")
+            .bind(snowflake(guild_id.get())?)
+            .bind(snowflake(user_id.get())?)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
     /// Sunucudaki herkesin XP'sini (ve bu haftanın / ayın sıralamasını) siler. Silinen üye sayısını döner.
     pub async fn reset_all(&self, db: &PgPool, redis: &ConnectionManager, guild_id: GuildId) -> anyhow::Result<u64> {
         self.ensure_loaded(db, redis, guild_id).await?;
