@@ -298,21 +298,28 @@ async fn play_spotify(
     // Liste/albüm: şarkılar sırası gelince YouTube'da aranır (ekleme anında beklenmez).
     let total = list.tracks.len();
     let tracks: Vec<_> = list.tracks.into_iter().take(room).collect();
-    let count = tracks.len();
     let first = tracks.first().map(|t| format!("{} - {}", t.artists, t.title)).unwrap_or_default();
     let mut items = music.spotify_inputs(tracks, ctx.author().id, guild_id);
     // İlk şarkı çalmaya başlayınca "şimdi çalıyor" kartı gösterilsin.
     if let Some((_, first)) = items.first_mut() {
         first.announce = true;
     }
-    if let Err(e) = music.enqueue_many(http, guild_id, voice_channel, ctx.channel_id(), items).await {
-        tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
-        ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.").await?;
+    let enqueued = match music.enqueue_many(http, guild_id, voice_channel, ctx.channel_id(), items).await {
+        Ok(enqueued) => enqueued,
+        Err(e) => {
+            tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
+            ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.").await?;
+            return Ok(());
+        }
+    };
+    if enqueued.added == 0 {
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
-    let mut description = format!("**{}** listesinden **{count}** şarkı sıraya eklendi.", list.name);
-    if total > count {
-        description.push_str(&format!("\n_Kuyruk en fazla {MAX_QUEUE} şarkı alabildiği için {} şarkı eklenemedi._", total - count));
+    let count = enqueued.added;
+    let mut description = format!("**{}** listesinden **{count}** şarkı sıraya eklendi.{}", list.name, enqueued.blocked_note());
+    if total > room {
+        description.push_str(&format!("\n_Kuyruk en fazla {MAX_QUEUE} şarkı alabildiği için {} şarkı eklenemedi._", total - room));
     }
     description.push_str("\n_Şarkılar sırası gelince YouTube'da bulunup çalınır._");
     let embed = CreateEmbed::new()
@@ -373,8 +380,12 @@ async fn play_playlist(
         }
     };
     tracing::info!(guild = %guild_id, playlist = %playlist.title, count, "Çalma listesi eklendi");
-
-    let mut description = format!("**{}** listesinden **{count}** şarkı sıraya eklendi.", playlist.title);
+    if enqueued.added == 0 {
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        return Ok(());
+    }
+    let count = enqueued.added;
+    let mut description = format!("**{}** listesinden **{count}** şarkı sıraya eklendi.{}", playlist.title, enqueued.blocked_note());
     if total.as_secs() > 0 {
         description.push_str(&format!(" Toplam süre: **{}**", format_duration(total)));
     }
@@ -554,7 +565,7 @@ pub async fn ses(
     if varsayilan.unwrap_or(false) {
         let mut settings = data.music.settings(guild_id);
         settings.default_volume = lvl;
-        let _ = data.music.save_settings(&data.db, guild_id, settings).await;
+        let _ = data.music.save_settings(&data.db, guild_id, settings.clone()).await;
         let _ = data.settings.set(&data.db, guild_id, settings).await;
         ctx.say(format!("🔊 Ses seviyesi **%{lvl}** olarak ayarlandı ve sunucu varsayılanı yapıldı.")).await?;
     } else {
@@ -650,7 +661,7 @@ async fn m_247(
     if let Some(o) = oturum {
         settings.max_session_mins = o;
     }
-    data.music.save_settings(&data.db, guild_id, settings).await?;
+    data.music.save_settings(&data.db, guild_id, settings.clone()).await?;
     let lang = crate::i18n::resolve_discord_lang(&ctx);
     let text = if on {
         let base = crate::i18n::t(lang, "music.mode_247_on", &[]);
@@ -682,7 +693,7 @@ async fn m_otomatik(
     let data = ctx.data();
     let mut settings = data.music.settings(guild_id);
     settings.autoplay = on;
-    data.music.save_settings(&data.db, guild_id, settings).await?;
+    data.music.save_settings(&data.db, guild_id, settings.clone()).await?;
     let text = if on {
         "🔄 **Otomatik çalma açık:** Kuyruk bitince son YouTube şarkısına benzer şarkılar çalacağım."
     } else {
@@ -862,8 +873,9 @@ async fn m_sar(
     let Some(current) = call.lock().await.queue().current() else {
         return private(ctx, "Şu an çalan bir şarkı yok.").await;
     };
-    let offset = player(ctx, guild_id).await.position_offset_of(guild_id);
-    let cur_pos = current.get_info().await.ok().map(|s| s.position + offset);
+    let music = player(ctx, guild_id).await;
+    let playing = music.track_info(current.uuid());
+    let cur_pos = current.get_info().await.ok().map(|s| playing.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
     let target = match crate::music::extra::parse_seek_timestamp(&position, cur_pos) {
         Ok(t) => t,
         Err(msg) => return private(ctx, &format!("❌ {msg}")).await,
@@ -1022,6 +1034,8 @@ async fn m_soyle(ctx: Context<'_>, #[description = "Okunacak metin (en fazla 200
         requester: ctx.author().id,
         announce: false,
         spotify_url: None,
+        artist: None,
+        filter: Default::default(),
     };
     match player(ctx, guild_id).await.enqueue(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), input, info).await {
         Ok(enqueued) if enqueued.position == 0 => private(ctx, "🗣️ Okunuyor.").await,
@@ -1049,8 +1063,8 @@ async fn m_dj(
     if let Some(m) = maks_sure {
         settings.max_length_secs = m;
     }
-    data.music.save_settings(&data.db, guild_id, settings).await?;
-    let _ = data.settings.set(&data.db, guild_id, settings).await;
+    data.music.save_settings(&data.db, guild_id, settings.clone()).await?;
+    let _ = data.settings.set(&data.db, guild_id, settings.clone()).await;
     let text = match &rol {
         Some(role) => format!(
             "🎧 DJ rolü: **{}**. Müziği artık bu roldekiler, yöneticiler ve kanalda tek başına olan üye yönetebilir; şarkı eklemek herkese açık. (Maks süre: {})",
@@ -1107,14 +1121,20 @@ async fn m_liste_cal(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
     };
     ctx.defer().await?;
     let music = player(ctx, guild_id).await;
-    let count = tracks.len();
     let items = music.saved_inputs(tracks, ctx.author().id, guild_id);
-    if let Err(e) = music.enqueue_many(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), items).await {
-        tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
-        ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.").await?;
+    let enqueued = match music.enqueue_many(Arc::clone(&ctx.serenity_context().http), guild_id, voice_channel, ctx.channel_id(), items).await {
+        Ok(enqueued) => enqueued,
+        Err(e) => {
+            tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
+            ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.").await?;
+            return Ok(());
+        }
+    };
+    if enqueued.added == 0 {
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
-    ctx.say(format!("📜 **{name}** listesinden **{count}** şarkı sıraya eklendi.")).await?;
+    ctx.say(format!("📜 **{name}** listesinden **{}** şarkı sıraya eklendi.{}", enqueued.added, enqueued.blocked_note())).await?;
     send_card(ctx, guild_id).await
 }
 

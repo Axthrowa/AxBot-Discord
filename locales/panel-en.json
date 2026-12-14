@@ -2007,6 +2007,13 @@
  "Resim verilirse rozetin içine konur; kademeli başarımlarda çerçeve kademenin rengidir (bronz, gümüş, altın, elmas). Resimler bir saat önbellekte tutulur.": "An image is placed inside the badge; on tiered achievements the frame takes the tier colour (bronze, silver, gold, diamond). Images are cached for an hour.",
  "Rozet resmi https:// ile başlayan bir resim adresi olmalı.": "The badge image must be an image URL starting with https://.",
  "Başarım bildirimleri — kapalıyken kimseye kanal mesajı, DM ya da \"az kaldı\" gitmez; başarımlar sessizce kazanılır": "Achievement notifications — when off, nobody gets a channel message, DM or \"almost there\"; achievements are earned silently",
+ "Engeller": "Blocks",
+ "Engelli şarkılar ve şarkıcılar": "Blocked songs and artists",
+ "Engelli şarkılar": "Blocked songs",
+ "Engelli şarkıcılar": "Blocked artists",
+ "Her satıra bir tane: YouTube bağlantısı, video kimliği ya da şarkı adında geçen ifade (tam sözcük olarak aranır).": "One per line: a YouTube link, video ID or a phrase in the song title (matched as whole words).",
+ "Her satıra bir şarkıcı / kanal adı. Şarkı adında ya da yükleyen kanalda geçerse çalınmaz.": "One artist / channel name per line. Songs with it in the title or uploader channel won't play.",
+ "Engelli şarkı /çal, liste, otomatik çalma ve radyo dahil hiçbir yoldan sıraya girmez; isteyen üyeye nedeni söylenir. Kaydedince sırada bekleyen engelli şarkılar çıkarılır (çalan şarkı biter).": "A blocked song never enters the queue — not via /play, playlists, autoplay or radio; the member is told why. Saving removes blocked songs waiting in the queue (the current song finishes).",
  "Alanlar": "Areas",
  "Lacivert": "Navy",
  "Menü": "Menu"

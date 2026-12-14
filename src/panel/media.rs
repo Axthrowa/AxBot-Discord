@@ -117,6 +117,29 @@ pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options
                    Şarkı kartındaki butonlarla da yönetilir.</p>",
         ),
     );
+    let list = |name: &str, entries: &[String], placeholder: &str| {
+        format!(
+            "<textarea name=\"{name}\" rows=\"6\" maxlength=\"21000\" placeholder=\"{}\">{}</textarea>",
+            escape(placeholder),
+            escape(&entries.join("\n"))
+        )
+    };
+    tabs.add(
+        "Engeller",
+        &section(
+            "Engelli şarkılar ve şarkıcılar",
+            field(
+                "Engelli şarkılar",
+                &list("blocked_songs", &settings.blocked_songs, "https://youtu.be/dQw4w9WgXcQ\nŞımarık"),
+                "Her satıra bir tane: YouTube bağlantısı, video kimliği ya da şarkı adında geçen ifade (tam sözcük olarak aranır).",
+            ) + &field(
+                "Engelli şarkıcılar",
+                &list("blocked_artists", &settings.blocked_artists, "Tarkan"),
+                "Her satıra bir şarkıcı / kanal adı. Şarkı adında ya da yükleyen kanalda geçerse çalınmaz.",
+            ) + "<p class=\"note\">Engelli şarkı /çal, liste, otomatik çalma ve radyo dahil hiçbir yoldan sıraya girmez; isteyen üyeye nedeni söylenir. \
+                 Kaydedince sırada bekleyen engelli şarkılar çıkarılır (çalan şarkı biter).</p>",
+        ),
+    );
     tabs.add("Şu an çalan", &section("Şu an", now));
     Ok((tabs.render(),settings.always_on || settings.autoplay || settings.dj_role.is_some()))
 }
@@ -128,6 +151,8 @@ pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let default_volume = input.raw("default_volume").parse::<u16>().unwrap_or(60).clamp(1, 100);
     let max_length_secs = input.raw("max_length_secs").parse::<u32>().unwrap_or(0);
 
+    let blocked_songs = crate::music::blocklist::parse_entries(input.raw("blocked_songs"));
+    let blocked_artists = crate::music::blocklist::parse_entries(input.raw("blocked_artists"));
     let settings = MusicSettings {
         always_on: input.checked("always_on"),
         autoplay: input.checked("autoplay"),
@@ -138,8 +163,11 @@ pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
         max_session_mins,
         default_volume,
         max_length_secs,
+        blocked_songs,
+        blocked_artists,
     };
     state.music.save_settings(&state.db, guild_id, settings).await.map_err(failed(guild_id, "müzik ayarı"))?;
+    state.music.drop_blocked(guild_id).await;
     if input.checked("stop") {
         state.music.stop_and_leave(guild_id).await;
     }
