@@ -54,6 +54,7 @@ pub fn spawn_voice_tracker(
     redis: ConnectionManager,
     settings: crate::settings::PluginSettings,
     leveling: Arc<crate::leveling::Leveling>,
+    public_url: crate::panel::PublicUrl,
 ) {
     tokio::spawn(async move {
         // Açılışta diğer servislerin (veritabanı, Discord gateway) oturması için kademeli gecikme
@@ -63,7 +64,7 @@ pub fn spawn_voice_tracker(
         loop {
             interval.tick().await;
             crate::supervise::round("ses takipçisi", Duration::from_secs(120), async {
-                tick_voice(&ctx, &db, &redis, &settings, &leveling).await;
+                tick_voice(&ctx, &db, &redis, &settings, &leveling, &public_url).await;
             })
             .await;
         }
@@ -77,6 +78,7 @@ async fn tick_voice(
     redis: &ConnectionManager,
     settings_store: &crate::settings::PluginSettings,
     leveling: &crate::leveling::Leveling,
+    public_url: &crate::panel::PublicUrl,
 ) {
     let guilds = ctx.cache.guilds();
     for guild_id in guilds {
@@ -190,6 +192,7 @@ async fn tick_voice(
                         redis,
                         settings: settings_store,
                         leveling,
+                        public_url: public_url.public(),
                     };
                     crate::achievements::bump_with(actx, guild_id, &user, crate::achievements::Kind::Voice, 1, Some(channel_id)).await;
                 }

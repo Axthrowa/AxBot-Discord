@@ -1,4 +1,4 @@
-//! Sunucu kilidi:baskın sırasında bütün yazı kanallarında @everyone'ın mesaj
+//! Sunucu kilidi: baskın sırasında bütün yazı kanallarında @everyone'ın mesaj
 //! göndermesi tek seferde kapatılır; kilit açılınca her kanalın ÖNCEKİ izni aynen geri yüklenir.
 //!
 //! Hangi kanalın kilitlendiği ve eski izni Redis'te (`kilit:{sunucu}`) tutulur; zaten kapalı olan kanallara

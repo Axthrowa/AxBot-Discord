@@ -1,4 +1,4 @@
-//! Seviye eğrisi:seviye `l`'den `l+1`'e geçmek için `5l² + 50l + 100` XP gerekir.
+//! Seviye eğrisi: seviye `l`'den `l+1`'e geçmek için `5l² + 50l + 100` XP gerekir.
 
 /// Seviye `level`'den bir sonrakine geçmek için gereken XP.
 pub fn xp_for_next(level: u32) -> u64 {
