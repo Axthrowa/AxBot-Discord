@@ -582,6 +582,10 @@ async fn enforce(
 
     notice(ctx, msg.channel_id, format!("⚠️ {}, {}", msg.author.id.mention(), violation.notice())).await;
 
+    if violation == Violation::Profanity && settings.swear_fine > 0 {
+        swear_jar(ctx, data, msg, settings.swear_fine).await;
+    }
+
     if violation == Violation::Phishing && settings.phishing_timeout_mins > 0 {
         timeout_phisher(ctx, msg, settings.phishing_timeout_mins).await;
     }
@@ -601,6 +605,28 @@ async fn enforce(
     }
 
     Ok(deleted)
+}
+
+/// Küfür kumbarası: cüzdandan kesilen (cüzdan yetmezse kalanı) sunucunun kumbarasına eklenir.
+async fn swear_jar(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, fine: u32) {
+    let before = crate::economy::add(&data.db, msg.guild_id, msg.author.id, 0).await;
+    let after = crate::economy::add(&data.db, msg.guild_id, msg.author.id, -i64::from(fine)).await;
+    let taken = match (before, after) {
+        (Ok(before), Ok(after)) => before - after,
+        (_, Err(e)) | (Err(e), _) => {
+            warn!(guild = %msg.guild_id, user = %msg.author.id, error = ?e, "Küfür kumbarası: para kesilemedi");
+            return;
+        }
+    };
+    let mut conn = data.redis.clone();
+    let total: i64 = redis::cmd("INCRBY").arg(format!("kumbara:{}", msg.guild_id)).arg(taken).query_async(&mut conn).await.unwrap_or(taken);
+    let text = format!(
+        "🫙 {}, küfür kumbarasına **{}** atıldı. Kumbarada toplam: **{}**.",
+        msg.author.id.mention(),
+        crate::economy::cash(msg.guild_id, taken),
+        crate::economy::cash(msg.guild_id, total)
+    );
+    notice(ctx, msg.channel_id, text).await;
 }
 
 /// Dolandırıcı bağlantı paylaşan (çoğunlukla ele geçirilmiş) hesabı susturur; yayılmayı durdurur.

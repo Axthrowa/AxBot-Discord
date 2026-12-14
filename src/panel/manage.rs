@@ -967,6 +967,20 @@ pub static ANTINUKE: Schema = Schema {
         },
         Field { key: "punishment", label: "Ne yapılsın", hint: "", kind: Kind::Choice(punishment_choices) },
         Field {
+            key: "kept_channels",
+            label: "Kanal koruyucu",
+            hint: "Bu kanallar silinirse aynı ad, kategori, konu ve izinlerle yeniden açılır (yıkım koruması kapalı olsa da). \
+                   Eski mesajlar geri gelmez; olay kayıtları kanalına not düşülür.",
+            kind: Kind::List {
+                item: &[Field { key: "channel", label: "Kanal", hint: "", kind: Kind::Channel }],
+                max: antinuke::MAX_KEPT,
+                unique: &["channel"],
+                replace: false,
+                empty: "Korunan kanal yok.",
+                add: "Kanal ekle",
+            },
+        },
+        Field {
             key: "trusted_roles",
             label: "Güvenilen roller",
             hint: "Bu rollerdeki üyeler sayılmaz. Sunucu sahibi ve botun kendisi hiçbir zaman sayılmaz. <b>Yönetici ekibinin rolünü buraya ekleyin</b>; yoksa onların yaptığı meşru yetki değişiklikleri, webhook ve bot eklemeleri de geri alınır.",

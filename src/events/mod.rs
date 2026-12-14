@@ -448,6 +448,7 @@ async fn handle_inner(
             if let Some(member) = member_data_if_available {
                 crate::community::on_leave(data, *guild_id, user.id, &member.roles).await;
             }
+            reset_xp_on_leave(data, *guild_id, user).await;
             members::on_leave(ctx, data, *guild_id, user, member_data_if_available.as_ref()).await?;
             let facts = Facts { trigger: Trigger::MemberLeave, ..Facts::default() };
             automations::run(ctx, data, automations::Event::new(*guild_id, user, facts)).await;
@@ -569,6 +570,7 @@ async fn handle_inner(
         serenity::FullEvent::ChannelDelete { channel, .. } => {
             eventlog::channel_deleted(ctx, data, channel).await;
             crate::antinuke::record(ctx, data, channel.guild_id, crate::antinuke::Kind::ChannelDelete, None).await;
+            crate::antinuke::keep_channel(ctx, data, channel).await;
             crate::cleanup::channel_deleted(ctx, data, channel.guild_id, channel.id).await;
             tickets::on_channel_deleted(&data.db, channel.id).await?;
             crate::statchannels::on_channel_deleted(&data.db, channel.id).await?;
@@ -799,6 +801,18 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
 }
 
 /// Seviye atlama kartı (üyenin / sunucunun kart görünümüyle); çizilemezse `None` ve duyuru kartsız gider.
+/// Ayar açıksa ayrılan üyenin XP'si silinir.
+async fn reset_xp_on_leave(data: &Data, guild_id: GuildId, user: &serenity::User) {
+    let Ok(settings) = data.settings.get::<LevelSettings>(&data.db, guild_id).await else { return };
+    if !settings.reset_on_leave || user.bot {
+        return;
+    }
+    match data.leveling.reset_member(&data.db, &data.redis, guild_id, user.id).await {
+        Ok(()) => info!(guild = %guild_id, user = %user.id, "Ayrılan üyenin XP'si silindi"),
+        Err(e) => warn!(guild = %guild_id, user = %user.id, error = ?e, "Ayrılan üyenin XP'si silinemedi"),
+    }
+}
+
 pub async fn levelup_card(data: &Data, guild_id: serenity::GuildId, user: &serenity::User, old: u32, new: u32, role: Option<String>) -> Option<Vec<u8>> {
     let style = crate::rankcard::style_for(&data.db, &data.settings, guild_id, user.id).await;
     let total = data.leveling.rank(&data.db, &data.redis, guild_id, user.id).await.map_or(0, |r| r.total_xp);

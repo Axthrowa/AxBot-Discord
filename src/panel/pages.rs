@@ -90,60 +90,24 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let ic = super::icons::icon;
     let t_connecting = crate::i18n::t(l, "panel.connecting", &[]);
 
-    // İkon şeridi: genel sayfalar + (sunucu açıksa) alanlar. Alana tıklayınca modül listesi o alana geçer (`shell.js`).
-    let rail_link = |href: &str, icon: &str, label: &str, on: bool| {
+    // Tek kenar çubuğu: marka → sunucu seçici → arama → genel sayfalar → katlanır modül alanları → görünüm / sahip sayfaları.
+    // `keys`: Ctrl+K paletinin de aradığı görünmeyen anahtar kelimeler (modül açıklaması, komutlar).
+    let row = |href: String, label: &str, on: bool, off: bool, keys: &str| {
         format!(
-            "<a class=\"ri{}\" href=\"{href}\" title=\"{label}\" aria-label=\"{label}\">{}</a>",
+            "<a class=\"li{}\" href=\"{href}\"{}{}>{}{}</a>",
             if on { " on" } else { "" },
-            super::icons::icon(icon),
-            label = escape(label)
+            if on { " aria-current=\"page\"" } else { "" },
+            if keys.is_empty() { String::new() } else { format!(" data-k=\"{}\"", escape(keys)) },
+            label,
+            if off { format!("<span class=\"dot off\" title=\"{}\"></span>", escape(&tr("panel.commands_off"))) } else { String::new() }
         )
     };
-    let active_area = guild.as_ref().map(|g| super::plugins::find(g.active).map_or("genel", |p| p.group));
-    let mut rail = String::from("<div class=\"rbrand\" title=\"AxBot Panel\">AX</div>");
-    rail.push_str(&rail_link("/panel", "house", &t_overview, nav == Nav::Home && guild.is_none()));
-    if let Some(guild) = &guild {
-        let _ = write!(
-            rail,
-            "<a class=\"ri{}\" href=\"/panel/sunucu/{}\" data-area=\"genel\" title=\"{general}\" aria-label=\"{general}\">{}</a>",
-            if active_area == Some("genel") { " on" } else { "" },
-            guild.id,
-            ic("layout-dashboard"),
-            general = escape(&t_general)
-        );
-        for (key, _, name) in crate::modules::AREAS.iter().filter(|(key, ..)| *key != "ayarlar") {
-            let _ = write!(
-                rail,
-                "<a class=\"ri{}\" href=\"/panel/sunucu/{}#alan-{key}\" data-area=\"{key}\" title=\"{name}\" aria-label=\"{name}\">{}</a>",
-                if active_area == Some(key) { " on" } else { "" },
-                guild.id,
-                ic(super::icons::area(key)),
-                name = escape(&area_name(l, key, name))
-            );
-        }
-    }
-    rail.push_str("<span class=\"rfill\"></span>");
-    rail.push_str(&rail_link("/panel/gorunum", "palette", &tr("panel.appearance"), nav == Nav::Look));
-    if owner {
-        rail.push_str(&rail_link("/panel/loglar", "scroll-text", &t_logs, nav == Nav::Logs));
-        rail.push_str(&rail_link("/panel/sistem", "server", &t_system, nav == Nav::System));
-    }
-
-    // Modül listesi: her alan ayrı blok, yalnızca seçili alan görünür.
     let mut list = String::new();
+    if guild.is_none() {
+        list.push_str(&row("/panel".to_owned(), &format!("{}{}", ic("house"), escape(&t_overview)), nav == Nav::Home, false, ""));
+    }
     if let Some(guild) = &guild {
         let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
-        // `keys`: Ctrl+K paletinin de aradığı görünmeyen anahtar kelimeler (modül açıklaması, komutlar).
-        let row = |href: String, label: &str, on: bool, off: bool, keys: &str| {
-            format!(
-                "<a class=\"li{}\" href=\"{href}\"{}>{}{}</a>",
-                if on { " on" } else { "" },
-                if keys.is_empty() { String::new() } else { format!(" data-k=\"{}\"", escape(keys)) },
-                label,
-                if off { format!("<span class=\"dot off\" title=\"{}\"></span>", escape(&tr("panel.commands_off"))) } else { String::new() }
-            )
-        };
-        let _ = write!(list, "<div class=\"lhead\"><b>{}</b><a href=\"/panel\">{}</a></div>", escape(guild.name), escape(&tr("panel.switch_server")));
         let general = [
             ("", "blocks", t_plugins.as_str()),
             ("kurulum", "wand-sparkles", t_wizard.as_str()),
@@ -154,23 +118,20 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
             ("sablonlar", "layout-template", t_templates.as_str()),
             ("saglik", "heart-pulse", t_health.as_str()),
         ];
-        let _ = write!(
-            list,
-            "<div class=\"area{}\" data-area=\"genel\"><div class=\"lt\">{}</div>",
-            if active_area == Some("genel") { " on" } else { "" },
-            escape(&t_general)
-        );
+        let _ = write!(list, "<div class=\"sgrp-flat\" aria-label=\"{}\">", escape(&t_general));
         for (path, icon, label) in general {
             let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
             list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false, ""));
         }
         list.push_str("</div>");
+        // Alanlar katlanır başlıklar; açık/kapalı durumu tarayıcıda saklanır (`shell.js`), JS yokken hepsi açık.
         for (key, _, name) in crate::modules::AREAS {
             let _ = write!(
                 list,
-                "<div class=\"area{}\" data-area=\"{key}\"><div class=\"lt\">{}</div>",
-                if active_area == Some(key) { " on" } else { "" },
-                escape(&area_name(l, key, name))
+                "<details class=\"sgrp\" data-area=\"{key}\" open><summary class=\"lt\">{}<span>{}</span>{}</summary>",
+                ic(super::icons::area(key)),
+                escape(&area_name(l, key, name)),
+                ic("chevron-down")
             );
             for plugin in super::plugins::PLUGINS.iter().filter(|p| p.group == *key) {
                 let label = format!("{}{}", ic(super::icons::module(plugin.slug)), escape(&module_name(l, plugin)));
@@ -182,9 +143,35 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
                     &format!("{} /{}", plugin.about, plugin.commands.join(" /")),
                 ));
             }
-            list.push_str("</div>");
+            list.push_str("</details>");
         }
     }
+    list.push_str("<div class=\"sgrp-flat sfoot\">");
+    list.push_str(&row("/panel/gorunum".to_owned(), &format!("{}{}", ic("palette"), escape(&tr("panel.appearance"))), nav == Nav::Look, false, ""));
+    if owner {
+        list.push_str(&row("/panel/loglar".to_owned(), &format!("{}{}", ic("scroll-text"), escape(&t_logs)), nav == Nav::Logs, false, ""));
+        list.push_str(&row("/panel/sistem".to_owned(), &format!("{}{}", ic("server"), escape(&t_system)), nav == Nav::System, false, ""));
+    }
+    list.push_str("</div>");
+
+    // Sunucu seçici: sunucunun simgesi + adı; tıklayınca sunucu listesine döner.
+    let switcher = guild.as_ref().map_or_else(String::new, |g| {
+        let icon = state.cache.guild(g.id).and_then(|c| c.icon_url()).unwrap_or_default();
+        let initial: String = g.name.chars().next().map(String::from).unwrap_or_default();
+        format!(
+            "<a class=\"gsel\" href=\"/panel\" title=\"{switch}\">{}<span>{}</span>{}</a>",
+            if icon.is_empty() { format!("<i class=\"gav\">{}</i>", escape(&initial)) } else { format!("<img class=\"gav\" src=\"{}\" alt=\"\">", escape(&icon)) },
+            escape(g.name),
+            ic("chevrons-up-down"),
+            switch = escape(&tr("panel.switch_server"))
+        )
+    });
+    let side = format!(
+        "<a class=\"sbrand\" href=\"/panel\">AX<span>BOT</span></a>{switcher}\
+         <button type=\"button\" class=\"search\" data-palette>{}{}<kbd>Ctrl K</kbd></button><nav class=\"snav\">{list}</nav>",
+        ic("search"),
+        escape(&tr("panel.search"))
+    );
 
     let lang_link = |code: &str, label: &str, on: bool| {
         format!("<a href=\"#\" data-lang=\"{code}\" class=\"{}\">{label}</a>", if on { "on" } else { "" })
@@ -224,18 +211,17 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         escape(&t_logout),
     );
     let bell = super::notices::bell(state, session.user, guild.as_ref().map(|g| g.id)).await;
+    // Üst çubuk artık yalnızca sağda araçlar; dar ekranda kenar çubuğunu açan düğme solda.
     let top = format!(
-        "<header class=\"top\"><button type=\"button\" class=\"search\" data-palette>{}{}<kbd>Ctrl K</kbd></button>\
+        "<header class=\"top\"><button type=\"button\" class=\"mtoggle ghost\" data-side aria-label=\"{menu}\" aria-expanded=\"false\">{}</button>\
          <span class=\"rfill\"></span><span class=\"dirty\" data-dirty hidden></span>{bell}{settings_menu}{profile}</header>",
-        ic("search"),
-        escape(&tr("panel.search"))
+        ic("menu"),
+        menu = escape(&tr("panel.menu"))
     );
-    let list_col = if list.is_empty() { String::new() } else { format!("<aside class=\"list\">{list}</aside>") };
     let html = document(
         page.title,
         &format!(
-            "<a class=\"skip\" href=\"#icerik\">İçeriğe geç</a><div class=\"shell{}\"><nav class=\"rail\" aria-label=\"Panel menüsü\">{rail}</nav>{list_col}<div class=\"content\">{top}<main id=\"icerik\" tabindex=\"-1\">{}</main></div></div>",
-            if list_col.is_empty() { " nolist" } else { "" },
+            "<a class=\"skip\" href=\"#icerik\">İçeriğe geç</a><div class=\"shell\"><aside class=\"side\" aria-label=\"Panel menüsü\">{side}</aside><div class=\"content\">{top}<main id=\"icerik\" tabindex=\"-1\">{}</main></div></div>",
             page.body
         ),
     );
@@ -471,10 +457,12 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
         "<p><a href=\"/panel\">← Sunucular</a></p>\
          <div class=\"ghead\">{icon}<div><h1>{name}</h1>\
          <div class=\"sub\" style=\"margin:0\">{members} üye · <a href=\"https://discord.com/channels/{id}\" target=\"_blank\" rel=\"noopener\">Discord'da aç</a></div></div></div>\
-         <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\">\
+         <h2 class=\"phead\">Modüller</h2><div class=\"ptools\">{tabs}\
+         <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\"></div>\
          {plugins}<script src=\"/panel/panel.js\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
          <h2>Tüm özelliklerin durumu</h2><table><tr><th>Özellik</th><th>Durum</th><th>Discord'dan açmak / değiştirmek için</th></tr>{rows}</table>",
         icon = guild_icon(&report.guild_name, report.icon_url.as_deref()),
+        tabs = super::plugins::category_tabs(),
         name = escape(&report.guild_name),
         members = report.member_count,
         id = guild_id,
@@ -634,20 +622,34 @@ const SCRIPT: &str = r#"(() => {
       e.preventDefault(); filter.focus();
     }
   });
-  filter.addEventListener('input', () => {
+  // Arama ve alan sekmesi birlikte süzer; seçili sekme adreste (#alan-x) kalır.
+  let area = '';
+  const apply = () => {
     const q = filter.value.trim().toLocaleLowerCase('tr');
-    document.querySelectorAll('.pcards').forEach(grid => {
+    document.querySelectorAll('.pgsec').forEach(sec => {
       let any = false;
-      grid.querySelectorAll('.pcard').forEach(card => {
+      sec.querySelectorAll('.pcard').forEach(card => {
         const show = !q || (card.dataset.ara || '').includes(q);
         card.style.display = show ? '' : 'none';
         any = any || show;
       });
-      grid.style.display = any ? '' : 'none';
-      const title = grid.previousElementSibling;
-      if (title && title.classList.contains('pgroup')) title.style.display = any ? '' : 'none';
+      sec.style.display = any && (!area || sec.dataset.alan === area) ? '' : 'none';
     });
-  });
+  };
+  const tabs = document.querySelectorAll('.ctab');
+  const pick = (key) => {
+    area = key;
+    tabs.forEach(t => { const on = t.dataset.alan === key; t.classList.toggle('on', on); if (on) t.setAttribute('aria-current', 'true'); else t.removeAttribute('aria-current'); });
+    apply();
+  };
+  tabs.forEach(t => t.addEventListener('click', (e) => {
+    e.preventDefault();
+    pick(t.dataset.alan);
+    history.replaceState(null, '', t.dataset.alan ? '#alan-' + t.dataset.alan : location.pathname + location.search);
+  }));
+  const start = location.hash.startsWith('#alan-') ? location.hash.slice(6) : '';
+  if (start && document.querySelector('.pgsec[data-alan="' + start + '"]')) pick(start);
+  filter.addEventListener('input', apply);
 })();
 (() => {
   document.querySelectorAll('.tpl').forEach(button => button.addEventListener('click', () => {

@@ -63,7 +63,19 @@ pub struct AntiNukeSettings {
     pub guard_vanity: bool,
     /// Kanal / rol silme sınırı aşılınca silinenler son yedekten geri kurulur.
     pub restore_backup: bool,
+    /// Kanal koruyucu: bu kanallar silinirse (koruma kapalı olsa da) aynı ayarlarla yeniden açılır.
+    pub kept_channels: Vec<KeptChannel>,
 }
+
+/// Korunan kanal (panel listesinin bir satırı).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptChannel {
+    pub channel: u64,
+}
+
+/// En fazla korunan kanal.
+pub const MAX_KEPT: usize = 25;
 
 impl Default for AntiNukeSettings {
     fn default() -> Self {
@@ -78,6 +90,7 @@ impl Default for AntiNukeSettings {
             guard_permissions: true,
             guard_vanity: true,
             restore_backup: false,
+            kept_channels: Vec::new(),
         }
     }
 }
@@ -237,6 +250,60 @@ async fn count_and_punish(
     if tripped {
         crate::gate::panic(ctx, data, guild_id, "yıkım koruması tetiklendi").await;
     }
+}
+
+/// Kanal koruyucu: korunan kanal silinince aynı ad, tür, kategori, konu ve izinlerle yeniden açılır;
+/// listede yeni kanalın kimliği yazılır. Eski mesajlar geri gelmez.
+pub async fn keep_channel(ctx: &serenity::Context, data: &Data, channel: &serenity::GuildChannel) {
+    let guild_id = channel.guild_id;
+    let Ok(settings) = data.settings.get::<AntiNukeSettings>(&data.db, guild_id).await else { return };
+    if !settings.kept_channels.iter().any(|k| k.channel == channel.id.get()) {
+        return;
+    }
+    let mut create = serenity::CreateChannel::new(&channel.name)
+        .kind(channel.kind)
+        .position(channel.position)
+        .nsfw(channel.nsfw)
+        .permissions(channel.permission_overwrites.clone())
+        .audit_log_reason("Kanal koruyucu: silinen kanal yeniden açıldı");
+    if let Some(parent) = channel.parent_id {
+        create = create.category(parent);
+    }
+    if let Some(topic) = channel.topic.as_deref() {
+        create = create.topic(topic);
+    }
+    if let Some(secs) = channel.rate_limit_per_user {
+        create = create.rate_limit_per_user(secs);
+    }
+    if let Some(bitrate) = channel.bitrate {
+        create = create.bitrate(bitrate);
+    }
+    if let Some(limit) = channel.user_limit {
+        create = create.user_limit(limit);
+    }
+    let line = match guild_id.create_channel(&ctx.http, create).await {
+        Ok(new) => {
+            info!(guild = %guild_id, old = %channel.id, new = %new.id, "Kanal koruyucu: kanal yeniden açıldı");
+            let mut updated = (*settings).clone();
+            for kept in &mut updated.kept_channels {
+                if kept.channel == channel.id.get() {
+                    kept.channel = new.id.get();
+                }
+            }
+            if let Err(e) = data.settings.set(&data.db, guild_id, updated).await {
+                warn!(guild = %guild_id, error = ?e, "Kanal koruyucu: liste güncellenemedi");
+            }
+            format!(
+                "🛡️ **Kanal koruyucu** — silinen **#{}** kanalı yeniden açıldı: <#{}>. Eski mesajlar geri gelmez; bu kanala bağlı ayarları kontrol et.",
+                channel.name, new.id
+            )
+        }
+        Err(e) => {
+            warn!(guild = %guild_id, channel = %channel.id, error = %e, "Kanal koruyucu: kanal açılamadı");
+            format!("⚠️ **Kanal koruyucu** — silinen **#{}** kanalı yeniden açılamadı: botun 'Kanalları Yönet' izni olmalı.", channel.name)
+        }
+    };
+    send_lines(ctx, data, guild_id, &[line]).await;
 }
 
 async fn send_lines(ctx: &serenity::Context, data: &Data, guild_id: GuildId, lines: &[String]) {

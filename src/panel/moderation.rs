@@ -197,6 +197,15 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         ) + "<p class=\"note\">Kendine zarar içerikli medyada üye hiçbir zaman uyarılmaz; olay kayıt kanalına yetkililer için sessiz bir not düşülür (üye başına saatte bir).</p>",
     ));
 
+    tabs.add("Kurallar", &section(
+        "Küfür kumbarası",
+        field(
+            "Küfür başına kesilen para",
+            &number_input("swear_fine", settings.swear_fine, 0, 1_000_000),
+            "Küfür kuralına takılan üyenin cüzdanından kesilir; kesilenler sunucunun kumbarasında birikir. 0 = kapalı.",
+        ),
+    ));
+
     tabs.add("Ayarlar", &section(
         "Muaf roller",
         "<p class=\"note\" style=\"margin:0 0 8px\">Bu rollerden birine sahip üyeler otomatik moderasyondan etkilenmez.</p>".to_owned()
@@ -372,6 +381,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     settings.mention_limit = small("mention_limit", 1, 50)?;
     settings.repeat_limit = small("repeat_limit", 2, 20)?;
     settings.phishing_timeout_mins = input.number("phishing_timeout_mins", 0, 10080)?;
+    settings.swear_fine = input.number("swear_fine", 0, 1_000_000)?;
     settings.cross_channel_limit = small("cross_channel_limit", 2, 10)?;
     settings.cross_channel_secs = small("cross_channel_secs", 5, 300)?;
     settings.attachment_limit = small("attachment_limit", 1, 25)?;

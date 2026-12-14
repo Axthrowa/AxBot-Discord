@@ -218,6 +218,7 @@ const AUTOMATION_TEMPLATES: &[Template] = &[
     ("🔇 Sesten çıkınca rolü al", &[("a_name", "Sesten çıkınca"), ("a_trigger", "voice_leave")]),
     ("🏷️ Rol alana takma ad öneki", &[("a_name", "Rol öneki"), ("a_trigger", "role_added"), ("a_nick_add", "[VIP] ")]),
     ("📌 Oyla sabitle", &[("a_name", "Sabitleme oylaması"), ("a_trigger", "reaction"), ("a_emoji", "📌"), ("a_reaction_cmp", "gt"), ("a_reaction_count", "4"), ("a_pin", "1")]),
+    ("💎 Tepki alana ödül", &[("a_name", "Tepki ödülü"), ("a_trigger", "reaction"), ("a_emoji", "💎"), ("a_money", "10"), ("a_xp", "5"), ("a_reward_author", "1")]),
     ("🔖 Yer imi (mesajı DM'e)", &[("a_name", "Yer imi"), ("a_trigger", "reaction"), ("a_emoji", "🔖"), ("a_unreact", "1"), ("a_dm", "🔖 Kaydettiğin mesaj:\n{mesaj}")]),
     ("🔘 Düğmeyle rol al", &[("a_name", "Düğme rolü"), ("a_trigger", "button_press"), ("a_keyword", "Rolü al"), ("a_keyword_mode", "exact"), ("a_ephemeral", "Rolün verildi! 🎉")]),
     ("📅 Her sabah duyuru", &[("a_name", "Günaydın"), ("a_trigger", "scheduled"), ("a_time", "09:00"), ("a_message", "Günaydın {sunucu}! ☀️ Bugün ne yapıyoruz?"), ("a_button", "Rolü al")]),

@@ -142,7 +142,8 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
                 ),
                 "",
             )
-            + &checkbox("remove_on_loss", settings.remove_on_loss, "Üye XP kaybedip seviyesi düşerse ödül rolünü geri al (/seviye xp al sonrası)"),
+            + &checkbox("remove_on_loss", settings.remove_on_loss, "Üye XP kaybedip seviyesi düşerse ödül rolünü geri al (/seviye xp al sonrası)")
+            + &checkbox("reset_on_leave", settings.reset_on_leave, "Sunucudan ayrılan üyenin XP'sini sil (kapalıyken saklanır, dönünce kaldığı yerden devam eder)"),
     ));
 
     // TP oranı.
@@ -280,6 +281,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         message: input.text("message")?,
         stack_rewards: input.raw("stack_rewards") != "0",
         remove_on_loss: input.checked("remove_on_loss"),
+        reset_on_leave: input.checked("reset_on_leave"),
         xp_rate,
         weekend_percent: match input.raw("weekend_percent") {
             "" => current.weekend_percent,
