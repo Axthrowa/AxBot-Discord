@@ -491,10 +491,6 @@ pub async fn dry_run_handler(
 
 // ---------------------------------------------------------------- Başarımlar
 
-fn describe(definition_kind: Kind, threshold: u64) -> String {
-    format!("{threshold} {}", definition_kind.label())
-}
-
 pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.settings.get::<AchievementSettings>(&state.db, guild_id).await?;
     let mut tabs = Tabs::default();
@@ -504,7 +500,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
     tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", settings.enabled, "Başarımlar açık")
-            + &checkbox("announce", settings.announce, "Kazanılan başarımı duyur")
+            + &checkbox("announce", settings.announce, "Başarım bildirimleri — kapalıyken kimseye kanal mesajı, DM ya da \"az kaldı\" gitmez; başarımlar sessizce kazanılır")
             + &checkbox("dm", settings.dm, "Duyuruyu özelden (DM) gönder")
             + &field(
                 "Duyuru kanalı",
@@ -531,17 +527,55 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
     ));
 
     let mut defaults = String::from("<div class=\"checks\" style=\"max-height:none\">");
-    for (key, name, kind, threshold) in DEFAULTS {
+    for (key, name, kind, thresholds) in DEFAULTS {
+        let steps: Vec<String> = thresholds.iter().zip(achievements::MEDALS).map(|(t, m)| format!("{m} {t}")).collect();
         let _ = write!(
             defaults,
-            "<label class=\"check\"><input type=\"checkbox\" name=\"default_on\" value=\"{key}\"{}> <span><b>{}</b> — {}</span></label>",
+            "<label class=\"check\"><input type=\"checkbox\" name=\"default_on\" value=\"{key}\"{}> <span><b>{}</b> — {}: {}</span></label>",
             if settings.disabled_defaults.iter().any(|d| d == key) { "" } else { " checked" },
             escape(name),
-            describe(*kind, *threshold)
+            kind.label(),
+            if steps.len() == 1 { thresholds.first().map(u64::to_string).unwrap_or_default() } else { steps.join(" · ") }
         );
     }
     defaults.push_str("</div>");
     tabs.add("Hazır başarımlar", &section("Hazır başarımlar", defaults));
+
+    let mut badges = String::from("<table><tr><th>Rozet</th><th>Başarım</th><th>Şekil</th><th>Renk</th><th>Yazı</th><th>Resim adresi (https)</th></tr>");
+    for definition in settings.definitions() {
+        let key = escape(&definition.key);
+        let (shape, colour, label) = achievements::badge_look(&definition, 0);
+        let previews: String = (0..=definition.tiers.len())
+            .map(|i| format!("<img class=\"abadge\" src=\"/basarimlar/{guild_id}/rozet/{key}.png?k={i}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">"))
+            .collect();
+        let mut shapes = format!("<select name=\"b_shape_{key}\">");
+        for (code, name) in achievements::SHAPES {
+            let _ = write!(shapes, "<option value=\"{code}\"{}>{name}</option>", if code == shape { " selected" } else { "" });
+        }
+        shapes.push_str("</select>");
+        let [r, g, b] = colour;
+        let colour = if definition.tiers.is_empty() {
+            format!("<input type=\"color\" name=\"b_colour_{key}\" value=\"#{r:02X}{g:02X}{b:02X}\">")
+        } else {
+            "<small>kademe rengi</small>".to_owned()
+        };
+        let _ = write!(
+            badges,
+            "<tr><td>{previews}</td><td>{}</td><td>{shapes}</td><td>{colour}</td>\
+             <td><input name=\"b_label_{key}\" maxlength=\"3\" value=\"{}\" placeholder=\"{}\" style=\"width:5em\"></td>\
+             <td><input type=\"url\" name=\"b_image_{key}\" maxlength=\"{}\" value=\"{}\" placeholder=\"https://…/rozet.png\"></td></tr>",
+            escape(&definition.name),
+            escape(&definition.badge.label),
+            escape(&label),
+            achievements::MAX_BADGE_IMAGE_URL,
+            escape(&definition.badge.image),
+        );
+    }
+    badges.push_str("</table><p class=\"note\">Resim verilirse rozetin içine konur; kademeli başarımlarda çerçeve kademenin rengidir (bronz, gümüş, altın, elmas). Resimler bir saat önbellekte tutulur.</p>");
+    tabs.add("Rozetler", &section("Rozet görünümü", badges));
+    let members = state.cache.guild(guild_id).map_or(0, |g| g.member_count);
+    let view = super::achievements_page::server_view(state, guild_id, &settings, members, settings.enabled && settings.public_page).await;
+    tabs.add("Görünüm", &section("Sunucunun başarımları", view));
 
     let mut custom = String::new();
     if settings.custom.is_empty() {
@@ -689,6 +723,7 @@ fn parse_achievement(input: &Input<'_>, key: String) -> Result<Option<Definition
         shape: if shape.is_empty() { "daire".to_owned() } else { achievements::SHAPES.iter().find(|(c, _)| *c == shape).map(|(c, _)| (*c).to_owned()).ok_or("hata")? },
         colour: if colour.is_empty() { "#F1C40F".to_owned() } else { crate::cards::parse_hex(colour).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")? },
         label: short(input, "c_label", 3)?.unwrap_or_default(),
+        image: String::new(),
     };
     Ok(Some(Definition {
         key,
@@ -704,6 +739,44 @@ fn parse_achievement(input: &Input<'_>, key: String) -> Result<Option<Definition
         message: short(input, "c_message", 300)?,
         badge,
     }))
+}
+
+/// "Rozetler" sekmesi: formda alanı olan her başarımın rozeti. Hazır başarımda değişmemiş rozet kaydedilmez.
+fn apply_badges(input: &Input<'_>, settings: &mut AchievementSettings) -> Result<(), &'static str> {
+    let mut badges = std::collections::HashMap::new();
+    for definition in settings.definitions() {
+        let key = &definition.key;
+        let shape = input.raw(&format!("b_shape_{key}"));
+        if shape.is_empty() {
+            // Sekme gönderilmediyse eski rozet kalır.
+            if let Some(old) = settings.badges.get(key) {
+                badges.insert(key.clone(), old.clone());
+            }
+            continue;
+        }
+        let shape = achievements::SHAPES.iter().find(|(c, _)| *c == shape).map(|(c, _)| (*c).to_owned()).ok_or("hata")?;
+        let colour = match input.raw(&format!("b_colour_{key}")) {
+            "" => definition.badge.colour.clone(),
+            raw => crate::cards::parse_hex(raw).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")?,
+        };
+        let image = input.raw(&format!("b_image_{key}")).trim().to_owned();
+        if !image.is_empty() && (!image.starts_with("https://") || image.len() > achievements::MAX_BADGE_IMAGE_URL || image.contains(char::is_whitespace)) {
+            return Err("resim");
+        }
+        let badge = achievements::Badge { shape, colour, label: short(input, &format!("b_label_{key}"), 3)?.unwrap_or_default(), image };
+        if let Some(custom) = settings.custom.iter_mut().find(|d| d.key == *key) {
+            custom.badge = badge;
+        } else {
+            let [r, g, b] = achievements::kind_colour(definition.kind);
+            let untouched = achievements::Badge { colour: format!("#{r:02X}{g:02X}{b:02X}"), ..achievements::default_badge(definition.kind) };
+            let tiered_untouched = !definition.tiers.is_empty() && achievements::Badge { colour: untouched.colour.clone(), ..badge.clone() } == untouched;
+            if badge != untouched && !tiered_untouched {
+                badges.insert(key.clone(), badge);
+            }
+        }
+    }
+    settings.badges = badges;
+    Ok(())
 }
 
 /// Daha önce kullanılmamış özel başarım kimliği (`c1`, `c2`…).
@@ -740,6 +813,7 @@ pub async fn achievement_save(state: &WebState, guild_id: GuildId, input: &Input
     settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
     settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
     settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
+    apply_badges(input, &mut settings)?;
     let mut backfill = None;
     if let Some(definition) = new {
         if settings.custom.len() >= achievements::MAX_CUSTOM {

@@ -549,9 +549,10 @@ async fn run() -> anyhow::Result<()> {
                     let redis = redis.clone();
                     let settings = plugin_settings.clone();
                     let leveling = Arc::clone(&leveling);
+                    let public_url = public_url.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(70)).await;
-                        analytics::spawn_voice_tracker(ctx, db, redis, settings, leveling);
+                        analytics::spawn_voice_tracker(ctx, db, redis, settings, leveling, public_url);
                     }
                 });
                 let autoresponder = Arc::new(autoresponder::AutoResponder::default());

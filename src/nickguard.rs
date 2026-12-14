@@ -1,4 +1,4 @@
-//! Takma ad denetimi:küfürlü adlar ve listede üste çıkmak için başa konan
+//! Takma ad denetimi: küfürlü adlar ve listede üste çıkmak için başa konan
 //! işaretler ("!!!Ali", ".Ayşe") üye girişinde ve adını değiştirdiğinde düzeltilir.
 //!
 //! Ayarlar moderasyon ayarlarında (`ModSettings::nick_filter / dehoist / nick_replacement`), panelden açılır.

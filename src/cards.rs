@@ -194,7 +194,16 @@ fn inside(points: &[(f32, f32)], x: f32, y: f32) -> bool {
 }
 
 /// Başarım rozeti (şeffaf zeminli PNG, 256x256): şekil, renk geçişi, ortada en fazla 3 karakter.
-pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result<Vec<u8>> {
+/// `picture` verilirse şeklin içi resimle doldurulur (yazı yok), çerçeve rengi kalır.
+pub fn render_badge(shape: &str, colour: [u8; 3], label: &str, picture: Option<&RgbaImage>) -> anyhow::Result<Vec<u8>> {
+    let img = badge_image(shape, colour, label, picture)?;
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).context("rozet kodlanamadı")?;
+    Ok(out.into_inner())
+}
+
+/// Rozet resmi (`BADGE` x `BADGE`, saydam arka plan).
+fn badge_image(shape: &str, colour: [u8; 3], label: &str, picture: Option<&RgbaImage>) -> anyhow::Result<RgbaImage> {
     let Some(fonts) = font_set("noto") else {
         anyhow::bail!("yazı tipleri yüklenemedi");
     };
@@ -205,13 +214,24 @@ pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result
     let inner: Vec<(f32, f32)> = outer.iter().map(|(x, y)| (x * 0.86, y * 0.86)).collect();
     let light = lighten(colour, 0.35);
     let dark = colour.map(|c| (f32::from(c) * 0.6) as u8);
+    let fitted = picture.map(|p| cover_fit(p, size, size));
     let img = RgbaImage::from_fn(size, size, |px, py| {
         let (x, y) = ((px as f32 - half) / half, (py as f32 - half) / half);
         if !inside(&outer, x, y) {
             return Rgba([0, 0, 0, 0]);
         }
         if !inside(&inner, x, y) {
-            return Rgba([dark[0], dark[1], dark[2], 255]);
+            // Çerçeve: kademe rengi, üstten alta açıktan koyuya.
+            let t = ((y + 1.0) / 2.0).clamp(0.0, 1.0);
+            let c = [0, 1, 2].map(|i| (f32::from(light[i]) + (f32::from(dark[i]) - f32::from(light[i])) * t) as u8);
+            return Rgba([c[0], c[1], c[2], 255]);
+        }
+        if let Some(fitted) = &fitted {
+            let mut p = *fitted.get_pixel(px, py);
+            // Saydam resimde arkası rozet rengi.
+            let a = f32::from(p.0[3]) / 255.0;
+            p.0 = [0, 1, 2, 3].map(|i| if i == 3 { 255 } else { (f32::from(p.0[i]) * a + f32::from(dark[i]) * (1.0 - a)) as u8 });
+            return p;
         }
         // Yukarıdan aşağı açıktan koyuya.
         let t = ((y + 1.0) / 2.0).clamp(0.0, 1.0);
@@ -219,17 +239,68 @@ pub fn render_badge(shape: &str, colour: [u8; 3], label: &str) -> anyhow::Result
         Rgba([c[0], c[1], c[2], 255])
     });
     let mut img = imageops::resize(&img, BADGE, BADGE, FilterType::Triangle);
-    let text: String = label.chars().filter(|c| !c.is_whitespace()).take(3).collect::<String>().to_uppercase();
-    if !text.is_empty() {
+    let text = crate::games::arcade::tr_upper(&label.chars().filter(|c| !c.is_whitespace()).take(3).collect::<String>());
+    if !text.is_empty() && picture.is_none() {
         let scale = PxScale::from(match text.chars().count() { 1 => 120.0, 2 => 96.0, _ => 72.0 });
         let (w, h) = text_size(scale, fonts.bold, &text);
         let (x, y) = ((BADGE as i32 - w as i32) / 2, (BADGE as i32 - h as i32) / 2 - 6);
         draw_text_mut(&mut img, Rgba([0, 0, 0, 90]), x + 3, y + 4, scale, fonts.bold, &text);
         draw_text_mut(&mut img, Rgba([255, 255, 255, 255]), x, y, scale, fonts.bold, &text);
     }
-    let mut out = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).context("rozet kodlanamadı")?;
-    Ok(out.into_inner())
+    Ok(img)
+}
+
+/// Başarım kazanma kartı.
+pub struct AchievementCard {
+    /// Rozet: şekil, renk, yazı.
+    pub badge: (String, [u8; 3], String),
+    /// Rozetin içindeki özel resim.
+    pub picture: Option<RgbaImage>,
+    /// "GG Ali" gibi üst satır.
+    pub who: String,
+    /// Başarım (kademe) adı.
+    pub title: String,
+    /// Koşul ("1.000 gönderilen mesaj").
+    pub detail: String,
+    /// Nadirlik adı ve rengi.
+    pub rarity: (String, [u8; 3]),
+    /// "Üyelerin %4'ü"
+    pub share: String,
+}
+
+const ACH_W: u32 = 1000;
+const ACH_H: u32 = 260;
+
+/// Başarım kazanma kartı (JPEG): solda rozet, sağda başlık, koşul ve nadirlik.
+pub fn render_achievement(card: &AchievementCard) -> anyhow::Result<Vec<u8>> {
+    let Some(FontSet { bold, semi, regular }) = font_set("noto") else {
+        anyhow::bail!("yazı tipleri yüklenemedi");
+    };
+    let (shape, colour, label) = &card.badge;
+    let cy = ACH_H as i32 / 2;
+    let mut img = glow_background(ACH_W, ACH_H, *colour, 130.0, cy as f32);
+    glass_panel(&mut img, 16, 16, ACH_W - 32, ACH_H - 32, false);
+    fill_circle_alpha(&mut img, 130, cy, 100, *colour, 0.16);
+    let badge = imageops::resize(&badge_image(shape, *colour, label, card.picture.as_ref())?, 176, 176, FilterType::Triangle);
+    imageops::overlay(&mut img, &badge, 42, i64::from(cy) - 88);
+
+    let (x, right) = (252, ACH_W as i32 - 48);
+    let max = (right - x) as u32;
+    let grey = Rgba([168, 174, 188, 255]);
+    draw_text_mut(&mut img, rgba(lighten(*colour, 0.4)), x, 40, PxScale::from(22.0), semi, &fit(&format!("BAŞARIM KAZANILDI · {}", card.who), semi, 22.0, max));
+    draw_text_mut(&mut img, Rgba([255, 255, 255, 255]), x, 72, PxScale::from(44.0), bold, &fit(&card.title, bold, 44.0, max));
+    draw_text_mut(&mut img, grey, x, 130, PxScale::from(24.0), regular, &fit(&card.detail, regular, 24.0, max));
+
+    // Nadirlik hapı + oran.
+    let (name, tone) = &card.rarity;
+    let scale = PxScale::from(22.0);
+    let (w, _) = text_size(scale, semi, name);
+    let (pw, ph) = (w + 36, 40);
+    fill_round_rect(&mut img, x as u32, 176, pw, ph, ph / 2, *tone, 0.22);
+    stroke_round_rect(&mut img, x as u32, 176, pw, ph, ph / 2, *tone, 0.7);
+    draw_text_mut(&mut img, rgba(lighten(*tone, 0.35)), x + 18, 183, scale, semi, name);
+    draw_text_mut(&mut img, grey, x + pw as i32 + 16, 184, PxScale::from(20.0), regular, &card.share);
+    encode_jpeg(img)
 }
 
 /// Sıralama afişi: resmi 1200x300'e kırparak sığdırır (JPEG).
@@ -622,6 +693,36 @@ pub async fn fetch_bytes(url: &str, max: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Rozet resimleri: aynı adres bir saat içinde tekrar indirilmez (sayfada bir başarımın 4 kademesi aynı resmi ister).
+type PictureCache = std::collections::HashMap<String, (std::time::Instant, Option<std::sync::Arc<RgbaImage>>)>;
+static PICTURES: std::sync::LazyLock<std::sync::Mutex<PictureCache>> =
+    std::sync::LazyLock::new(Default::default);
+const PICTURE_TTL: Duration = Duration::from_secs(3600);
+const PICTURE_CACHE_MAX: usize = 128;
+
+/// `fetch_image`, bir saatlik bellek önbelleğiyle (indirilemeyen adres de bir saat denenmez).
+pub async fn fetch_image_cached(url: &str) -> Option<RgbaImage> {
+    let cached = PICTURES.lock().ok().and_then(|map| map.get(url).filter(|(at, _)| at.elapsed() < PICTURE_TTL).map(|(_, img)| img.clone()));
+    if let Some(img) = cached {
+        return img.map(|i| (*i).clone());
+    }
+    let img = fetch_image(url).await.map(|i| {
+        // Rozet 512 pikselden büyük çizilmez; önbellekte küçük tut.
+        let side = i.width().min(i.height()).min(512);
+        std::sync::Arc::new(cover_fit(&i, side.max(1), side.max(1)))
+    });
+    if let Ok(mut map) = PICTURES.lock() {
+        if map.len() >= PICTURE_CACHE_MAX {
+            map.retain(|_, (at, _)| at.elapsed() < PICTURE_TTL);
+            if map.len() >= PICTURE_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(url.to_owned(), (std::time::Instant::now(), img.clone()));
+    }
+    img.map(|i| (*i).clone())
+}
+
 /// Bir resmi indirip çözer. Adres herkese açık değilse, çok büyükse ya da resim değilse `None`.
 pub async fn fetch_image(url: &str) -> Option<RgbaImage> {
     let bytes = fetch_bytes(url, MAX_IMAGE_BYTES).await?;
@@ -638,11 +739,32 @@ mod tests {
     }
 
     #[test]
+    fn achievement_card_renders() -> anyhow::Result<()> {
+        let card = AchievementCard {
+            badge: ("daire".to_owned(), [241, 196, 15], "G".to_owned()),
+            picture: None,
+            who: "GG Ali".to_owned(),
+            title: "Geveze — Altın".to_owned(),
+            detail: "10000 gönderilen mesaj".to_owned(),
+            rarity: ("Destansı".to_owned(), [155, 89, 182]),
+            share: "Üyelerin %4'ü kazandı".to_owned(),
+        };
+        let jpeg = render_achievement(&card)?;
+        assert!(is_jpeg(&jpeg));
+        Ok(())
+    }
+
+    #[test]
     fn badges_render_every_shape() -> anyhow::Result<()> {
         for (shape, _) in crate::achievements::SHAPES {
-            let png = render_badge(shape, [241, 196, 15], "Aİ")?;
+            let png = render_badge(shape, [241, 196, 15], "Aİ", None)?;
             assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "{shape}");
         }
+        // Resimli rozet: ortası resmin rengi, çerçeve kademe rengi.
+        let picture = RgbaImage::from_pixel(40, 30, Rgba([10, 200, 30, 255]));
+        let img = badge_image("daire", [205, 127, 50], "X", Some(&picture))?;
+        let centre = img.get_pixel(BADGE / 2, BADGE / 2).0;
+        assert!(centre[1] > 180 && centre[0] < 40, "{centre:?}");
         assert!(inside(&badge_outline("kalkan"), 0.0, 0.0));
         assert!(!inside(&badge_outline("daire"), 0.99, 0.99));
         Ok(())
@@ -714,7 +836,7 @@ mod tests {
             let up = LevelUpCard { name: "Şükrü Öğüt".to_owned(), old: 11, new: 12, role: Some("Aktif Üye".to_owned()), current: 40, needed: 1400, accent: [88, 101, 242], font: "noto".to_owned() };
             std::fs::write(dir.join("seviye-atladi.jpg"), render_levelup(&up, Some(&avatar), None)?)?;
             for (shape, _) in crate::achievements::SHAPES {
-                std::fs::write(dir.join(format!("rozet-{shape}.png")), render_badge(shape, [52, 152, 219], "Aİ")?)?;
+                std::fs::write(dir.join(format!("rozet-{shape}.png")), render_badge(shape, [52, 152, 219], "Aİ", None)?)?;
             }
             std::fs::write(dir.join("seviye-arkaplan.jpg"), render_rank(&rank, Some(&avatar), Some(&backdrop))?)?;
             for (key, _) in FONTS {
