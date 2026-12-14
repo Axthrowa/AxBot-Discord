@@ -1987,5 +1987,13 @@
  "Bronz": "Bronze",
  "Gümüş": "Silver",
  "Altın": "Gold",
- "Elmas": "Diamond"
+ "Elmas": "Diamond",
+ "Rozetler": "Badges",
+ "Rozet görünümü": "Badge look",
+ "Rozet": "Badge",
+ "Şekil": "Shape",
+ "Resim adresi (https)": "Image URL (https)",
+ "kademe rengi": "tier colour",
+ "Resim verilirse rozetin içine konur; kademeli başarımlarda çerçeve kademenin rengidir (bronz, gümüş, altın, elmas). Resimler bir saat önbellekte tutulur.": "An image is placed inside the badge; on tiered achievements the frame takes the tier colour (bronze, silver, gold, diamond). Images are cached for an hour.",
+ "Rozet resmi https:// ile başlayan bir resim adresi olmalı.": "The badge image must be an image URL starting with https://."
 }
