@@ -311,6 +311,8 @@ pub struct ModSettings {
     pub phishing_timeout_mins: u32,
     /// Kendine zarar içerikli işaretli medyada üyeye destek kaynaklarını içeren nazik bir DM gönder.
     pub self_harm_dm: bool,
+    /// Küfür kumbarası: küfür kuralına takılan üyenin cüzdanından kesilen para (0 = kapalı).
+    pub swear_fine: u32,
 
     // --- G9
     /// Tuzak kanallar: buraya yazan (yetkili olmayan) üyeye `honeypot_action` uygulanır.
@@ -398,6 +400,7 @@ impl Default for ModSettings {
             reason_shortcuts: Vec::new(),
             phishing_timeout_mins: 60,
             self_harm_dm: false,
+            swear_fine: 0,
             honeypot_channels: Vec::new(),
             honeypot_action: HoneypotAction::Kick,
             cross_channel_limit: 3,

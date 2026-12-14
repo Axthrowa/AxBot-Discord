@@ -183,6 +183,8 @@ pub struct Automation {
     /// XP / para ver (eksi: al).
     pub xp: i64,
     pub money: i64,
+    /// Tepki tetikleyicisinde XP / para tepkiyi ekleyene değil tepki alan mesajın sahibine verilir.
+    pub reward_author: bool,
     pub pin: bool,
     /// Tetikleyen mesajı alıntı embed'iyle bu kanala kopyalar.
     pub copy_to: Option<u64>,
@@ -395,10 +397,11 @@ impl Automation {
             out.push(("ephemeral", "Yalnız tıklayana cevap", "Düğmeye basan".to_owned(), text.to_owned()));
         }
         if self.xp != 0 {
-            out.push(("xp", "XP", "Üye".to_owned(), format!("{} XP", signed(self.xp))));
+            out.push(("xp", "XP", if self.reward_author { "Mesaj sahibi" } else { "Üye" }.to_owned(), format!("{} XP", signed(self.xp))));
         }
+        let to = if self.reward_author { "Mesaj sahibi" } else { "Üye" };
         if self.money != 0 {
-            out.push(("money", "Para", "Üye".to_owned(), signed(self.money)));
+            out.push(("money", "Para", to.to_owned(), signed(self.money)));
         }
         if self.pin {
             out.push(("pin", "Sabitle", "Tetikleyen mesaj".to_owned(), "Mesaj sabitlenir.".to_owned()));
@@ -1441,14 +1444,17 @@ async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>,
             quiet("tepki kaldırma", &e);
         }
     }
-    if automation.xp != 0 {
-        if let Err(e) = data.leveling.add_xp(&data.db, &data.redis, guild_id, user, automation.xp).await {
-            quiet("XP", &e);
+    let author = event.message.map(|m| (m.author.id, m.author.bot));
+    if let Some(target) = reward_target(automation.reward_author && event.reaction.is_some(), author, user) {
+        if automation.xp != 0 {
+            if let Err(e) = data.leveling.add_xp(&data.db, &data.redis, guild_id, target, automation.xp).await {
+                quiet("XP", &e);
+            }
         }
-    }
-    if automation.money != 0 {
-        if let Err(e) = crate::economy::add(&data.db, guild_id, user, automation.money).await {
-            quiet("para", &e);
+        if automation.money != 0 {
+            if let Err(e) = crate::economy::add(&data.db, guild_id, target, automation.money).await {
+                quiet("para", &e);
+            }
         }
     }
     if let Some(thread) = automation.thread_add.filter(|t| *t != 0) {
@@ -1474,6 +1480,14 @@ async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>,
 }
 
 /// Önek eklenip / kaldırılınca yeni takma ad; değişiklik yoksa `None`. Boş dize takma adı sıfırlar.
+/// XP / para kime gider? Mesaj sahibine verilecekse: bot mesajı ve kendi mesajına tepki ödül almaz.
+fn reward_target(to_author: bool, author: Option<(UserId, bool)>, user: UserId) -> Option<UserId> {
+    if !to_author {
+        return Some(user);
+    }
+    author.filter(|(id, bot)| !bot && *id != user).map(|(id, _)| id)
+}
+
 fn nickname(current: Option<&str>, name: &str, add: Option<&str>, remove: Option<&str>) -> Option<String> {
     let mut nick = current.unwrap_or(name).to_owned();
     if let Some(prefix) = remove.filter(|p| !p.is_empty()) {
@@ -1501,6 +1515,17 @@ mod tests {
 
     fn rule(trigger: Trigger) -> Automation {
         Automation { id: 1, name: "t".to_owned(), enabled: true, trigger, ..Automation::default() }
+    }
+
+    #[test]
+    fn reward_goes_to_author_only_when_asked() {
+        let (reactor, author) = (UserId::new(1), UserId::new(2));
+        assert_eq!(reward_target(false, Some((author, false)), reactor), Some(reactor));
+        assert_eq!(reward_target(true, Some((author, false)), reactor), Some(author));
+        // Kendi mesajına tepki, bot mesajı ve mesajı çekilemeyen tepki ödül almaz.
+        assert_eq!(reward_target(true, Some((reactor, false)), reactor), None);
+        assert_eq!(reward_target(true, Some((author, true)), reactor), None);
+        assert_eq!(reward_target(true, None, reactor), None);
     }
 
     #[test]
