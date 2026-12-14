@@ -18,47 +18,7 @@ use crate::db::snowflake;
 use crate::web::{escape, WebState};
 
 /// Sayfaların kendi biçimi (panelin ortak CSS'ine dokunmadan; panel sekmesi de kullanır).
-const STYLE: &str = "<style>\
-.mx-head{display:flex;gap:16px;align-items:center;margin:8px 0 18px}\
-.mx-head img{width:64px;height:64px;border-radius:50%}\
-.mx-head h1{margin:0;font-size:1.5rem}\
-.mx-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:0 0 22px}\
-.mx-stat{padding:12px 16px;border:1px solid var(--line,#2a2d31);border-radius:14px;background:var(--surface,rgba(255,255,255,.02))}\
-.mx-stat b{display:block;font-size:1.35rem;font-variant-numeric:tabular-nums}.mx-stat small{color:var(--muted,#9aa0a6)}\
-.mx-tools{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 14px}.mx-tools input{flex:1;min-width:200px;margin:0}.mx-tools select{width:auto;margin:0}\
-.mx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));grid-auto-rows:1fr;gap:14px;margin:0 0 22px}\
-.mx-card{--tone:#5865f2;position:relative;display:flex;flex-direction:column;gap:12px;min-width:0;padding:16px;border-radius:16px;\
-border:1px solid color-mix(in srgb,var(--tone) 40%,var(--line,#2a2d31));\
-background:radial-gradient(120% 90% at 0% 0%,color-mix(in srgb,var(--tone) 24%,transparent),transparent 62%),\
-linear-gradient(180deg,color-mix(in srgb,var(--tone) 7%,var(--surface,#16171b)),var(--surface,#16171b));\
-box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 10px 28px -20px var(--tone);transition:transform .15s ease,box-shadow .15s ease}\
-.mx-card:hover{transform:translateY(-2px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 16px 34px -18px var(--tone)}\
-.mx-card[hidden]{display:none}\
-.mx-card.locked{--tone:#6b7280}.mx-card.locked .mx-badge{filter:grayscale(1);opacity:.45}.mx-card.locked .mx-title b{opacity:.75}\
-.mx-top{display:flex;gap:12px;align-items:center;min-width:0}\
-.mx-badge{width:60px;height:60px;flex:none;filter:drop-shadow(0 4px 12px color-mix(in srgb,var(--tone) 55%,transparent))}\
-.mx-title{flex:1;min-width:0}.mx-title b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:1.02rem;line-height:1.25}\
-.mx-title small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--muted,#9aa0a6);font-size:.8rem;margin-top:2px}\
-.mx-chip{flex:none;align-self:flex-start;font-size:.64rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:3px 9px;border-radius:99px;\
-color:var(--rc);background:color-mix(in srgb,var(--rc) 15%,transparent);border:1px solid color-mix(in srgb,var(--rc) 45%,transparent)}\
-.r-yaygin{--rc:#a3aab3}.r-nadir{--rc:#4aa3ff}.r-destansi{--rc:#b77dff}.r-efsanevi{--rc:#f5c542}\
-.mx-tiers{display:grid;grid-template-columns:repeat(auto-fit,minmax(54px,1fr));gap:6px}\
-.mx-tier{display:flex;flex-direction:column;align-items:center;gap:1px;padding:7px 4px;border-radius:10px;text-align:center;line-height:1.25;font-size:.74rem;\
-background:color-mix(in srgb,var(--text,#fff) 4%,transparent);border:1px solid color-mix(in srgb,var(--text,#fff) 6%,transparent)}\
-.mx-tier img{width:28px;height:28px;margin-bottom:2px}.mx-tier small{color:var(--muted,#9aa0a6);font-size:.68rem;font-variant-numeric:tabular-nums}\
-.mx-tier.off img{filter:grayscale(1);opacity:.4}.mx-tier.off b{opacity:.55}\
-.mx-tier.now{border-color:color-mix(in srgb,var(--tone) 55%,transparent)}\
-.mx-foot{margin-top:auto}\
-.mx-foot small{display:block;color:var(--muted,#9aa0a6);font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
-.mx-bar{display:flex;gap:4px;height:8px;margin:0 0 6px}\
-.mx-bar span{flex:1;border-radius:99px;background:color-mix(in srgb,var(--text,#fff) 9%,transparent);overflow:hidden}\
-.mx-bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--tone),color-mix(in srgb,var(--tone) 55%,#fff))}\
-.mx-rare{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));grid-auto-rows:1fr;gap:10px;margin:0 0 22px}\
-.mx-rare>div{--tone:#f5c542;display:flex;gap:12px;align-items:center;min-width:0;padding:12px;border-radius:14px;\
-border:1px solid color-mix(in srgb,var(--tone) 40%,var(--line,#2a2d31));background:radial-gradient(120% 120% at 0% 0%,color-mix(in srgb,var(--tone) 20%,transparent),transparent 65%)}\
-.mx-rare img{width:46px;height:46px;flex:none}.mx-rare span{min-width:0}\
-.mx-rare b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mx-rare small{color:var(--muted,#9aa0a6)}\
-</style>";
+const STYLE: &str = concat!("<style>", include_str!("achievements.css"), "</style>");
 
 /// `GET /basarimlar/ara.js`
 pub async fn script() -> Response {
@@ -149,7 +109,7 @@ fn tools(with_progress: bool) -> String {
     )
 }
 
-/// Sunucu listesindeki kart: rozet, ad, nadirlik; kademe kutuları (eşik, kazanan oranı); açan üye oranı.
+/// Sunucu listesindeki kart: sahnede rozet, nadirlik ve açan oranı; kademe kutuları (eşik, kazanan oranı).
 /// Kartın rengi nadirliğe göre.
 fn server_card(guild_id: GuildId, order: usize, entry: &Entry, members: u64) -> String {
     let d = &entry.definition;
@@ -160,11 +120,11 @@ fn server_card(guild_id: GuildId, order: usize, entry: &Entry, members: u64) -> 
         for (step, _, count) in &entry.steps {
             let _ = write!(
                 tiers,
-                "<div class=\"mx-tier\"><img src=\"{}\" alt=\"\" loading=\"lazy\"><b>{}</b><small>{}</small><small>%{}</small></div>",
+                "<div class=\"mx-tier\" title=\"Üyelerin %{}'i\"><img src=\"{}\" alt=\"\" loading=\"lazy\"><b>{}</b><small>{}</small></div>",
+                achievements::percent(*count, members),
                 badge_url(guild_id, d, step.index),
                 escape(&tier_name(d, step)),
                 step.threshold,
-                achievements::percent(*count, members),
             );
         }
         tiers = format!("<div class=\"mx-tiers\">{tiers}</div>");
@@ -172,17 +132,20 @@ fn server_card(guild_id: GuildId, order: usize, entry: &Entry, members: u64) -> 
     let share = achievements::percent(first, members);
     let width = per_mille(first, members).min(1000) as f64 / 10.0;
     format!(
-        "<article class=\"mx-card\" style=\"--tone:{}\" data-name=\"{}\" data-rate=\"{}\" data-order=\"{order}\">\
-         <div class=\"mx-top\"><img class=\"mx-badge\" src=\"{}\" alt=\"\" loading=\"lazy\"><div class=\"mx-title\"><b>{}</b><small>{} {}</small></div>{}</div>\
-         {tiers}<div class=\"mx-foot\"><div class=\"mx-bar\"><span><i style=\"width:{width}%\"></i></span></div><small>Üyelerin %{share}'i açtı</small></div></article>",
+        "<article class=\"mx-card{}\" style=\"--tone:{}\" data-name=\"{}\" data-rate=\"{}\" data-order=\"{order}\">\
+         <div class=\"mx-stage\">{}<span class=\"mx-pct\">%{share}</span><img class=\"mx-badge\" src=\"{}\" alt=\"\" loading=\"lazy\"></div>\
+         <div class=\"mx-info\"><b>{}</b><small>{} {}</small></div>{tiers}\
+         <div class=\"mx-foot\"><div class=\"mx-bar\"><span><i style=\"width:{width}%\"></i></span></div><small>Üyelerin %{share}'i açtı</small></div></article>",
+        // Işıltı yalnız gerçekten kazanılmış (kimsenin açmadığı değil) nadirlikte.
+        if first > 0 { format!(" rr-{}", rarity.css()) } else { String::new() },
         hex(rarity.colour()),
-        escape(&d.name.to_lowercase()),
+        escape(&crate::games::hangman::tr_lower(&d.name)),
         per_mille(first, members),
+        chip(rarity),
         badge_url(guild_id, d, 0),
         escape(&d.name),
         entry.steps.first().map_or(0, |(s, _, _)| s.threshold),
         d.kind.label(),
-        chip(rarity),
     )
 }
 
@@ -279,20 +242,20 @@ fn standing(entry: &Entry, have: u64, unlocked: &[String]) -> Standing {
     Standing { earned, fill, next }
 }
 
-/// Üye sayfasındaki kart: kazanılan en yüksek kademenin rozeti ve rengi; kilitliyse gri.
+/// Kilit simgesi (Lucide "lock").
+const LOCK: &str = "<span class=\"mx-lock\" aria-label=\"Kilitli\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"4\" y=\"11\" width=\"16\" height=\"10\" rx=\"2\"/><path d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg></span>";
+
+/// Üye sayfasındaki kart: kazanılan en yüksek kademenin rozeti ve rengi; kilitliyse gri ve kilitli.
 fn member_card(guild_id: GuildId, order: usize, entry: &Entry, standing: &Standing, have: u64, members: u64) -> String {
     let d = &entry.definition;
     let shown = standing.earned.saturating_sub(1);
     let count = entry.steps.get(shown).map_or(0, |(_, _, c)| *c);
+    let rarity = Rarity::of(count, members);
     let segments: String = standing.fill.iter().map(|f| format!("<span><i style=\"width:{:.0}%\"></i></span>", f * 100.0)).collect();
     let status = match standing.next.and_then(|(i, threshold)| entry.steps.get(i).map(|(s, _, _)| (s, threshold))) {
         Some((step, threshold)) if entry.steps.len() > 1 => format!("Sonraki: {} — {} / {threshold}", escape(&tier_name(d, step)), have.min(threshold)),
         Some((_, threshold)) => format!("{} / {threshold} {}", have.min(threshold), d.kind.label()),
         None => "✅ Tamamlandı".to_owned(),
-    };
-    let reached = match standing.earned {
-        0 => String::new(),
-        n => entry.steps.get(n - 1).map_or_else(String::new, |(s, _, _)| format!(" · {}", escape(&tier_name(d, s)))),
     };
     let mut tiers = String::new();
     if entry.steps.len() > 1 {
@@ -309,20 +272,28 @@ fn member_card(guild_id: GuildId, order: usize, entry: &Entry, standing: &Standi
         tiers = format!("<div class=\"mx-tiers\">{tiers}</div>");
     }
     let progress: f64 = standing.fill.iter().sum::<f64>() / standing.fill.len().max(1) as f64;
+    let locked = standing.earned == 0;
     // Kazanılmışsa kademenin rengi (bronz, gümüş…); kilitliyse CSS gri yapar.
-    let tone = if standing.earned == 0 { String::new() } else { format!(" style=\"--tone:{}\"", hex(achievements::badge_look(d, shown).1)) };
+    let tone = if locked { String::new() } else { format!(" style=\"--tone:{}\"", hex(achievements::badge_look(d, shown).1)) };
+    let corner = match standing.earned {
+        0 => format!("%{:.0}", progress * 100.0),
+        n if entry.steps.len() > 1 => entry.steps.get(n - 1).map_or_else(String::new, |(s, _, _)| escape(&tier_name(d, s))),
+        _ => "✓".to_owned(),
+    };
     format!(
         "<article class=\"mx-card{}\"{tone} data-name=\"{}\" data-rate=\"{}\" data-progress=\"{progress:.3}\" data-order=\"{order}\">\
-         <div class=\"mx-top\"><img class=\"mx-badge\" src=\"{}\" alt=\"\" loading=\"lazy\"><div class=\"mx-title\"><b>{}{reached}</b><small>{} {}</small></div>{}</div>\
-         {tiers}<div class=\"mx-foot\"><div class=\"mx-bar\">{segments}</div><small>{status}</small></div></article>",
-        if standing.earned == 0 { " locked" } else { "" },
-        escape(&d.name.to_lowercase()),
+         <div class=\"mx-stage\">{}<span class=\"mx-pct\">{corner}</span><img class=\"mx-badge\" src=\"{}\" alt=\"\" loading=\"lazy\">{}</div>\
+         <div class=\"mx-info\"><b>{}</b><small>{} {}</small></div>{tiers}\
+         <div class=\"mx-foot\"><div class=\"mx-bar\">{segments}</div><small>{status}</small></div></article>",
+        if locked { " locked".to_owned() } else { format!(" rr-{}", rarity.css()) },
+        escape(&crate::games::hangman::tr_lower(&d.name)),
         per_mille(count, members),
+        chip(rarity),
         badge_url(guild_id, d, shown),
+        if locked { LOCK } else { "" },
         escape(&d.name),
         entry.steps.first().map_or(0, |(s, _, _)| s.threshold),
         d.kind.label(),
-        chip(Rarity::of(count, members)),
     )
 }
 
@@ -437,4 +408,3 @@ mod tests {
         assert_eq!(standing(&entry, 0, &all).next, None);
     }
 }
-

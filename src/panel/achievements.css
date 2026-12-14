@@ -1,0 +1,85 @@
+/* Başarım sayfaları: koleksiyon kartı görünümü. Panelin ortak CSS'inden bağımsız (sayfaya gömülür). */
+.mx-head{display:flex;gap:16px;align-items:center;margin:8px 0 18px}
+.mx-head img{width:64px;height:64px;border-radius:50%;box-shadow:0 0 0 3px rgba(255,255,255,.08)}
+.mx-head h1{margin:0;font-size:1.5rem}
+.mx-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:0 0 22px}
+.mx-stat{padding:14px 16px;border:1px solid var(--line,#2a2d31);border-radius:16px;background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.01))}
+.mx-stat b{display:block;font-size:1.45rem;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.mx-stat small{color:var(--muted,#9aa0a6);text-transform:uppercase;letter-spacing:.08em;font-size:.68rem;font-weight:600}
+.mx-tools{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 16px}.mx-tools input{flex:1;min-width:200px;margin:0}.mx-tools select{width:auto;margin:0}
+
+.mx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));grid-auto-rows:1fr;gap:16px;margin:0 0 24px}
+.mx-card{--tone:#5865f2;--bg:var(--surface,#15161a);position:relative;isolation:isolate;display:flex;flex-direction:column;min-width:0;border-radius:20px;overflow:hidden;
+  border:1px solid transparent;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--tone) 12%,var(--bg)),var(--bg) 58%) padding-box,
+    linear-gradient(160deg,color-mix(in srgb,var(--tone) 90%,#fff),color-mix(in srgb,var(--tone) 12%,transparent) 42%,color-mix(in srgb,var(--tone) 55%,transparent)) border-box;
+  box-shadow:0 18px 40px -30px var(--tone),inset 0 1px 0 rgba(255,255,255,.06);
+  transition:transform .25s cubic-bezier(.2,.8,.2,1),box-shadow .25s ease}
+/* Üzerine gelince kartın üstünden geçen parlama. */
+.mx-card::after{content:"";position:absolute;inset:0;z-index:3;pointer-events:none;
+  background:linear-gradient(115deg,transparent 32%,rgba(255,255,255,.13) 46%,transparent 60%);transform:translateX(-130%);transition:transform .8s ease}
+.mx-card:hover{transform:translateY(-4px);box-shadow:0 28px 50px -28px var(--tone),inset 0 1px 0 rgba(255,255,255,.08)}
+.mx-card:hover::after{transform:translateX(130%)}
+.mx-card[hidden]{display:none}
+
+/* Rozet sahnesi: dönen ışık huzmeleri + hale. */
+.mx-stage{position:relative;display:grid;place-items:center;height:150px;overflow:hidden}
+.mx-stage::before{content:"";position:absolute;inset:-60%;z-index:0;
+  background:repeating-conic-gradient(color-mix(in srgb,var(--tone) 22%,transparent) 0 5deg,transparent 5deg 15deg);
+  -webkit-mask:radial-gradient(circle,#000 8%,transparent 42%);mask:radial-gradient(circle,#000 8%,transparent 42%);animation:mx-spin 50s linear infinite}
+.mx-stage::after{content:"";position:absolute;z-index:0;width:120px;height:120px;border-radius:50%;
+  background:radial-gradient(circle,color-mix(in srgb,var(--tone) 60%,transparent),transparent 70%);filter:blur(10px)}
+.mx-badge{position:relative;z-index:1;width:96px;height:96px;
+  filter:drop-shadow(0 10px 16px rgba(0,0,0,.55)) drop-shadow(0 0 16px color-mix(in srgb,var(--tone) 55%,transparent));transition:transform .35s cubic-bezier(.2,.8,.2,1)}
+.mx-card:hover .mx-badge{transform:translateY(-3px) scale(1.06) rotate(-4deg)}
+.mx-chip{position:absolute;top:12px;left:12px;z-index:2;font-size:.62rem;font-weight:800;letter-spacing:.09em;text-transform:uppercase;padding:4px 9px;border-radius:99px;
+  color:var(--rc);background:color-mix(in srgb,var(--rc) 16%,rgba(0,0,0,.35));border:1px solid color-mix(in srgb,var(--rc) 50%,transparent);backdrop-filter:blur(4px)}
+.r-yaygin{--rc:#b4bcc6}.r-nadir{--rc:#5aaeff}.r-destansi{--rc:#c08cff}.r-efsanevi{--rc:#ffd257}
+.mx-pct{position:absolute;top:12px;right:12px;z-index:2;font-size:.78rem;font-weight:800;font-variant-numeric:tabular-nums;color:#fff;padding:4px 9px;border-radius:9px;
+  background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.08);backdrop-filter:blur(4px)}
+.mx-lock{position:absolute;z-index:2;left:calc(50% + 22px);top:calc(50% + 18px);width:32px;height:32px;display:grid;place-items:center;border-radius:50%;
+  color:#d6dae0;background:#1d1f24;border:1px solid rgba(255,255,255,.14);box-shadow:0 4px 10px rgba(0,0,0,.5)}
+.mx-lock svg{width:16px;height:16px}
+
+.mx-info{padding:2px 16px 0;text-align:center}
+.mx-info b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:1.08rem;line-height:1.25;letter-spacing:.005em}
+.mx-info small{display:block;margin-top:3px;color:var(--muted,#9aa0a6);font-size:.8rem}
+
+.mx-tiers{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px;padding:14px 14px 0}
+.mx-tier{display:flex;flex-direction:column;align-items:center;gap:1px;padding:7px 2px 6px;border-radius:12px;text-align:center;line-height:1.2;font-size:.7rem;
+  background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.06);min-width:0}
+.mx-tier img{width:30px;height:30px;margin-bottom:3px}
+.mx-tier b{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mx-tier small{color:var(--muted,#9aa0a6);font-size:.66rem;font-variant-numeric:tabular-nums}
+.mx-tier.off img{filter:grayscale(1) brightness(.7);opacity:.45}.mx-tier.off b{opacity:.55}
+.mx-tier.now{border-color:color-mix(in srgb,var(--tone) 70%,transparent);background:color-mix(in srgb,var(--tone) 10%,transparent)}
+
+.mx-foot{margin-top:auto;padding:14px 16px 16px}
+.mx-foot small{display:block;color:var(--muted,#9aa0a6);font-size:.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
+.mx-bar{display:flex;gap:4px;height:8px;margin:0 0 8px}
+.mx-bar span{flex:1;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden}
+.mx-bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,color-mix(in srgb,var(--tone) 70%,#000),var(--tone),color-mix(in srgb,var(--tone) 45%,#fff));
+  box-shadow:0 0 10px color-mix(in srgb,var(--tone) 60%,transparent)}
+
+/* Kilitli: gri, huzme yok. */
+.mx-card.locked{--tone:#6b7280}
+.mx-card.locked .mx-stage::before{display:none}
+.mx-card.locked .mx-badge{filter:grayscale(1) brightness(.55) drop-shadow(0 8px 14px rgba(0,0,0,.5));opacity:.7}
+.mx-card.locked .mx-info b{opacity:.8}
+
+/* Efsanevi: nabız gibi atan ışıltı. */
+.mx-card.rr-efsanevi{animation:mx-glow 3.2s ease-in-out infinite}
+
+.mx-rare{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));grid-auto-rows:1fr;gap:12px;margin:0 0 24px}
+.mx-rare>div{--tone:#ffd257;display:flex;gap:12px;align-items:center;min-width:0;padding:12px 14px;border-radius:16px;
+  border:1px solid color-mix(in srgb,var(--tone) 45%,var(--line,#2a2d31));
+  background:radial-gradient(120% 130% at 0% 0%,color-mix(in srgb,var(--tone) 22%,transparent),transparent 65%),rgba(255,255,255,.015)}
+.mx-rare img{width:50px;height:50px;flex:none;filter:drop-shadow(0 0 10px color-mix(in srgb,var(--tone) 55%,transparent))}
+.mx-rare span{min-width:0}
+.mx-rare b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mx-rare small{color:var(--muted,#9aa0a6)}
+
+@keyframes mx-spin{to{transform:rotate(360deg)}}
+@keyframes mx-glow{50%{box-shadow:0 0 0 1px color-mix(in srgb,var(--tone) 55%,transparent),0 0 30px -6px var(--tone)}}
+@media (prefers-reduced-motion:reduce){
+  .mx-card,.mx-card::after,.mx-badge,.mx-stage::before{animation:none!important;transition:none!important}
+}

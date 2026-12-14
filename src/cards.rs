@@ -239,7 +239,7 @@ fn badge_image(shape: &str, colour: [u8; 3], label: &str, picture: Option<&RgbaI
         Rgba([c[0], c[1], c[2], 255])
     });
     let mut img = imageops::resize(&img, BADGE, BADGE, FilterType::Triangle);
-    let text: String = label.chars().filter(|c| !c.is_whitespace()).take(3).collect::<String>().to_uppercase();
+    let text = crate::games::arcade::tr_upper(&label.chars().filter(|c| !c.is_whitespace()).take(3).collect::<String>());
     if !text.is_empty() && picture.is_none() {
         let scale = PxScale::from(match text.chars().count() { 1 => 120.0, 2 => 96.0, _ => 72.0 });
         let (w, h) = text_size(scale, fonts.bold, &text);
