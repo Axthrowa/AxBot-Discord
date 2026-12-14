@@ -411,4 +411,84 @@ mod live_tests {
         println!("panel: giriş, ana sayfa, loglar, sistem ve CSRF kontrolü tamam");
         Ok(())
     }
+
+    /// Paneli gözle denemek için: Discord'a BAĞLANMADAN, önbellekte sahte "Önizleme sunucusu" (kimlik 1) ile
+    /// 127.0.0.1:8099'da panel açar ve giriş bağlantısını yazar. Süre `PANEL_PREVIEW_SECS` (vars. 1800).
+    /// Elle: `cargo test live_panel_preview -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "gerçek PostgreSQL + Redis gerektirir; elle çalıştırılır"]
+    async fn live_panel_preview() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let http = Arc::new(crate::net::discord_http(&std::env::var("DISCORD_TOKEN")?, crate::net::http_client()?));
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let panel = Arc::new(crate::panel::PanelInfo::new(
+            std::collections::HashSet::from([UserId::new(1)]),
+            crate::panel::PublicUrl::new(None),
+            false,
+            songbird::Songbird::serenity(),
+            None,
+            false,
+        ));
+        let cache = Arc::new(Cache::new());
+        let mut event: poise::serenity_prelude::GuildCreateEvent = serde_json::from_value(preview_guild(cache.current_user().id.get()))?;
+        cache.update(&mut event);
+        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        let state = WebState {
+            http,
+            cache,
+            db: db.clone(),
+            redis: redis.clone(),
+            configs: crate::guild_config::GuildConfigs::default(),
+            panel,
+            leveling: Arc::new(crate::leveling::Leveling::new()),
+            settings: crate::settings::PluginSettings::default(),
+            automod: Arc::new(crate::automod::AutoMod::new()?),
+            modlog: Arc::new(crate::modlog::ModLog::new(crate::settings::PluginSettings::default())),
+            ai: Arc::new(crate::ai::Ai::new(None, reqwest::Client::new())),
+            streams: Arc::new(crate::streams::Streams::new(reqwest::Client::new(), None, None)),
+            autoresponder: Arc::new(crate::autoresponder::AutoResponder::default()),
+            http_client: reqwest::Client::new(),
+            tags: Arc::new(crate::tags::Tags::default()),
+            scheduler: crate::scheduler::Scheduler::new(db.clone()),
+            music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
+            event_bus,
+            trusted_proxy: crate::config::TrustedProxy::None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:8099").await?;
+        let login = crate::panel::create_login(&redis, UserId::new(1)).await?;
+        println!("ÖNİZLEME: http://127.0.0.1:8099/panel/giris/{login}  → sonra /panel/sunucu/1");
+        let secs = std::env::var("PANEL_PREVIEW_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
+        let server = axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(secs), server).await;
+        Ok(())
+    }
+
+    /// Önbelleğe konan sahte sunucu: birkaç yazı / ses kanalı, kategori ve rol.
+    fn preview_guild(bot_id: u64) -> serde_json::Value {
+        let channel = |id: u64, name: &str, kind: u8, parent: Option<u64>, pos: u16| {
+            serde_json::json!({ "id": id.to_string(), "type": kind, "name": name, "position": pos, "parent_id": parent.map(|p| p.to_string()), "permission_overwrites": [] })
+        };
+        let role = |id: u64, name: &str, colour: u32, pos: u16, perms: &str| {
+            serde_json::json!({ "id": id.to_string(), "name": name, "color": colour, "hoist": false, "managed": false, "mentionable": false, "permissions": perms, "position": pos, "flags": 0, "colors": { "primary_color": colour, "secondary_color": null, "tertiary_color": null } })
+        };
+        serde_json::json!({
+            "id": "1", "name": "Önizleme sunucusu", "icon": null, "splash": null, "discovery_splash": null, "banner": null,
+            "owner_id": "1", "afk_timeout": 300, "verification_level": 1, "default_message_notifications": 0,
+            "explicit_content_filter": 0, "features": [], "mfa_level": 0, "system_channel_flags": 0,
+            "premium_tier": 0, "preferred_locale": "tr", "nsfw_level": 0, "premium_progress_bar_enabled": false,
+            "joined_at": "2026-01-01T00:00:00Z", "large": false, "unavailable": false, "member_count": 42,
+            "emojis": [], "stickers": [],
+            "members": [{ "user": { "id": bot_id.to_string(), "username": "AxBot", "discriminator": "0000", "avatar": null, "bot": true }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 }], "voice_states": [], "presences": [], "threads": [],
+            "stage_instances": [], "guild_scheduled_events": [],
+            "roles": [role(1, "@everyone", 0, 0, "0"), role(10, "Yönetici", 0xE5534B, 3, "8"), role(11, "Moderatör", 0x4C8DF6, 2, "0"), role(12, "Üye", 0x3FBF6F, 1, "0")],
+            "channels": [
+                channel(100, "Genel", 4, None, 0),
+                channel(101, "genel", 0, Some(100), 1),
+                channel(102, "duyurular", 0, Some(100), 2),
+                channel(103, "kayıtlar", 0, Some(100), 3),
+                channel(104, "Sohbet odası", 2, Some(100), 4),
+            ],
+        })
+    }
 }
