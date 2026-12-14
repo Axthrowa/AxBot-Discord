@@ -318,6 +318,12 @@ pub struct ModSettings {
     /// Tuzak kanallar: buraya yazan (yetkili olmayan) üyeye `honeypot_action` uygulanır.
     pub honeypot_channels: Vec<u64>,
     pub honeypot_action: HoneypotAction,
+    /// Ele geçirilmiş hesap kalkanı: müstehcen medya, kanallara yayılan aynı resimler ve dolandırıcı
+    /// ekran görüntüsü paylaşımı anında silinir, üyeye `hijack_action` uygulanır.
+    pub hijack_shield: bool,
+    pub hijack_action: HoneypotAction,
+    /// Aynı resimler bu kadar farklı kanala 2 dakika içinde gönderilirse ele geçirilmiş hesap sayılır.
+    pub hijack_channels: u16,
     /// Aynı metin `cross_channel_limit` farklı kanala `cross_channel_secs` içinde gönderilirse ihlal.
     pub cross_channel_limit: u16,
     pub cross_channel_secs: u16,
@@ -362,6 +368,10 @@ impl HoneypotAction {
     pub fn code(self) -> &'static str {
         Self::ALL.iter().find(|(a, _, _)| *a == self).map_or("kick", |(_, c, _)| c)
     }
+
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|(a, ..)| *a == self).map_or("", |(_, _, label)| label)
+    }
 }
 
 /// Kara listedeki bir resim: önce boyut + içerik türüyle elenir, yalnız eşleşmede indirilip özet karşılaştırılır.
@@ -403,6 +413,9 @@ impl Default for ModSettings {
             swear_fine: 0,
             honeypot_channels: Vec::new(),
             honeypot_action: HoneypotAction::Kick,
+            hijack_shield: true,
+            hijack_action: HoneypotAction::Ban,
+            hijack_channels: 3,
             cross_channel_limit: 3,
             cross_channel_secs: 30,
             attachment_limit: 5,

@@ -11,6 +11,7 @@
 pub mod config;
 pub mod extra;
 mod filter;
+mod hijack;
 pub mod rules;
 mod spam;
 
@@ -167,6 +168,10 @@ pub async fn inspect(ctx: &serenity::Context, data: &Data, msg: Candidate<'_>) -
     }
     // Tuzak kanal: başka hiçbir kurala bakılmadan.
     if extra::honeypot(ctx, data, &msg, &settings).await {
+        return Ok(true);
+    }
+    // Ele geçirilmiş hesap: müstehcen / yayılan / dolandırıcı resimler; diğer kurallardan önce.
+    if hijack::check(ctx, data, &msg, &settings, is_nsfw_channel(ctx, msg.guild_id, msg.channel_id)).await {
         return Ok(true);
     }
 

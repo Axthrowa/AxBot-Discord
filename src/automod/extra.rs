@@ -165,11 +165,29 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
         debug!(guild = %guild_id, error = %e, "Tuzak kanal mesajı silinemedi");
     }
     let action = settings.honeypot_action;
+    punish(ctx, data, msg, settings, action, reason, "yalnız botları yakalamak için açılmış bir kanala yazdın").await;
+    info!(guild = %guild_id, user = %user, action = action.code(), "Tuzak kanal tetiklendi");
+    data.modlog
+        .automod(
+            &ctx.http,
+            &data.db,
+            guild_id,
+            crate::modlog::AutoModLog { channel_id: msg.channel_id, author: msg.author, reason: "tuzak kanal", content: msg.content, deleted: true },
+        )
+        .await;
+    crate::eventlog::alert(ctx, data, guild_id, "🪤 Tuzak kanal", format!("{} {} kanalına yazdı; uygulanan: **{}**.", user.mention(), msg.channel_id.mention(), action.label())).await;
+    true
+}
+
+/// Üyeye önce özelden haber verir (yalnız silmede vermez), cezayı uygular ve vaka kaydı açar.
+/// `why`: DM'de "… sunucusunda {why}; bu yüzden …" cümlesine girer.
+pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings, action: HoneypotAction, reason: &str, why: &str) {
+    let (guild_id, user) = (msg.guild_id, msg.author.id);
     let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
     if action != HoneypotAction::Delete {
         let dm = format!(
-            "🪤 **{guild_name}** sunucusunda yalnız botları yakalamak için açılmış bir kanala yazdın; bu yüzden {}. \
-             Hesabın ele geçirildiyse şifreni değiştir ve iki adımlı doğrulamayı aç.",
+            "🛡️ **{guild_name}** sunucusunda {why}; bu yüzden {}. \
+             Hesabın ele geçirildiyse şifreni değiştir, iki adımlı doğrulamayı aç ve tanımadığın oturumları kapat.",
             match action {
                 HoneypotAction::Ban => "sunucudan yasaklandın",
                 HoneypotAction::Quarantine => "karantinaya alındın",
@@ -177,7 +195,7 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
             }
         );
         if let Err(e) = msg.author.direct_message(ctx, serenity::CreateMessage::new().content(dm)).await {
-            debug!(user = %user, error = %e, "Tuzak kanal DM'i gönderilemedi");
+            debug!(user = %user, error = %e, "Ceza DM'i gönderilemedi");
         }
     }
     let applied = match action {
@@ -189,27 +207,16 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
     let case = match applied {
         Ok(case) => case,
         Err(e) => {
-            warn!(guild = %guild_id, user = %user, error = %e, "Tuzak kanal cezası uygulanamadı");
+            warn!(guild = %guild_id, user = %user, error = %e, "Otomatik ceza uygulanamadı");
             None
         }
     };
     if let Some(case) = case {
         let bot = ctx.cache.current_user().id;
         if let Err(e) = crate::moderation::record_case(&data.db, guild_id, case, user, bot, Some(reason), None).await {
-            warn!(guild = %guild_id, error = ?e, "Tuzak kanal vakası kaydedilemedi");
+            warn!(guild = %guild_id, error = ?e, "Otomatik ceza vakası kaydedilemedi");
         }
     }
-    info!(guild = %guild_id, user = %user, action = action.code(), "Tuzak kanal tetiklendi");
-    data.modlog
-        .automod(
-            &ctx.http,
-            &data.db,
-            guild_id,
-            crate::modlog::AutoModLog { channel_id: msg.channel_id, author: msg.author, reason: "tuzak kanal", content: msg.content, deleted: true },
-        )
-        .await;
-    crate::eventlog::alert(ctx, data, guild_id, "🪤 Tuzak kanal", format!("{} {} kanalına yazdı; uygulanan: **{}**.", user.mention(), msg.channel_id.mention(), HoneypotAction::ALL.iter().find(|(a, ..)| *a == action).map_or("", |(_, _, l)| l))).await;
-    true
 }
 
 async fn quarantine(
@@ -230,7 +237,7 @@ async fn quarantine(
         Ok(true) => Ok(Some(crate::moderation::ModAction::Quarantine)),
         Ok(false) => Ok(None),
         Err(e) => {
-            warn!(guild = %guild_id, error = ?e, "Tuzak kanal karantinası başarısız");
+            warn!(guild = %guild_id, error = ?e, "Otomatik karantina başarısız");
             Ok(None)
         }
     }
