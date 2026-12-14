@@ -1,4 +1,4 @@
-//! Vurgu bildirimleri:üye birkaç kelime seçer; bu kelimeler göremediği değil, GÖREBİLDİĞİ
+//! Vurgu bildirimleri: üye birkaç kelime seçer; bu kelimeler göremediği değil, GÖREBİLDİĞİ
 //! bir kanalda geçince bot ona özelden haber verir.
 //!
 //! Mesaj başına veritabanına gidilmez: sunucunun kelime listesi bellekte (değişince yeniden okunur). Üye o kanalda

@@ -498,7 +498,7 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
     tabs.add("Ayarlar", &section(
         "Genel",
         checkbox("enabled", settings.enabled, "Başarımlar açık")
-            + &checkbox("announce", settings.announce, "Kazanılan başarımı duyur")
+            + &checkbox("announce", settings.announce, "Başarım bildirimleri — kapalıyken kimseye kanal mesajı, DM ya da \"az kaldı\" gitmez; başarımlar sessizce kazanılır")
             + &checkbox("dm", settings.dm, "Duyuruyu özelden (DM) gönder")
             + &field(
                 "Duyuru kanalı",

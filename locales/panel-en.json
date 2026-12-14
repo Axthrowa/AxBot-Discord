@@ -1995,5 +1995,6 @@
  "Resim adresi (https)": "Image URL (https)",
  "kademe rengi": "tier colour",
  "Resim verilirse rozetin içine konur; kademeli başarımlarda çerçeve kademenin rengidir (bronz, gümüş, altın, elmas). Resimler bir saat önbellekte tutulur.": "An image is placed inside the badge; on tiered achievements the frame takes the tier colour (bronze, silver, gold, diamond). Images are cached for an hour.",
- "Rozet resmi https:// ile başlayan bir resim adresi olmalı.": "The badge image must be an image URL starting with https://."
+ "Rozet resmi https:// ile başlayan bir resim adresi olmalı.": "The badge image must be an image URL starting with https://.",
+ "Başarım bildirimleri — kapalıyken kimseye kanal mesajı, DM ya da \"az kaldı\" gitmez; başarımlar sessizce kazanılır": "Achievement notifications — when off, nobody gets a channel message, DM or \"almost there\"; achievements are earned silently"
 }
