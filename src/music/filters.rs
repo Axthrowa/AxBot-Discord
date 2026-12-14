@@ -44,6 +44,54 @@ impl Filter {
             Self::EightD => Some("asetpts=PTS-STARTPTS,apulsator=hz=0.125,aresample=48000:first_pts=0"),
         }
     }
+
+    /// Şarkının çalma hızı: nightcore 60000/48000, vaporwave 38400/48000. Kalan süre ve konum buna göre hesaplanır.
+    pub fn speed(self) -> f64 {
+        match self {
+            Self::Nightcore => 1.25,
+            Self::Vaporwave => 0.8,
+            Self::Off | Self::Bass | Self::EightD => 1.0,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Bass => 1,
+            Self::Nightcore => 2,
+            Self::Vaporwave => 3,
+            Self::EightD => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Bass,
+            2 => Self::Nightcore,
+            3 => Self::Vaporwave,
+            4 => Self::EightD,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Şarkıya çalmaya başlarken GERÇEKTEN uygulanan filtre. Seçim sonradan değişse de çalan şarkınınki kalır
+/// (kart, `/müzik şimdi` ve sarma bunu okur). Parça bilgisiyle (`TrackInfo`) birlikte taşınır.
+#[derive(Debug, Clone, Default)]
+pub struct Applied(Arc<std::sync::atomic::AtomicU8>);
+
+impl Applied {
+    pub fn new(filter: Filter) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(filter.code())))
+    }
+
+    pub fn get(&self) -> Filter {
+        Filter::from_code(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set(&self, filter: Filter) {
+        self.0.store(filter.code(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Sunucu başına seçili filtre (bellekte; bot yeniden başlayınca kapanır).
@@ -492,19 +540,24 @@ pub struct Filtered {
     inner: Box<dyn Compose>,
     guild: GuildId,
     filters: Filters,
+    applied: Applied,
 }
 
 /// Tembel (henüz açılmamış) kaynakları filtre katmanıyla sarar; diğerlerine dokunmaz.
-pub fn wrap(input: Input, guild: GuildId, filters: &Filters) -> Input {
+/// Açılırken seçili olan filtre `applied`'a yazılır.
+pub fn wrap(input: Input, guild: GuildId, filters: &Filters, applied: &Applied) -> Input {
     match input {
-        Input::Lazy(inner) => Input::Lazy(Box::new(Filtered { inner, guild, filters: Arc::clone(filters) })),
+        Input::Lazy(inner) => Input::Lazy(Box::new(Filtered { inner, guild, filters: Arc::clone(filters), applied: applied.clone() })),
         other => other,
     }
 }
 
 impl Filtered {
+    /// Sunucunun o anki filtresini okur ve bu şarkıya uygulandı diye kaydeder.
     fn chain(&self) -> Option<&'static str> {
-        self.filters.get(&self.guild).and_then(|f| f.chain())
+        let filter = self.filters.get(&self.guild).map_or(Filter::Off, |f| *f);
+        self.applied.set(filter);
+        filter.chain()
     }
 }
 
@@ -607,7 +660,7 @@ mod tests {
             for (bytes, seekable) in [(wav.clone(), true), (wav.clone(), false), (raw.clone(), false)] {
                 let filters: Filters = Arc::new(DashMap::new());
                 filters.insert(GuildId::new(1), filter);
-                let input = wrap(Input::Lazy(Box::new(Bytes(bytes, seekable))), GuildId::new(1), &filters);
+                let input = wrap(Input::Lazy(Box::new(Bytes(bytes, seekable))), GuildId::new(1), &filters, &Applied::default());
                 let n = decoded_packets(input).await?;
                 anyhow::ensure!(n > 5, "{filter:?} seekable={seekable}: {n} paket");
             }
@@ -629,7 +682,7 @@ mod tests {
             println!("{} {:?} {filter:?}", info.title, info.duration);
             let filters: Filters = Arc::new(DashMap::new());
             filters.insert(GuildId::new(1), filter);
-            let n = decoded_packets(wrap(input, GuildId::new(1), &filters)).await?;
+            let n = decoded_packets(wrap(input, GuildId::new(1), &filters, &Applied::default())).await?;
             anyhow::ensure!(n >= 40, "{filter:?}: yalnızca {n} paket");
         }
         Ok(())

@@ -22,6 +22,8 @@ const MAX_VOLUME: f32 = 1.5;
 
 /// Kartta gösterilen anlık durum.
 pub struct CardState {
+    /// Çalma hızı (filtre: nightcore 1.25, vaporwave 0.8): kalan GERÇEK süre = kalan şarkı süresi / hız.
+    pub speed: f64,
     pub volume: f32,
     pub paused: bool,
     pub looping: bool,
@@ -55,8 +57,7 @@ pub fn source_of(info: &TrackInfo) -> Source {
 /// "Sanatçı - Şarkı (Official Video)" → ("Sanatçı", "Şarkı")
 pub fn split_title(title: &str) -> (Option<String>, String) {
     let title = title.trim_start_matches("📻").trim();
-    let cleaned = super::extra::clean_title(title);
-    let cleaned = if cleaned.is_empty() { title.to_owned() } else { cleaned };
+    let cleaned = super::tidy::tidy(title);
     match cleaned.split_once(" - ") {
         Some((artist, song)) if !artist.trim().is_empty() && !song.trim().is_empty() => {
             (Some(artist.trim().to_owned()), song.trim().to_owned())
@@ -78,12 +79,19 @@ pub fn content(info: &TrackInfo, state: &CardState) -> String {
     }
     match info.duration {
         Some(total) if total > state.position => {
-            let ends = serenity::Timestamp::now().unix_timestamp() + i64::try_from((total - state.position).as_secs()).unwrap_or(0);
+            let left = remaining(total, state.position, state.speed);
+            let ends = serenity::Timestamp::now().unix_timestamp() + i64::try_from(left.as_secs()).unwrap_or(0);
             format!("🎶 Şimdi çalıyor: {name} · bitiş <t:{ends}:R>")
         }
         Some(_) => format!("🎶 Şimdi çalıyor: {name}"),
         None => format!("📻 Canlı yayın: {name}"),
     }
+}
+
+/// Şarkının bitmesine kalan gerçek süre (hızlandırılmış şarkı daha erken biter).
+pub fn remaining(total: Duration, position: Duration, speed: f64) -> Duration {
+    let left = total.saturating_sub(position);
+    if speed > 0.0 { left.div_f64(speed) } else { left }
 }
 
 /// Atlama menüsündeki nokta sayısı (şarkının %0, %10 … %90'ı).
@@ -245,8 +253,8 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
                 };
                 Duration::from_secs(secs)
             } else {
-                let offset = music.position_offset_of(guild_id);
-                let position = current.get_info().await?.position + offset;
+                let played = current.get_info().await?.position;
+                let position = music.track_info(current.uuid()).map_or(played, |info| music.track_position(guild_id, played, &info));
                 shifted(position, total, action == "forward")
             };
             // Kaynak sarmayı desteklemezse veya takılırsa bekleme sınırlı tutulur.
@@ -391,9 +399,9 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
                         .await;
                     return Ok(());
                 };
-                let offset = music.position_offset_of(guild_id);
-                let cur = current.get_info().await.ok().map(|s| s.position + offset);
-                let tot = music.track_info(current.uuid()).and_then(|i| i.duration);
+                let info = music.track_info(current.uuid());
+                let cur = current.get_info().await.ok().map(|s| info.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
+                let tot = info.and_then(|i| i.duration);
                 (cur, tot)
             };
             let target = match super::extra::parse_seek_timestamp(&value, cur_pos) {
@@ -549,6 +557,8 @@ mod tests {
             requester: UserId::new(1),
             announce: false,
             spotify_url: None,
+            artist: None,
+            filter: Default::default(),
         }
     }
 
@@ -572,7 +582,7 @@ mod tests {
     #[test]
     fn content_line() {
         let i = info("x", None);
-        let playing = CardState { volume: 0.6, paused: false, looping: false, upcoming: 0, position: Duration::from_secs(10), next: None };
+        let playing = CardState { speed: 1.0, volume: 0.6, paused: false, looping: false, upcoming: 0, position: Duration::from_secs(10), next: None };
         assert!(content(&i, &playing).contains("<t:"));
         let paused = CardState { paused: true, ..playing };
         assert!(content(&i, &paused).contains("Duraklatıldı"));
@@ -582,6 +592,16 @@ mod tests {
 #[cfg(test)]
 mod seek_tests {
     use super::*;
+
+    #[test]
+    fn remaining_time_follows_filter_speed() {
+        let s = Duration::from_secs;
+        assert_eq!(remaining(s(200), s(50), 1.0), s(150));
+        // Nightcore 1.25x: kalan 150 sn'lik şarkı 120 sn'de biter; vaporwave 0.8x'te 187,5 sn.
+        assert_eq!(remaining(s(200), s(50), 1.25), s(120));
+        assert_eq!(remaining(s(200), s(50), 0.8), Duration::from_millis(187_500));
+        assert_eq!(remaining(s(200), s(250), 1.0), Duration::ZERO);
+    }
 
     #[test]
     fn shifting_stays_inside_the_song() {

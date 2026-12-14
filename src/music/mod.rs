@@ -23,6 +23,8 @@ mod prefetch;
 pub mod cache;
 pub mod meta_cache;
 pub mod innertube;
+pub mod blocklist;
+pub mod tidy;
 
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -54,8 +56,15 @@ pub use self::events::track_line;
 
 /// Bir sunucunun kuyruğundaki en fazla şarkı.
 pub const MAX_QUEUE: usize = 100;
-/// Varsayılan ses seviyesi (1.0 = %100).
-const DEFAULT_VOLUME: f32 = 0.6;
+/// Redis'te sunucu başına son ses seviyesi (yüzde; alan = sunucu kimliği). Yeniden başlatmada korunur.
+const VOLUME_KEY: &str = "muzik:ses";
+
+/// Ses seviyesini (1.0 = %100) çalara verilen kazanca çevirir. Kulak sesi logaritmik duyar: doğrusal kazançta
+/// %60'tan %100'e çıkmak fark edilmiyordu. Karesel eğri %100'de 1.0'ı korur, yarıda kazancı dörtte bire indirir.
+pub fn gain(level: f32) -> f32 {
+    let level = level.max(0.0);
+    level * level
+}
 /// Çalma listesi okuma süresi sınırı.
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Seslendirilecek metnin en fazla uzunluğu.
@@ -77,7 +86,7 @@ const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const RESOLVE_CACHE_MAX: usize = 500;
 
 /// Sunucu başına birleşik müzik ayarları (veritabanında kalıcı).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MusicSettings {
     /// 7/24: kanal boşalsa da kuyruk bitse de ayrılma.
@@ -98,6 +107,10 @@ pub struct MusicSettings {
     pub track_notices: bool,
     /// Çalan şarkıyı ses kanalının durumuna yaz.
     pub voice_status: bool,
+    /// Engelli şarkılar: YouTube bağlantısı / video kimliği ya da başlıkta geçen ifade (`blocklist`).
+    pub blocked_songs: Vec<String>,
+    /// Engelli şarkıcılar / kanallar.
+    pub blocked_artists: Vec<String>,
 }
 
 impl Default for MusicSettings {
@@ -112,6 +125,8 @@ impl Default for MusicSettings {
             dj_role: None,
             track_notices: true,
             voice_status: true,
+            blocked_songs: Vec::new(),
+            blocked_artists: Vec::new(),
         }
     }
 }
@@ -133,6 +148,10 @@ pub struct TrackInfo {
     pub announce: bool,
     /// Şarkı Spotify'dan geldiyse orijinal bağlantısı ("Spotify'da aç" butonu).
     pub spotify_url: Option<String>,
+    /// Kaynağın bildirdiği sanatçı / kanal adı (biliniyorsa; şarkıcı engeli için).
+    pub artist: Option<String>,
+    /// Çalmaya başlarken uygulanan filtre (konum ve kalan süre hızına göre hesaplanır).
+    pub filter: filters::Applied,
 }
 
 pub struct Shared {
@@ -214,6 +233,23 @@ impl Shared {
         self.position_offsets.get(&guild_id).map(|o| *o).unwrap_or(Duration::ZERO)
     }
 
+    /// Şarkının içindeki gerçek konum (kart, `/müzik şimdi`, sarma hep bunu kullanır): songbird'ün saydığı
+    /// çalma süresi × filtre hızı + sarma ofseti, şarkı süresiyle sınırlı.
+    pub fn track_position(&self, guild_id: GuildId, played: Duration, info: &TrackInfo) -> Duration {
+        position_in_song(played, self.position_offset_of(guild_id), info.filter.get().speed(), info.duration)
+    }
+
+    /// Şarkı sunucuda engelliyse üyeye gösterilecek açıklama.
+    pub fn blocked(&self, info: &TrackInfo) -> Option<String> {
+        // `/müzik söyle` seslendirmesi şarkı değildir.
+        if info.url.is_none() && info.title.starts_with("🗣️") {
+            return None;
+        }
+        let settings = self.settings.get(&info.guild_id)?;
+        blocklist::check(&settings.blocked_songs, &settings.blocked_artists, &info.title, info.url.as_deref(), info.artist.as_deref())
+            .map(|b| b.message(&tidy::tidy(&info.title)))
+    }
+
     /// yt-dlp -g ile taze doğrudan medya URL'sini çözümler (FFmpeg'e web sayfası linki vermemek için).
     pub async fn resolve_direct_stream_url(&self, target: &str) -> Option<String> {
         let mut cmd = Command::new(self.ytdlp);
@@ -241,6 +277,21 @@ impl Deref for Music {
 pub struct Enqueued {
     /// İlk eklenen parçanın yeri: 0 = hemen çalıyor, 1+ = kuyruktaki sırası.
     pub position: usize,
+    /// Sıraya giren şarkı sayısı.
+    pub added: usize,
+    /// Engelli olduğu için alınmayan şarkıların açıklamaları (üyeye gösterilir).
+    pub blocked: Vec<String>,
+}
+
+impl Enqueued {
+    /// Engellenenler için üyeye eklenecek not (yoksa boş).
+    pub fn blocked_note(&self) -> String {
+        match self.blocked.as_slice() {
+            [] => String::new(),
+            [one] => format!("\n{one}"),
+            many => format!("\n🚫 {} şarkı bu sunucuda engelli olduğu için eklenmedi.", many.len()),
+        }
+    }
 }
 
 /// Çalma listesindeki parçalar (henüz çözülmemiş; sırası gelince yt-dlp ile çözülür).
@@ -514,24 +565,34 @@ impl Music {
                 self.settings
                     .entry(guild_id)
                     .and_modify(|s| {
-                        s.dj_role = cfg.dj_role;
-                        s.idle_disconnect_secs = cfg.idle_disconnect_secs;
-                        s.max_session_mins = cfg.max_session_mins;
-                        s.default_volume = cfg.default_volume;
-                        s.max_length_secs = cfg.max_length_secs;
-                        s.track_notices = cfg.track_notices;
-                        s.voice_status = cfg.voice_status;
-                        if cfg.always_on { s.always_on = true; }
-                        if cfg.autoplay { s.autoplay = true; }
+                        // 7/24 ve otomatik çalma iki tabloda da tutulur: biri açıksa açık sayılır.
+                        let (always_on, autoplay) = (s.always_on || cfg.always_on, s.autoplay || cfg.autoplay);
+                        *s = cfg.clone();
+                        s.always_on = always_on;
+                        s.autoplay = autoplay;
                     })
                     .or_insert(cfg);
             }
         }
+        self.load_volumes().await;
         Ok(())
     }
 
+    /// Son kullanılan ses seviyelerini Redis'ten okur (yoksa sunucu varsayılanı geçerli).
+    async fn load_volumes(&self) {
+        let Some(mut redis) = self.redis.clone() else {
+            return;
+        };
+        let saved: Vec<(u64, u16)> = redis::cmd("HGETALL").arg(VOLUME_KEY).query_async(&mut redis).await.unwrap_or_default();
+        for (guild, percent) in saved {
+            if guild != 0 {
+                self.volumes.insert(GuildId::new(guild), f32::from(percent.min(150)) / 100.0);
+            }
+        }
+    }
+
     pub fn settings(&self, guild_id: GuildId) -> MusicSettings {
-        self.settings.get(&guild_id).map(|s| *s).unwrap_or_default()
+        self.settings.get(&guild_id).map(|s| s.clone()).unwrap_or_default()
     }
 
     pub async fn save_settings(&self, db: &PgPool, guild_id: GuildId, settings: MusicSettings) -> anyhow::Result<()> {
@@ -561,6 +622,31 @@ impl Music {
         self.settings.insert(guild_id, settings);
         Ok(())
     }
+
+    /// Engel listeleri değişince sırada bekleyen engelli şarkılar çıkarılır (çalan şarkıya dokunulmaz).
+    pub async fn drop_blocked(&self, guild_id: GuildId) -> usize {
+        let Some(call) = self.songbird.get(guild_id) else {
+            return 0;
+        };
+        let removed = call.lock().await.queue().modify_queue(|q| {
+            let mut out = Vec::new();
+            let mut i = 1;
+            while i < q.len() {
+                if self.tracks.get(&q[i].uuid()).is_some_and(|t| self.blocked(&t).is_some()) {
+                    out.extend(q.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        });
+        for track in &removed {
+            let _ = track.stop();
+            self.tracks.remove(&track.uuid());
+        }
+        removed.len()
+    }
+
 
     /// Çalan şarkıyı belirli bir zamana sarar.
     pub async fn seek_to(&self, http: &Arc<Http>, guild_id: GuildId, target: Duration) -> Result<(), String> {
@@ -592,8 +678,8 @@ impl Music {
 
         let current_filter = self.filters.get(&guild_id).map(|f| *f).unwrap_or(filters::Filter::Off);
 
-        // Yol A: Filtre kapalıysa Songbird'ün yerel/seekable TrackHandle::seek_async metodunu dene
-        if current_filter == filters::Filter::Off && current.seek_async(target).await.is_ok() {
+        // Yol A: şarkı filtresiz çalıyorsa (ve hâlâ filtre seçili değilse) songbird'ün kendi sarması.
+        if current_filter == filters::Filter::Off && info.filter.get() == filters::Filter::Off && current.seek_async(target).await.is_ok() {
             self.position_offsets.insert(guild_id, Duration::ZERO);
             self.refresh_card_now(http, guild_id).await;
             return Ok(());
@@ -616,7 +702,10 @@ impl Music {
 
         let mut handler = call.lock().await;
         let queue = handler.queue().clone();
-        let volume = self.volume_of(guild_id);
+        let volume = gain(self.volume_of(guild_id));
+        // Yeni akış seçili filtreyle açıldı: konum bu filtrenin hızıyla sayılır.
+        let mut info = info;
+        info.filter = filters::Applied::new(current_filter);
 
         // Eski parçanın TrackEvent::End olayında autoplay tetiklenmemesi ve kuyruğun bozulmaması için bastır
         self.suppressed_ends.insert(uuid);
@@ -693,6 +782,8 @@ impl Music {
             requester,
             announce: false,
             spotify_url: None,
+            artist: None,
+            filter: Default::default(),
         };
         self.enqueue_many(http, guild_id, voice_channel, text_channel, vec![(input, info)]).await?;
         Ok(())
@@ -716,6 +807,8 @@ impl Music {
                     requester,
                     announce: false,
                     spotify_url: t.url,
+                    artist: Some(t.artists.clone()).filter(|a| !a.is_empty()),
+                    filter: Default::default(),
                 };
                 (input, info)
             })
@@ -746,7 +839,7 @@ impl Music {
                     None => (format!("ytsearch1:{}", t.title), YoutubeDl::new_search_ytdl_like(self.ytdlp, self.http.clone(), t.title.clone())),
                 };
                 let input = prefetch::Prefetched::lazy(target, source.user_args(self.args()), self.args(), Some(self.http.clone()));
-                let info = TrackInfo { guild_id, title: t.title, url, duration: None, thumbnail: None, requester, announce: false, spotify_url: None };
+                let info = TrackInfo { guild_id, title: t.title, url, duration: None, thumbnail: None, requester, announce: false, spotify_url: None, artist: None, filter: Default::default() };
                 (input, info)
             })
             .collect()
@@ -769,8 +862,18 @@ impl Music {
         self.tracks.get(&id).map(|t| t.value().clone())
     }
 
+    /// Seviyeyi kaydeder (bellek + Redis): şarkılar, filtre değişimi, otomatik çalma ve yeniden başlatma boyunca aynı kalır.
     pub fn set_volume(&self, guild_id: GuildId, volume: f32) {
         self.volumes.insert(guild_id, volume);
+        if let Some(mut redis) = self.redis.clone() {
+            let percent = (volume * 100.0).round().clamp(0.0, 150.0) as u16;
+            tokio::spawn(async move {
+                let saved: redis::RedisResult<()> = redis::cmd("HSET").arg(VOLUME_KEY).arg(guild_id.get()).arg(percent).query_async(&mut redis).await;
+                if let Err(e) = saved {
+                    tracing::debug!(error = %e, "Ses seviyesi Redis'e yazılamadı");
+                }
+            });
+        }
     }
 
     pub fn volume_of(&self, guild_id: GuildId) -> f32 {
@@ -782,7 +885,7 @@ impl Music {
         self.set_volume(guild_id, volume);
         if let Some(call) = self.songbird.get(guild_id) {
             for handle in call.lock().await.queue().current_queue() {
-                let _ = handle.set_volume(volume);
+                let _ = handle.set_volume(gain(volume));
             }
         }
     }
@@ -858,9 +961,33 @@ impl Music {
         Shared::replace_card(&self.0, http, guild_id, channel, message).await;
     }
 
-    /// Arama sorgusunu veya bağlantıyı çalınabilir bir kaynağa çevirir.
+    /// Bulunan şarkı engelliyse hata (üyeye nedeniyle gösterilir).
+    fn unless_blocked(&self, found: Result<(Input, TrackInfo), String>) -> Result<(Input, TrackInfo), String> {
+        let (input, mut info) = found?;
+        if let Some(reason) = self.blocked(&info) {
+            return Err(reason);
+        }
+        info.title = tidy::tidy(&info.title);
+        Ok((input, info))
+    }
+
+    /// Arama sorgusunu veya bağlantıyı çalınabilir bir kaynağa çevirir (engelli şarkı hata döner).
     /// Hata mesajı doğrudan kullanıcıya gösterilir.
     pub async fn resolve(&self, query: &str, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
+        self.unless_blocked(self.resolve_unchecked(query, requester, guild_id).await)
+    }
+
+    /// `resolve` + Redis/RAM önbelleği (bkz. `resolve_with_cache_unchecked`); engelli şarkı hata döner.
+    pub async fn resolve_with_cache(&self, query: &str, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
+        self.unless_blocked(self.resolve_with_cache_unchecked(query, requester, guild_id).await)
+    }
+
+    /// Spotify şarkısını YouTube'da bulur (bkz. `resolve_spotify_unchecked`); engelli şarkı hata döner.
+    pub async fn resolve_spotify_track(&self, track: &extra::SpotifyTrack, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
+        self.unless_blocked(self.resolve_spotify_unchecked(track, requester, guild_id).await)
+    }
+
+    async fn resolve_unchecked(&self, query: &str, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
         let query = query.trim();
         let is_url = query.starts_with("http://") || query.starts_with("https://");
         if is_url && !(extra::is_media_site(query) && extra::is_public_url(query).await) {
@@ -904,6 +1031,8 @@ impl Music {
             requester,
             announce: false,
             spotify_url: None,
+            artist: meta.artist.or(meta.channel),
+            filter: Default::default(),
         };
         Ok((input, info))
     }
@@ -924,12 +1053,16 @@ impl Music {
             requester,
             announce: false,
             spotify_url: None,
+            artist: None,
+            filter: Default::default(),
         };
         (input, info)
     }
 
     fn lazy_hit(&self, hit: &innertube::Hit, requester: UserId, guild_id: GuildId) -> (Input, TrackInfo) {
-        self.lazy_track(hit.url(), hit.title.clone(), hit.duration, Some(hit.thumbnail()), requester, guild_id)
+        let (input, mut info) = self.lazy_track(hit.url(), hit.title.clone(), hit.duration, Some(hit.thumbnail()), requester, guild_id);
+        info.artist = hit.channel.clone();
+        (input, info)
     }
 
     /// YouTube'un kendi aramasıyla ilk sonuç (bulunamazsa ya da uç nokta cevap vermezse `None`).
@@ -1054,7 +1187,7 @@ impl Music {
     ///   bilgi hazır olduğundan anında sıraya eklenir; ses çalarken çözülür ve arka planda RAM önbelleğine alınır.
     /// - Durum C (Soğuk İstek): Normal `resolve_preferring_spotify` akışına devam edilir. Başarılı sonuç alındığında
     ///   arkaplanda hem Redis'e kaydedilir hem de RAM önbelleğine indirilir.
-    pub async fn resolve_with_cache(
+    async fn resolve_with_cache_unchecked(
         &self,
         query: &str,
         requester: UserId,
@@ -1081,6 +1214,8 @@ impl Music {
                         requester,
                         announce: false,
                         spotify_url: None,
+                        artist: None,
+                        filter: Default::default(),
                     };
                     info!(
                         source = "redis+ram",
@@ -1170,7 +1305,7 @@ impl Music {
     }
 
     /// Spotify'daki bir şarkıyı YouTube'da bulup çalınabilir hâle getirir; kartta Spotify bilgileri görünür.
-    pub async fn resolve_spotify_track(&self, track: &extra::SpotifyTrack, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
+    async fn resolve_spotify_unchecked(&self, track: &extra::SpotifyTrack, requester: UserId, guild_id: GuildId) -> Result<(Input, TrackInfo), String> {
         let query = format!("{} - {}", track.artists, track.title);
 
         // Fast-path: Redis meta + RAM cache
@@ -1188,6 +1323,8 @@ impl Music {
                         requester,
                         announce: false,
                         spotify_url: track.url.clone(),
+                        artist: Some(track.artists.clone()).filter(|a| !a.is_empty()),
+                        filter: Default::default(),
                     };
                     info!(
                         source = "redis+ram(spotify)",
@@ -1202,6 +1339,9 @@ impl Music {
         let (input, mut info) = self.resolve(&query, requester, guild_id).await?;
         info.title = if track.artists.is_empty() { track.title.clone() } else { query.clone() };
         info.spotify_url = track.url.clone();
+        if !track.artists.is_empty() {
+            info.artist = Some(track.artists.clone());
+        }
         if track.cover.is_some() {
             info.thumbnail = track.cover.clone();
         }
@@ -1289,6 +1429,8 @@ impl Music {
                     requester,
                     announce: false,
                     spotify_url: None,
+                    artist: None,
+                    filter: Default::default(),
                 };
                 (input, info)
             })
@@ -1390,6 +1532,12 @@ impl Music {
     ) -> anyhow::Result<Enqueued> {
         self.text_channels.insert(guild_id, text_channel);
 
+        // Engelliler ayıklanır; üyeye nedeni söylenir (`Enqueued::blocked`). Hepsi engelliyse kanala girilmez.
+        let (items, blocked): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, info)| self.blocked(info).is_none());
+        let blocked: Vec<String> = blocked.iter().filter_map(|(_, info)| self.blocked(info)).collect();
+        if items.is_empty() {
+            return Ok(Enqueued { position: 0, added: 0, blocked });
+        }
         if let Some(seed) = items.last().and_then(|(_, i)| i.url.as_deref()).and_then(extra::youtube_video_id) {
             self.seeds.insert(guild_id, seed);
         }
@@ -1416,10 +1564,10 @@ impl Music {
         }
 
         let position = handler.queue().len();
-        Shared::push(&self.0, &mut handler, &http, items);
+        let added = Shared::push(&self.0, &mut handler, &http, items).len();
         drop(handler);
 
-        Ok(Enqueued { position })
+        Ok(Enqueued { position, added, blocked })
     }
 
     /// Müziği durdurur, kuyruğu temizler ve kanaldan ayrılır.
@@ -1550,16 +1698,13 @@ impl Shared {
             .and_then(|h| self.tracks.get(&h.uuid()).map(|t| t.title.clone()))
             .map(|title| card::split_title(&title))
             .map(|(artist, song)| artist.map_or_else(|| song.clone(), |a| format!("{a} - {song}")));
-        let offset = self.position_offset_of(guild_id);
-        let raw_pos = state.position + offset;
-        let effective_position = match info.duration {
-            Some(total) => raw_pos.min(total),
-            None => raw_pos,
-        };
+        let effective_position = self.track_position(guild_id, state.position, &info);
+        let speed = info.filter.get().speed();
         Some((
             info,
             card::CardState {
-                volume: self.volumes.get(&guild_id).map_or(DEFAULT_VOLUME, |v| *v),
+                speed,
+                volume: self.volume_of(guild_id),
                 paused: matches!(state.playing, songbird::tracks::PlayMode::Pause),
                 looping: state.loops != songbird::tracks::LoopState::default(),
                 upcoming: queue.len().saturating_sub(1),
@@ -1740,12 +1885,35 @@ impl Shared {
                         requester: UserId::new(1),
                         announce: false,
                         spotify_url: None,
+                        artist: None,
+                        filter: Default::default(),
                     };
                     tokio::spawn(async move {
                         meta_cache::save_track_info(&redis_clone, &target_clone, &info).await;
                     });
                 }
             }
+        }
+    }
+
+    /// Süresi bilinmeyen çalan şarkının süresini yt-dlp'den öğrenir (çoğunlukla önbellekten) ve kartı yeniler:
+    /// kalan süre ve atlama menüsü böylece listeden / otomatik çalmadan gelen şarkıda da görünür.
+    pub(crate) async fn fill_duration(this: Arc<Self>, http: Arc<Http>, id: Uuid) {
+        let Some((Some(url), guild_id)) = this.tracks.get(&id).map(|t| (t.url.clone(), t.guild_id)) else {
+            return;
+        };
+        let Ok((_, meta)) = Music(Arc::clone(&this)).fetch(&url, false).await else {
+            return;
+        };
+        let Some(duration) = meta.duration.filter(|d| !d.is_zero()) else {
+            return;
+        };
+        let filled = this.tracks.get_mut(&id).is_some_and(|mut t| t.duration.is_none() && {
+            t.duration = Some(duration);
+            true
+        });
+        if filled {
+            this.refresh_card_now(&http, guild_id).await;
         }
     }
 
@@ -1779,71 +1947,89 @@ impl Shared {
     }
 
     /// Kartı şarkıyla birlikte günceller (ilerleme çubuğu, duraklatma, sıra). Müzik bitince
-    /// son kartın butonlarını kaldırıp kapanır.
+    /// son kartı kaldırıp kapanır.
     async fn live_card(this: Arc<Self>, http: Arc<Http>, guild_id: GuildId) {
-        let mut last_key = None;
-        // Şarkı geçişlerinde (otomatik çalma şarkı ararken) kısa süre çalan olmaz; kart hemen silinmez.
-        let mut idle_rounds = 0;
+        loop {
+            let mut live = LiveCard::default();
+            loop {
+                tokio::time::sleep(CARD_REFRESH).await;
+                let mut stop = false;
+                // Tur takılırsa (ses kilidi, Discord isteği) görev ölmez: zaman aşımında sonraki tura geçilir.
+                crate::supervise::round("muzik-karti", CARD_ROUND_LIMIT, async {
+                    stop = Self::card_round(&this, &http, guild_id, &mut live).await;
+                })
+                .await;
+                if stop {
+                    break;
+                }
+            }
+            this.card_tasks.remove(&guild_id);
+            // Görev kapanırken yeni şarkının kartı kaydedildiyse `replace_card` görevi hâlâ açık sanıp yenisini
+            // başlatmamış olabilir (kart eski şarkıda takılı kalıyordu): o zaman bu görev devam eder.
+            if this.cards.contains_key(&guild_id) && this.songbird.get(guild_id).is_some() && this.card_tasks.insert(guild_id) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Canlı kartın bir turu; görev bitmeliyse `true`.
+    async fn card_round(this: &Arc<Self>, http: &Arc<Http>, guild_id: GuildId, live: &mut LiveCard) -> bool {
         // Yalnızca bu kart hâlâ kayıtlıysa unutulur: arada yeni şarkının kartı gelmiş olabilir.
         let forget = |message: serenity::MessageId| {
             this.cards.remove_if(&guild_id, |_, c| c.1 == message);
         };
-        loop {
-            tokio::time::sleep(CARD_REFRESH).await;
-            let Some((channel, message)) = this.cards.get(&guild_id).map(|c| *c) else {
-                // Yeni şarkının kartı gönderiliyor olabilir; müzik tamamen bittiyse görev kapanır.
-                if this.songbird.get(guild_id).is_none() {
-                    break;
-                }
-                continue;
-            };
-            let Some(call) = this.songbird.get(guild_id) else {
-                delete_card(&http, channel, message).await;
-                forget(message);
-                break;
-            };
-            let in_vc = call.lock().await.current_channel().is_some();
-            if !in_vc {
-                delete_card(&http, channel, message).await;
-                forget(message);
-                break;
-            }
-            let Some((info, state)) = this.card_state(guild_id).await else {
-                idle_rounds += 1;
-                if idle_rounds < 3 {
-                    continue;
-                }
-                // Müzik bitti: son kart da sohbette kalmasın.
-                delete_card(&http, channel, message).await;
-                forget(message);
-                break;
-            };
-            idle_rounds = 0;
-            // Duraklatılmışsa / değişen bir şey yoksa Discord'a istek atılmaz.
-            let key = (message, info.title.clone(), state.position.as_secs() / 12, state.paused, state.looping, state.upcoming);
-            if last_key.as_ref() == Some(&key) {
-                continue;
-            }
-            last_key = Some(key);
-            let Some((jpeg, content, buttons)) = this.render_card(&http, guild_id).await else {
-                continue;
-            };
-            let edit = serenity::EditMessage::new()
-                .content(content)
-                .allowed_mentions(serenity::CreateAllowedMentions::new())
-                .new_attachment(serenity::CreateAttachment::bytes(jpeg, CARD_FILE))
-                .components(buttons);
-            if let Err(e) = channel.edit_message(&http, message, edit).await {
-                tracing::debug!(error = %e, "Şarkı kartı güncellenemedi (silinmiş olabilir)");
-                forget(message);
-                // Yeni şarkının kartı geldiyse onu güncellemeye devam edilir.
-                if this.cards.contains_key(&guild_id) {
-                    continue;
-                }
-                break;
-            }
+        let Some((channel, message)) = this.cards.get(&guild_id).map(|c| *c) else {
+            // Yeni şarkının kartı gönderiliyor olabilir; müzik tamamen bittiyse görev kapanır.
+            return this.songbird.get(guild_id).is_none();
+        };
+        let Some(call) = this.songbird.get(guild_id) else {
+            delete_card(http, channel, message).await;
+            forget(message);
+            return true;
+        };
+        let in_vc = call.lock().await.current_channel().is_some();
+        if !in_vc {
+            delete_card(http, channel, message).await;
+            forget(message);
+            return true;
         }
-        this.card_tasks.remove(&guild_id);
+        let Some((info, state)) = this.card_state(guild_id).await else {
+            // Şarkı geçişlerinde (otomatik çalma şarkı ararken) kısa süre çalan olmaz; kart hemen silinmez.
+            live.idle_rounds += 1;
+            if live.idle_rounds < 3 {
+                return false;
+            }
+            // Müzik bitti: son kart da sohbette kalmasın.
+            delete_card(http, channel, message).await;
+            forget(message);
+            return true;
+        };
+        live.idle_rounds = 0;
+        // Değişen bir şey yoksa Discord'a istek atılmaz.
+        let key = (message, info.title.clone(), state.position.as_secs() / CARD_REFRESH.as_secs(), state.paused, state.looping, state.upcoming);
+        if live.last_key.as_ref() == Some(&key) {
+            return false;
+        }
+        let Some((jpeg, content, buttons)) = this.render_card(http, guild_id).await else {
+            return false;
+        };
+        let edit = serenity::EditMessage::new()
+            .content(content)
+            .allowed_mentions(serenity::CreateAllowedMentions::new())
+            .new_attachment(serenity::CreateAttachment::bytes(jpeg, CARD_FILE))
+            .components(buttons);
+        match channel.edit_message(http, message, edit).await {
+            Ok(_) => live.last_key = Some(key),
+            // Kart silinmiş: unutulur; yeni şarkının kartı geldiyse onunla devam edilir.
+            Err(e) if is_unknown_message(&e) => {
+                forget(message);
+                return !this.cards.contains_key(&guild_id) && this.songbird.get(guild_id).is_none();
+            }
+            // Geçici hata (hız sınırı, ağ): kart bırakılmaz, sonraki turda yeniden denenir.
+            Err(e) => tracing::debug!(error = %e, "Şarkı kartı güncellenemedi; sonraki turda yeniden denenecek"),
+        }
+        false
     }
 
     /// Parçaları kuyruğa ekler ve olay dinleyicilerini bağlar. `Call` kilidi çağıranda tutulur.
@@ -1852,9 +2038,16 @@ impl Shared {
             return Vec::new();
         };
         let mut added = Vec::with_capacity(items.len());
-        let volume = this.volume_of(guild_id);
+        let volume = gain(this.volume_of(guild_id));
         for (input, mut info) in items {
-            let input = filters::wrap(input, guild_id, &this.filters);
+            // Engelli şarkı hiçbir yoldan (otomatik çalma, önceki, radyo dahil) sıraya girmez.
+            if let Some(reason) = this.blocked(&info) {
+                info!(guild = %guild_id, title = %info.title, reason, "Engelli şarkı sıraya alınmadı");
+                continue;
+            }
+            // Kart, sıra, duyuru ve ses kanalı durumu temiz adı gösterir.
+            info.title = tidy::tidy(&info.title);
+            let input = filters::wrap(input, guild_id, &this.filters, &info.filter);
             // Sıraya eklenenler (veya otomatik çalınanlar) başlayınca duyurulur.
             info.announce = info.announce || !handler.queue().is_empty();
             // `Call::enqueue` her parça için süreyi öğrenmek üzere yt-dlp çalıştırır (parça başına
@@ -1941,8 +2134,11 @@ impl Shared {
         seeds.dedup();
         let recent: Vec<String> = this.history.get(&guild_id).map(|h| h.iter().cloned().collect()).unwrap_or_default();
         let mut next = None;
+        // Engelli şarkı / şarkıcı Mix listesinde atlanır.
+        let (songs, artists) = this.settings.get(&guild_id).map(|s| (s.blocked_songs.clone(), s.blocked_artists.clone())).unwrap_or_default();
+        let skip = move |title: &str, url: &str, channel: Option<&str>| blocklist::check(&songs, &artists, title, Some(url), channel).is_some();
         for seed in &seeds {
-            match extra::related_track(this.ytdlp, &this.args(), seed, &recent).await {
+            match extra::related_track(this.ytdlp, &this.args(), seed, &recent, &skip).await {
                 Ok(Some(found)) => {
                     next = Some(found);
                     break;
@@ -1967,6 +2163,8 @@ impl Shared {
             requester: finished.requester,
             announce: true,
             spotify_url: None,
+            artist: next.channel,
+            filter: Default::default(),
         };
         let mut handler = call.lock().await;
         if handler.queue().len() > wanted_len || handler.current_channel().is_none() {
@@ -1977,6 +2175,28 @@ impl Shared {
         }
         info!(guild = %guild_id, "Otomatik çalma: benzer şarkı eklendi");
     }
+}
+
+/// Canlı kart görevinin turlar arası durumu.
+#[derive(Default)]
+struct LiveCard {
+    last_key: Option<(serenity::MessageId, String, u64, bool, bool, usize)>,
+    idle_rounds: u32,
+}
+
+/// Bir kart turunun en uzun süresi (çizim + Discord isteği).
+const CARD_ROUND_LIMIT: Duration = Duration::from_secs(40);
+
+/// Discord "mesaj yok" (silinmiş / erişilemez) dedi mi? Bu durumda kart bırakılır; diğer hatalarda denenmeye devam edilir.
+fn is_unknown_message(error: &serenity::Error) -> bool {
+    let text = error.to_string();
+    text.contains("Unknown Message") || text.contains("Unknown Channel") || text.contains("Missing Access")
+}
+
+/// Şarkının içindeki konum: çalınan süre × hız + sarma ofseti; süresi biliniyorsa onunla sınırlı.
+pub fn position_in_song(played: Duration, offset: Duration, speed: f64, total: Option<Duration>) -> Duration {
+    let position = offset + played.mul_f64(speed.max(0.0));
+    total.map_or(position, |t| position.min(t))
 }
 
 /// Şarkı kartını siler; silinemezse (izin yok vb.) loglanır.
@@ -2361,6 +2581,8 @@ mod live_tests {
             dj_role: Some(999988887777),
             track_notices: false,
             voice_status: false,
+            blocked_songs: vec!["dQw4w9WgXcQ".to_owned()],
+            blocked_artists: vec!["Tarkan".to_owned()],
         };
         let json = serde_json::to_string(&custom)?;
         let parsed: MusicSettings = serde_json::from_str(&json)?;
@@ -2436,6 +2658,54 @@ mod live_tests {
     }
 
     #[test]
+    fn volume_curve_is_perceptual_and_monotonic() {
+        assert!((gain(1.0) - 1.0).abs() < 1e-6);
+        assert!(gain(0.0).abs() < 1e-6);
+        assert!((gain(0.5) - 0.25).abs() < 1e-6);
+        assert!(gain(-1.0).abs() < 1e-6);
+        let steps: Vec<f32> = (0..=15).map(|i| gain(i as f32 / 10.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn position_follows_offset_speed_and_length() {
+        let s = Duration::from_secs;
+        assert_eq!(position_in_song(s(10), Duration::ZERO, 1.0, Some(s(200))), s(10));
+        // Sarıldıktan sonra: ofset + çalınan.
+        assert_eq!(position_in_song(s(10), s(60), 1.0, Some(s(200))), s(70));
+        // Nightcore 1.25x: 40 sn çalınca şarkının 50. saniyesi.
+        assert_eq!(position_in_song(s(40), Duration::ZERO, 1.25, Some(s(200))), s(50));
+        // Süreyi geçmez; süresiz yayında sınır yok.
+        assert_eq!(position_in_song(s(300), Duration::ZERO, 1.0, Some(s(200))), s(200));
+        assert_eq!(position_in_song(s(300), Duration::ZERO, 1.0, None), s(300));
+    }
+
+    #[test]
+    fn blocked_tracks_are_refused_but_speech_is_not() {
+        let music = Music::new(Songbird::serenity(), reqwest::Client::new());
+        let guild_id = GuildId::new(5);
+        music.settings.insert(guild_id, MusicSettings { blocked_artists: vec!["Tarkan".to_owned()], ..Default::default() });
+        let mut info = TrackInfo {
+            guild_id,
+            title: "TARKAN - Şımarık (Official Video)".to_owned(),
+            url: Some("https://youtu.be/cpp69ghR1IM".to_owned()),
+            duration: None,
+            thumbnail: None,
+            requester: UserId::new(1),
+            announce: false,
+            spotify_url: None,
+            artist: None,
+            filter: Default::default(),
+        };
+        let reason = music.blocked(&info).unwrap_or_default();
+        assert!(reason.contains("Tarkan") && reason.contains("TARKAN - Şımarık") && !reason.contains("Official"));
+        info.title = "🗣️ Ali: Tarkan".to_owned();
+        info.url = None;
+        assert!(music.blocked(&info).is_none());
+        assert!(music.blocked(&TrackInfo { guild_id: GuildId::new(6), ..info }).is_none());
+    }
+
+    #[test]
     fn test_filter_toggling_in_music() {
         let music = Music::new(Songbird::serenity(), reqwest::Client::new());
         let guild_id = GuildId::new(77);
@@ -2498,7 +2768,7 @@ mod live_tests {
         let songbird = Songbird::serenity();
         let client = reqwest::Client::new();
         let music = Music::with_options(Arc::clone(&songbird), client, None);
-        let wrapped = filters::wrap(input, GuildId::new(1), &music.filters);
+        let wrapped = filters::wrap(input, GuildId::new(1), &music.filters, &filters::Applied::default());
         match wrapped {
             songbird::input::Input::Lazy(_) => {}
             _ => panic!("Expected Input::Lazy"),
