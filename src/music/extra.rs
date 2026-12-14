@@ -136,6 +136,12 @@ pub async fn related_track(ytdlp: &str, args: &[String], seed: &str, recent: &[S
     Ok(pick_related(&json, seed, recent, skip))
 }
 
+/// Geçmişteki şarkı adı anahtarı: aynı şarkının klip / sözler / ses sürümleri farklı video kimliğiyle gelir,
+/// adı (şarkıcı ve "(Official …)" ekleri olmadan) aynı kalır.
+pub fn song_key(title: &str) -> String {
+    format!("t:{}", super::tidy::fold(&super::card::split_title(title).1))
+}
+
 fn pick_related(json: &serde_json::Value, seed: &str, recent: &[String], skip: Skip<'_>) -> Option<Related> {
     json.get("entries")?.as_array()?.iter().find_map(|e| {
         let id = e.get("id")?.as_str()?;
@@ -143,9 +149,10 @@ fn pick_related(json: &serde_json::Value, seed: &str, recent: &[String], skip: S
         let duration = e.get("duration").and_then(serde_json::Value::as_f64);
         let channel = e.get("channel").or_else(|| e.get("uploader")).and_then(serde_json::Value::as_str);
         let url = format!("https://www.youtube.com/watch?v={id}");
-        // Aynı şarkı, son çalınanlar, canlı yayınlar (süresiz) ve 10 dakikadan uzunlar atlanır.
+        // Aynı şarkı, son çalınanlar (başka sürümleri dahil), canlı yayınlar (süresiz) ve 10 dakikadan uzunlar atlanır.
+        let key = song_key(title);
         let usable = id != seed
-            && !recent.iter().any(|r| r == id)
+            && !recent.iter().any(|r| r == id || *r == key)
             && duration.is_some_and(|d| d > 30.0 && d < 600.0)
             && !title.starts_with('[')
             && !skip(title, &url, channel);
@@ -605,6 +612,9 @@ mod tests {
         assert_eq!(picked.map(|r| r.title), Some("Bu".to_owned()));
         // Engelli şarkı atlanır.
         let picked = pick_related(&json, "seedseedsee", &["recentrecen".to_owned()], &|title, _, _| title == "Bu");
+        assert!(picked.is_none());
+        // Az önce çalan şarkının başka sürümü (sözler videosu) de atlanır.
+        let picked = pick_related(&json, "seedseedsee", &["recentrecen".to_owned(), song_key("Sanatçı - BU (Official Video)")], &|_, _, _| false);
         assert!(picked.is_none());
     }
 

@@ -42,12 +42,12 @@ impl EventHandler for TrackNotifier {
             match self.notice {
                 TrackNotice::Started => {
                     // Duraklatıp devam edince de Play gelir; sadece ilk başlangıçta duyur.
-                    if let Some((guild, video)) = music
+                    if let Some((guild, video, title)) = music
                         .tracks
                         .get(&id)
-                        .and_then(|t| Some((t.guild_id, t.url.as_deref().and_then(extra::youtube_video_id)?)))
+                        .and_then(|t| Some((t.guild_id, t.url.as_deref().and_then(extra::youtube_video_id)?, t.title.clone())))
                     {
-                        music.remember(guild, video);
+                        music.remember(guild, video, &title);
                     }
                     let info = music.tracks.get_mut(&id).and_then(|mut t| {
                         let announce = t.announce;
