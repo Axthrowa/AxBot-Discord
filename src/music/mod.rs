@@ -74,6 +74,8 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CARD_REFRESH: Duration = Duration::from_secs(12);
 /// Kart görselinin dosya adı (her düzenlemede değiştirilir).
 const CARD_FILE: &str = "kart.jpg";
+/// Sıraya ekleme mesajlarından sonra kart en alta taşınmadan önce beklenen süre (arka arkaya eklemelerde bir kez taşınır).
+const CARD_BUMP_DELAY: Duration = Duration::from_secs(3);
 /// Otomatik çalmada tekrar etmesin diye hatırlanan son şarkı sayısı.
 const HISTORY_LEN: usize = 200;
 /// "Önceki şarkı" için saklanan biten şarkı sayısı.
@@ -171,6 +173,8 @@ pub struct Shared {
     history: DashMap<GuildId, VecDeque<String>>,
     /// Sunucudaki son "şimdi çalıyor" kartı; yenisi gelince eskisinin butonları kaldırılır.
     cards: DashMap<GuildId, (ChannelId, serenity::MessageId)>,
+    /// Kartı en alta taşıma isteklerinin sayacı: yalnız son istek taşır.
+    card_bumps: DashMap<GuildId, u64>,
     /// Kartını canlı güncelleyen görevi çalışan sunucular (sunucu başına tek görev).
     card_tasks: dashmap::DashSet<GuildId>,
     /// Otomatik çalma sorgusu çalışan sunucular (çift istek/çakışma engeli).
@@ -416,6 +420,7 @@ impl Music {
             session_started: Arc::new(DashMap::new()),
             history: DashMap::new(),
             cards: DashMap::new(),
+            card_bumps: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
             empty_channels: Arc::new(DashMap::new()),
@@ -452,6 +457,7 @@ impl Music {
             session_started: Arc::new(DashMap::new()),
             history: DashMap::new(),
             cards: DashMap::new(),
+            card_bumps: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
             empty_channels: Arc::new(DashMap::new()),
@@ -623,12 +629,13 @@ impl Music {
         Ok(())
     }
 
-    /// Engel listeleri değişince sırada bekleyen engelli şarkılar çıkarılır (çalan şarkıya dokunulmaz).
+    /// Engel listeleri değişince sıradaki engelli şarkılar çıkarılır; çalan şarkı engelliyse atlanır.
     pub async fn drop_blocked(&self, guild_id: GuildId) -> usize {
         let Some(call) = self.songbird.get(guild_id) else {
             return 0;
         };
-        let removed = call.lock().await.queue().modify_queue(|q| {
+        let queue = call.lock().await.queue().clone();
+        let removed = queue.modify_queue(|q| {
             let mut out = Vec::new();
             let mut i = 1;
             while i < q.len() {
@@ -643,6 +650,10 @@ impl Music {
         for track in &removed {
             let _ = track.stop();
             self.tracks.remove(&track.uuid());
+        }
+        let playing_blocked = queue.current().is_some_and(|t| self.tracks.get(&t.uuid()).is_some_and(|info| self.blocked(&info).is_some()));
+        if playing_blocked && queue.skip().is_ok() {
+            return removed.len() + 1;
         }
         removed.len()
     }
@@ -954,6 +965,27 @@ impl Music {
     pub async fn post_card(&self, http: &Arc<Http>, guild_id: GuildId, channel: ChannelId) -> bool {
         self.text_channels.insert(guild_id, channel);
         Shared::post_card(Arc::clone(&self.0), Arc::clone(http), guild_id).await
+    }
+
+    /// Kart bu kanaldaysa kısa bir beklemeden sonra en alta yeniden gönderilir (sohbet kartı yukarı itmesin).
+    /// Bekleme içinde yeni istek gelirse yalnız sonuncusu taşır.
+    pub fn bump_card(&self, http: &Arc<Http>, guild_id: GuildId, channel: ChannelId) {
+        if self.cards.get(&guild_id).is_none_or(|card| card.0 != channel) {
+            return;
+        }
+        let ticket = {
+            let mut count = self.card_bumps.entry(guild_id).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let (shared, http) = (Arc::clone(&self.0), Arc::clone(http));
+        tokio::spawn(async move {
+            tokio::time::sleep(CARD_BUMP_DELAY).await;
+            let latest = shared.card_bumps.get(&guild_id).is_some_and(|c| *c == ticket);
+            if latest && shared.cards.get(&guild_id).is_some_and(|card| card.0 == channel) {
+                Shared::post_card(shared, http, guild_id).await;
+            }
+        });
     }
 
     /// Yeni kartı kaydeder, öncekinin butonlarını kaldırır ve canlı güncellemeyi başlatır.

@@ -219,14 +219,28 @@ async fn reply_enqueued(ctx: Context<'_>, guild_id: GuildId, info: &TrackInfo, p
         embed = embed.thumbnail(thumb);
     }
     let reply = CreateReply::default().content("").embed(embed);
-    match found {
-        Some(handle) => handle.edit(ctx, reply).await?,
-        None => {
-            ctx.send(reply).await?;
+    let handle = match found {
+        Some(handle) => {
+            handle.edit(ctx, reply).await?;
+            handle
         }
+        None => ctx.send(reply).await?,
+    };
+    // Sohbet temiz kalsın: bilgi mesajı bir süre sonra silinir, çalan şarkı kartı en alta taşınır.
+    let http = Arc::clone(&ctx.serenity_context().http);
+    if let Ok(message) = handle.message().await {
+        let (channel, id, http) = (message.channel_id, message.id, Arc::clone(&http));
+        tokio::spawn(async move {
+            tokio::time::sleep(ENQUEUED_TTL).await;
+            let _ = channel.delete_message(&http, id).await;
+        });
     }
+    player(ctx, guild_id).await.bump_card(&http, guild_id, ctx.channel_id());
     Ok(())
 }
+
+/// "Sıraya eklendi" mesajının sohbette kaldığı süre.
+const ENQUEUED_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Çalan şarkının kartını cevap olarak gönderir ve kaydeder.
 async fn send_card(ctx: Context<'_>, guild_id: GuildId) -> Result<(), Error> {
@@ -1167,7 +1181,7 @@ async fn m_engel(
     let text = match action {
         BlockAction::Add => {
             let dropped = data.music.drop_blocked(guild_id).await;
-            let extra = if dropped > 0 { format!(" Sıradan {dropped} şarkı çıkarıldı.") } else { String::new() };
+            let extra = if dropped > 0 { format!(" Sıradan / çalan {dropped} şarkı çıkarıldı.") } else { String::new() };
             format!("🚫 `{value}` engellendi; artık sıraya girmez.{extra}")
         }
         _ => format!("✅ `{value}` engelden kaldırıldı."),
