@@ -614,11 +614,9 @@ async fn enforce(
 
 /// Küfür kumbarası: cüzdandan kesilen (cüzdan yetmezse kalanı) sunucunun kumbarasına eklenir.
 async fn swear_jar(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, fine: u32) {
-    let before = crate::economy::add(&data.db, msg.guild_id, msg.author.id, 0).await;
-    let after = crate::economy::add(&data.db, msg.guild_id, msg.author.id, -i64::from(fine)).await;
-    let taken = match (before, after) {
-        (Ok(before), Ok(after)) => before - after,
-        (_, Err(e)) | (Err(e), _) => {
+    let taken = match crate::economy::take_up_to(&data.db, msg.guild_id, msg.author.id, i64::from(fine)).await {
+        Ok(taken) => taken,
+        Err(e) => {
             warn!(guild = %msg.guild_id, user = %msg.author.id, error = ?e, "Küfür kumbarası: para kesilemedi");
             return;
         }

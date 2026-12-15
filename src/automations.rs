@@ -1009,10 +1009,15 @@ async fn check_webhook_target(url: &url::Url, allow_localhost: bool) -> Result<(
         return Ok(());
     };
     let ips = crate::net::lookup_ips(domain.trim_end_matches('.')).await.map_err(|_| "Alan adı çözülemedi")?;
+    resolved_ok(&ips, allow_localhost)
+}
+
+/// Alan adının çözüldüğü adreslerin hepsi izinli olmalı (biri bile iç ağdaysa reddedilir).
+fn resolved_ok(ips: &[IpAddr], allow_localhost: bool) -> Result<(), &'static str> {
     if ips.is_empty() {
         return Err("Alan adı çözülemedi");
     }
-    ips.into_iter().try_for_each(|ip| is_private_or_restricted_ip(ip, allow_localhost))
+    ips.iter().try_for_each(|ip| is_private_or_restricted_ip(*ip, allow_localhost))
 }
 
 pub async fn send_webhook(
@@ -1477,7 +1482,13 @@ async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>,
         }
     }
     let author = event.message.map(|m| (m.author.id, m.author.bot));
-    if let Some(target) = reward_target(automation.reward_author && event.reaction.is_some(), author, user) {
+    let rewards = automation.xp != 0 || automation.money != 0;
+    // Tepkiyi kaldırıp yeniden ekleyerek ödül toplanmasın: aynı mesaja aynı üyenin tepkisi bir kez ödüllenir.
+    let once = match (rewards, event.reaction, event.message) {
+        (true, Some(_), Some(message)) => first_reaction_reward(&data.redis, automation.id, message.id, user).await,
+        _ => true,
+    };
+    if let Some(target) = reward_target(automation.reward_author && event.reaction.is_some(), author, user).filter(|_| once) {
         if automation.xp != 0 {
             if let Err(e) = data.leveling.add_xp(&data.db, &data.redis, guild_id, target, automation.xp).await {
                 quiet("XP", &e);
@@ -1512,6 +1523,20 @@ async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>,
 }
 
 /// Önek eklenip / kaldırılınca yeni takma ad; değişiklik yoksa `None`. Boş dize takma adı sıfırlar.
+/// Bu üye bu mesaja tepkiyle bu kuraldan ilk kez mi ödül alıyor? (7 gün hatırlanır; Redis yoksa ödül verilmez.)
+async fn first_reaction_reward(redis: &redis::aio::ConnectionManager, automation: u32, message: serenity::MessageId, user: UserId) -> bool {
+    let mut conn = redis.clone();
+    let set: redis::RedisResult<Option<String>> = redis::cmd("SET")
+        .arg(format!("auto:odul:{automation}:{message}:{user}"))
+        .arg(1)
+        .arg("NX")
+        .arg("EX")
+        .arg(7 * 24 * 3600)
+        .query_async(&mut conn)
+        .await;
+    matches!(set, Ok(Some(_)))
+}
+
 /// XP / para kime gider? Mesaj sahibine verilecekse: bot mesajı ve kendi mesajına tepki ödül almaz.
 fn reward_target(to_author: bool, author: Option<(UserId, bool)>, user: UserId) -> Option<UserId> {
     if !to_author {
@@ -1547,6 +1572,18 @@ mod tests {
 
     fn rule(trigger: Trigger) -> Automation {
         Automation { id: 1, name: "t".to_owned(), enabled: true, trigger, ..Automation::default() }
+    }
+
+    #[test]
+    fn webhook_domain_must_resolve_only_to_public_addresses() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        assert!(resolved_ok(&[ip("93.184.216.34")], false).is_ok());
+        // Ör. 127.0.0.1.nip.io ya da iç ağa çözülen ad; açık adresin yanında tek bir iç adres bile reddedilir.
+        assert!(resolved_ok(&[ip("127.0.0.1")], false).is_err());
+        assert!(resolved_ok(&[ip("93.184.216.34"), ip("10.0.0.7")], false).is_err());
+        assert!(resolved_ok(&[ip("169.254.169.254")], true).is_err());
+        assert!(resolved_ok(&[ip("127.0.0.1")], true).is_ok());
+        assert!(resolved_ok(&[], false).is_err());
     }
 
     #[test]

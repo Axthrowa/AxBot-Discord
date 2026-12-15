@@ -356,7 +356,7 @@ pub enum HoneypotAction {
 impl HoneypotAction {
     pub const ALL: [(Self, &'static str, &'static str); 4] = [
         (Self::Kick, "kick", "Sunucudan at"),
-        (Self::Ban, "ban", "Yasakla (son 1 saatin mesajları silinir)"),
+        (Self::Ban, "ban", "Yasakla (son 1 günün mesajları silinir)"),
         (Self::Quarantine, "quarantine", "Karantinaya al"),
         (Self::Delete, "delete", "Yalnız mesajı sil"),
     ];

@@ -300,6 +300,23 @@ pub async fn add(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: UserId,
     Ok(wallet)
 }
 
+/// Cüzdandan en fazla `amount` keser (cüzdan yetmezse kalanı); kesilen tutarı döner. Hesap yoksa 0, satır açılmaz.
+pub async fn take_up_to(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: UserId, amount: i64) -> anyhow::Result<i64> {
+    let (g, u) = ids(guild_id, user)?;
+    // Tek ifade: satır kilitlenir, eski ve yeni değer aynı anda okunur (arada gelen para hesabı bozmaz).
+    let taken: Option<i64> = sqlx::query_scalar(
+        "WITH old AS (SELECT wallet FROM economy_accounts WHERE guild_id = $1 AND user_id = $2 FOR UPDATE)
+         UPDATE economy_accounts a SET wallet = a.wallet - LEAST(old.wallet, $3)
+         FROM old WHERE a.guild_id = $1 AND a.user_id = $2 RETURNING LEAST(old.wallet, $3)",
+    )
+    .bind(g)
+    .bind(u)
+    .bind(amount.max(0))
+    .fetch_optional(db)
+    .await?;
+    Ok(taken.unwrap_or(0).max(0))
+}
+
 /// Cüzdandan harcar; yetmiyorsa `None`.
 pub async fn spend(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: UserId, amount: i64) -> anyhow::Result<Option<i64>> {
     let (g, u) = ids(guild_id, user)?;
