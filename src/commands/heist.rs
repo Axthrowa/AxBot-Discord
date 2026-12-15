@@ -69,8 +69,21 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
             .colour(serenity::Colour::DARK_RED)
     };
     let mut crew = vec![ctx.author().id];
-    let reply = ctx.send(CreateReply::default().embed(lobby(&crew)).components(button(false)).allowed_mentions(CreateAllowedMentions::new())).await?;
-    let message = reply.message().await?.id;
+    // Lobi gönderilemezse (ör. kanalda embed izni yok) soygun hiç başlamadı: pay iade edilir, bekleme kalkar.
+    let sent = async {
+        let reply = ctx.send(CreateReply::default().embed(lobby(&crew)).components(button(false)).allowed_mentions(CreateAllowedMentions::new())).await?;
+        let message = reply.message().await?.id;
+        Ok::<_, serenity::Error>((reply, message))
+    }
+    .await;
+    let (reply, message) = match sent {
+        Ok(sent) => sent,
+        Err(e) => {
+            economy::add(&data.db, guild_id, ctx.author().id, STAKE).await?;
+            let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
+            return Err(e.into());
+        }
+    };
 
     let deadline = Instant::now() + LOBBY;
     loop {
