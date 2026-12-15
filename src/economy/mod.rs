@@ -560,14 +560,8 @@ pub async fn rob(db: &PgPool, guild_id: GuildId, robber: UserId, target: UserId)
         // Ceza: kendi cüzdanının %10-20'si (en az 50), cüzdandan fazla olamaz.
         let percent = i64::try_from(10 + rand_util::below(11))?;
         let fine = (me.wallet * percent / 100).max(50).min(me.wallet);
-        sqlx::query(
-            "UPDATE economy_accounts SET wallet = GREATEST(wallet - $3, 0) WHERE guild_id = $1 AND user_id = $2",
-        )
-        .bind(g)
-        .bind(r)
-        .bind(fine)
-        .execute(&mut *tx)
-        .await?;
+        // Kurban yalnız gerçekten kesileni alır (arada harcanan para yoktan var edilmez).
+        let fine = take_up_to(&mut *tx, guild_id, robber, fine).await?;
         sqlx::query(
             "INSERT INTO economy_accounts (guild_id, user_id, wallet) VALUES ($1, $2, $3)
              ON CONFLICT (guild_id, user_id) DO UPDATE SET wallet = economy_accounts.wallet + $3",
@@ -693,6 +687,8 @@ pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, item: &ShopItem, 
     ensure(db, g, u).await?;
     let mut tx = db.begin().await?;
     if let Some(max) = item.max_per_user {
+        // Hesap satırı kilitlenir: aynı üyenin eşzamanlı iki alımı sırayla sayılır (sınır delinmez).
+        sqlx::query("SELECT 1 FROM economy_accounts WHERE guild_id = $1 AND user_id = $2 FOR UPDATE").bind(g).bind(u).execute(&mut *tx).await?;
         let have: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT quantity FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3), 0)")
             .bind(g)
             .bind(u)
