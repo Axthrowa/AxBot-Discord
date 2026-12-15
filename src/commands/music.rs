@@ -226,7 +226,12 @@ async fn reply_enqueued(ctx: Context<'_>, guild_id: GuildId, info: &TrackInfo, p
         }
         None => ctx.send(reply).await?,
     };
-    // Sohbet temiz kalsın: bilgi mesajı bir süre sonra silinir, çalan şarkı kartı en alta taşınır.
+    tidy_enqueued(ctx, guild_id, &handle, true).await;
+    Ok(())
+}
+
+/// Sohbet temiz kalsın: "sıraya eklendi" mesajı bir süre sonra silinir; `bump` ise çalan şarkı kartı en alta taşınır.
+async fn tidy_enqueued(ctx: Context<'_>, guild_id: GuildId, handle: &poise::ReplyHandle<'_>, bump: bool) {
     let http = Arc::clone(&ctx.serenity_context().http);
     if let Ok(message) = handle.message().await {
         let (channel, id, http) = (message.channel_id, message.id, Arc::clone(&http));
@@ -235,8 +240,9 @@ async fn reply_enqueued(ctx: Context<'_>, guild_id: GuildId, info: &TrackInfo, p
             let _ = channel.delete_message(&http, id).await;
         });
     }
-    player(ctx, guild_id).await.bump_card(&http, guild_id, ctx.channel_id());
-    Ok(())
+    if bump {
+        player(ctx, guild_id).await.bump_card(&http, guild_id, ctx.channel_id());
+    }
 }
 
 /// "Sıraya eklendi" mesajının sohbette kaldığı süre.
@@ -342,7 +348,8 @@ async fn play_spotify(
         .field("İlk şarkı", first, false)
         .field("İsteyen", ctx.author().id.mention().to_string(), true)
         .colour(serenity::Colour::from_rgb(30, 215, 96));
-    ctx.send(CreateReply::default().embed(embed)).await?;
+    let handle = ctx.send(CreateReply::default().embed(embed)).await?;
+    tidy_enqueued(ctx, guild_id, &handle, true).await;
     Ok(())
 }
 
@@ -416,7 +423,8 @@ async fn play_playlist(
         .field(label, first, false)
         .field("İsteyen", ctx.author().id.mention().to_string(), true)
         .colour(serenity::Colour::BLURPLE);
-    ctx.send(CreateReply::default().embed(embed)).await?;
+    let handle = ctx.send(CreateReply::default().embed(embed)).await?;
+    tidy_enqueued(ctx, guild_id, &handle, true).await;
     Ok(())
 }
 
@@ -1244,7 +1252,9 @@ async fn m_liste_cal(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
         ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
-    ctx.say(format!("📜 **{name}** listesinden **{}** şarkı sıraya eklendi.{}", enqueued.added, enqueued.blocked_note())).await?;
+    let handle = ctx.say(format!("📜 **{name}** listesinden **{}** şarkı sıraya eklendi.{}", enqueued.added, enqueued.blocked_note())).await?;
+    // Kart zaten `send_card` ile en alta gönderilir.
+    tidy_enqueued(ctx, guild_id, &handle, false).await;
     send_card(ctx, guild_id).await
 }
 
