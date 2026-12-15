@@ -612,7 +612,10 @@ impl Automation {
         let mut rendered_payload = None;
 
         if let Some(ref raw_url) = self.webhook_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            let val_res = validate_webhook_url(raw_url, self.allow_localhost);
+            let val_res = match validate_webhook_url(raw_url, self.allow_localhost) {
+                Ok(url) => check_webhook_target(&url, self.allow_localhost).await.map(|()| url),
+                Err(e) => Err(e),
+            };
             let url_valid = val_res.is_ok();
             let ssrf_status = match val_res {
                 Ok(ref u) => {
@@ -673,6 +676,8 @@ impl Automation {
             let mut probe_error = None;
 
             if input.probe_webhook && url_valid {
+                // Yönlendirme izlemeyen istemci: deneme isteği de iç ağa yönlendirilemez.
+                let client = client.and_then(|_| crate::net::fetch_client().ok());
                 if let (Some(client), Ok(target_url)) = (client, val_res) {
                     probe_attempted = true;
                     let start_t = Instant::now();
@@ -995,8 +1000,24 @@ pub fn validate_webhook_url(raw_url: &str, allow_localhost: bool) -> Result<url:
     Ok(parsed)
 }
 
+/// Alan adı DNS'te nereye çözülüyorsa o adresler de denetlenir (ör. `127.0.0.1.nip.io` ya da iç ağa çözülen
+/// bir ad reddedilir). İstekler yönlendirme izlemeyen istemciyle (`net::fetch_client`) gider; böylece açık bir
+/// adres `302` ile iç ağa yönlendiremez.
+/// shortcut: DNS denetimle istek arasında yeniden çözülür (DNS rebinding), çözülen IP'ye bağlanmak gerekirse buraya.
+async fn check_webhook_target(url: &url::Url, allow_localhost: bool) -> Result<(), &'static str> {
+    let Some(url::Host::Domain(domain)) = url.host() else {
+        return Ok(());
+    };
+    let ips = crate::net::lookup_ips(domain.trim_end_matches('.')).await.map_err(|_| "Alan adı çözülemedi")?;
+    if ips.is_empty() {
+        return Err("Alan adı çözülemedi");
+    }
+    ips.into_iter().try_for_each(|ip| is_private_or_restricted_ip(ip, allow_localhost))
+}
+
 pub async fn send_webhook(
-    client: &reqwest::Client,
+    // Kullanılmaz: istek yönlendirme izlemeyen `net::fetch_client` ile gider (çağıranlar paylaşılan istemciyi verir).
+    _client: &reqwest::Client,
     automation: &Automation,
     default_payload: &serde_json::Value,
 ) {
@@ -1007,6 +1028,17 @@ pub async fn send_webhook(
         Ok(u) => u,
         Err(err) => {
             warn!(automation_id = automation.id, url = raw_url, error = err, "Otomasyon webhook URL doğrulaması başarısız");
+            return;
+        }
+    };
+    if let Err(err) = check_webhook_target(&target_url, automation.allow_localhost).await {
+        warn!(automation_id = automation.id, url = raw_url, error = err, "Otomasyon webhook hedefi engellendi");
+        return;
+    }
+    let client = match crate::net::fetch_client() {
+        Ok(client) => client,
+        Err(e) => {
+            warn!(error = ?e, "Webhook istemcisi oluşturulamadı");
             return;
         }
     };
