@@ -414,8 +414,9 @@ impl Default for ModSettings {
             honeypot_channels: Vec::new(),
             honeypot_action: HoneypotAction::Kick,
             hijack_shield: true,
-            hijack_action: HoneypotAction::Ban,
-            hijack_channels: 3,
+            // Karantina: yanlış alarmda üye geri alınabilir; yasak yöneticinin bilerek seçeceği seçenek.
+            hijack_action: HoneypotAction::Quarantine,
+            hijack_channels: 4,
             cross_channel_limit: 3,
             cross_channel_secs: 30,
             attachment_limit: 5,

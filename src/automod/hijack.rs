@@ -3,12 +3,11 @@
 //! Çalınan hesaplar çoğunlukla aynı şeyi yapar: birkaç saniyede her kanala aynı ekran görüntülerini
 //! (kripto kumarhanesi "çekim" görüntüsü, sahte çekiliş) ya da müstehcen resimleri atar. Bu dosya üç
 //! işarete bakar; biri görülünce mesaj (ve kaydı tutulan kopyaları) silinir, üyeye panelde seçilen
-//! ceza (varsayılan yasak; yasak son günün mesajlarını da temizler) uygulanır.
+//! ceza (varsayılan karantina; rol seçilmemişse atma) uygulanır.
 //!
 //! 1. Discord'un **müstehcen** diye işaretlediği medya, yaş sınırlı olmayan kanalda.
 //! 2. **Yayılan resimler**: aynı ek kümesi 2 dakikada `hijack_channels` farklı kanala gönderildi.
-//! 3. **Dolandırıcı ekran görüntüsü**: en az 2 resim + dolandırıcı ifadesi ("promo code", "withdraw"…)
-//!    ya da resim + `@everyone` / `@here` denemesi.
+//! 3. **Dolandırıcı ekran görüntüsü**: en az 2 resim + dolandırıcı ifadesi ("promo code", "withdraw", `@everyone`…).
 
 use std::collections::VecDeque;
 use std::hash::{Hash as _, Hasher as _};
@@ -29,8 +28,11 @@ const SPREAD_WINDOW: Duration = Duration::from_secs(120);
 /// Üye başına tutulan son resimli mesaj sayısı.
 const RECENT_PER_MEMBER: usize = 8;
 
-/// Resim ve ekran görüntüsü dolandırıcılığında geçen ifadeler (küçük harf). Tek başına yetmez; en az 2 resimle birlikte aranır.
+/// Resim ve ekran görüntüsü dolandırıcılığında geçen ifadeler (küçük harf). Tek başına yetmez; en az 2 resimle birlikte aranır
+/// (tek resimle "@everyone bakın" yazan sıradan üye yakalanmasın).
 const SCAM_WORDS: &[&str] = &[
+    "@everyone",
+    "@here",
     "promo code",
     "promocode",
     "bonus code",
@@ -108,14 +110,11 @@ fn spread(guild: GuildId, user: UserId, channel: ChannelId, message: MessageId, 
 
 /// Mesaj dolandırıcı ekran görüntüsü paylaşımına benziyor mu?
 fn scam_screenshots(images: usize, content: &str) -> bool {
-    if images == 0 {
+    if images < 2 {
         return false;
     }
     let text = content.to_lowercase();
-    if text.contains("@everyone") || text.contains("@here") {
-        return true;
-    }
-    images >= 2 && SCAM_WORDS.iter().any(|w| text.contains(w))
+    SCAM_WORDS.iter().any(|w| text.contains(w))
 }
 
 /// İşaret varsa (işaret, silinecek diğer kopyalar).
@@ -193,10 +192,11 @@ mod tests {
 
     #[test]
     fn scam_screenshot_signals() {
-        assert!(scam_screenshots(1, "@everyone bakın ne kazandım"));
+        assert!(scam_screenshots(4, "@everyone bakın ne kazandım"));
         assert!(scam_screenshots(4, "Use PROMO CODE vip500 and withdraw"));
         assert!(scam_screenshots(2, "+18 ifşa"));
-        // Tek resim + ifade, resimsiz ifade ve sıradan resimler yetmez.
+        // Tek resim + ifade (ör. "@everyone" ile tek fotoğraf), resimsiz ifade ve sıradan resimler yetmez.
+        assert!(!scam_screenshots(1, "@everyone bakın"));
         assert!(!scam_screenshots(1, "promo code"));
         assert!(!scam_screenshots(0, "@everyone free nitro"));
         assert!(!scam_screenshots(3, "tatil fotoğrafları"));

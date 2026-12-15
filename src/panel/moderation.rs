@@ -185,11 +185,11 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
         "<p class=\"note\" style=\"margin:0 0 8px\">Çalınan hesaplar birkaç saniyede her kanala aynı ekran görüntülerini (kripto kumarhanesi, sahte çekiliş) \
          ya da müstehcen resimleri atar. Şunlardan biri görülünce mesajlar anında silinir ve üyeye aşağıdaki ceza uygulanır: \
          Discord'un müstehcen diye işaretlediği medya (yaş sınırlı kanallar hariç), aynı resimlerin kısa sürede birçok kanala gönderilmesi, \
-         en az 2 resimle birlikte dolandırıcı ifadeler (promo code, withdraw, casino, +18…) ya da resimle <code>@everyone</code> denemesi. \
+         en az 2 resimle birlikte dolandırıcı ifadeler (promo code, withdraw, casino, +18, @everyone…). \
          Yetkililer ve muaf roller etkilenmez.</p>"
             .to_owned()
             + &checkbox("hijack_shield", settings.hijack_shield, "Ele geçirilmiş hesap kalkanı açık")
-            + &field("Ne yapılsın?", &hijack, "Yasak son günün mesajlarını da siler; çalınan hesabın her kanala attıkları temizlenir. Üyeye önce özelden haber verilir.")
+            + &field("Ne yapılsın?", &hijack, "Varsayılan karantina (rol seçilmemişse atma): yanlış alarm geri alınabilir. Yasak son günün mesajlarını da siler. Üyeye önce özelden haber verilir.")
             + &field(
                 "Aynı resimler kaç farklı kanala gönderilirse",
                 &number_input("hijack_channels", u32::from(settings.hijack_channels), 2, 10),
@@ -421,7 +421,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     settings.honeypot_channels = input.ids("honeypot_channel", &input.options.channels, "kanal")?;
     settings.honeypot_action = HoneypotAction::from_code(input.raw("honeypot_action")).unwrap_or_default();
     settings.hijack_shield = input.checked("hijack_shield");
-    settings.hijack_action = HoneypotAction::from_code(input.raw("hijack_action")).unwrap_or(HoneypotAction::Ban);
+    settings.hijack_action = HoneypotAction::from_code(input.raw("hijack_action")).unwrap_or(HoneypotAction::Quarantine);
     settings.hijack_channels = u16::try_from(input.number("hijack_channels", 2, 10)?).map_err(|_| "sayi")?;
     settings.report_role = input.role("report_role")?.map(RoleId::get);
     settings.lockdown_exempt = input.ids("lockdown_exempt", &input.options.channels, "kanal")?;
