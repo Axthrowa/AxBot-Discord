@@ -91,6 +91,7 @@ mod embeds;
 mod telemetry;
 mod tickets;
 mod verification;
+mod voice_command;
 mod web;
 mod webverify;
 mod youtube;
@@ -210,6 +211,7 @@ async fn run() -> anyhow::Result<()> {
     let client = net::http_client()?;
     let ai = Arc::new(Ai::new(config.ai, client.clone()));
     let ai_description = ai.describe();
+    voice_command::configure(config.stt.clone(), client.clone(), Arc::clone(&ai));
     let streams = Arc::new(Streams::new(client.clone(), config.twitch, config.kick));
     let stream_poll = std::time::Duration::from_secs(u64::from(config.stream_poll_secs));
 

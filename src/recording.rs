@@ -101,6 +101,11 @@ pub fn watch_speakers(call: &mut Call, guild: GuildId) {
     call.add_global_event(CoreEvent::SpeakingStateUpdate.into(), SpeakerMap { guild });
 }
 
+/// Ses kaynağının sahibi (sesli komut da kullanır).
+pub fn speaker(guild: GuildId, ssrc: u32) -> Option<UserId> {
+    SSRCS.get(&guild).and_then(|m| m.get(&ssrc).map(|u| *u))
+}
+
 struct SpeakerMap {
     guild: GuildId,
 }
@@ -216,7 +221,8 @@ pub async fn stop(guild: GuildId, id: Option<&str>, reason: &str) -> Option<Summ
     for writer in session.writers.lock().await.drain(..) {
         let _ = writer.await;
     }
-    {
+    // Sesli komut açıksa kulak açık kalmalı.
+    if !crate::voice_command::is_active(guild) {
         let mut handler = session.call.lock().await;
         if handler.current_channel().is_some() {
             let _ = handler.deafen(true).await;
@@ -354,7 +360,7 @@ impl EventHandler for Receiver {
                 let now = session.ticks.fetch_add(1, Ordering::Relaxed);
                 let mut voices: HashMap<UserId, &Vec<i16>> = HashMap::new();
                 for (ssrc, data) in &tick.speaking {
-                    let user = SSRCS.get(&self.guild).and_then(|m| m.get(ssrc).map(|u| *u));
+                    let user = speaker(self.guild, *ssrc);
                     match (user, data.decoded_voice.as_ref()) {
                         (Some(user), Some(pcm)) => {
                             if data.packet.is_none() {

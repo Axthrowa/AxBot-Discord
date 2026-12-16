@@ -67,7 +67,9 @@ Write-Host 'Docker hazır.'
 Step 'Veritabanı ve arama servisleri başlatılıyor'
 # SearXNG yalnızca YZ web araması açıksa (.env'de SEARXNG_URL dolu) başlar; kapalıysa bellek harcamaz.
 $profileArgs = @()
-if (Select-String -Path (Join-Path $root '.env') -Pattern '^SEARXNG_URL=.+' -Quiet) { $profileArgs = @('--profile', 'arama') }
+if (Select-String -Path (Join-Path $root '.env') -Pattern '^SEARXNG_URL=.+' -Quiet) { $profileArgs += @('--profile', 'arama') }
+# Yerel Whisper (sesli komut) yalnızca STT_URL bu bilgisayarı gösteriyorsa başlar.
+if (Select-String -Path (Join-Path $root '.env') -Pattern '^STT_URL=http://(127\.0\.0\.1|localhost):8000' -Quiet) { $profileArgs += @('--profile', 'ses') }
 & docker compose @profileArgs up -d --wait
 if ($LASTEXITCODE -ne 0) { Fail 'Servisler başlatılamadı (docker compose logs ile bakın).' }
 

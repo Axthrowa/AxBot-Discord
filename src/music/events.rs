@@ -199,7 +199,7 @@ impl EventHandler for IdleLeaver {
 
         // 3. Boşta kalma (kuyruk boş) kontrolü
         let is_autoplay_busy = music.autoplay_tasks.contains(&self.guild_id);
-        let busy = music.tracks.iter().any(|t| t.guild_id == self.guild_id) || is_autoplay_busy || crate::recording::is_active(self.guild_id);
+        let busy = music.tracks.iter().any(|t| t.guild_id == self.guild_id) || is_autoplay_busy || crate::recording::is_active(self.guild_id) || crate::voice_command::is_active(self.guild_id);
         if busy || always_on {
             self.idle_secs.store(0, Ordering::Relaxed);
             return None;

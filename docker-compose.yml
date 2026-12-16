@@ -193,6 +193,24 @@ services:
       - no-new-privileges:true
     mem_limit: 1g
 
+  # Sesli komut için yerel konuşma→yazı (Whisper, OpenAI uyumlu /v1/audio/transcriptions).
+  # Yalnızca .env'de STT_URL=http://127.0.0.1:8000/v1 ise Botu Başlat `--profile ses` ekler.
+  # Model ilk sesli komutta bot tarafından indirtilir (~500 MB, whisper_models'te saklanır); işlemciyle çalışır.
+  whisper:
+    <<: *defaults
+    profiles: ["ses"]
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    environment:
+      WHISPER__COMPUTE_TYPE: int8
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - whisper_models:/home/ubuntu/.cache/huggingface/hub
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+
 volumes:
   pg_data:
   redis_data:
+  whisper_models:

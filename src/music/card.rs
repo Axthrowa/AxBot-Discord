@@ -279,15 +279,7 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
             music.apply_volume(guild_id, level.clamp(0.0, MAX_VOLUME)).await;
         }
         "shuffle" => {
-            let shuffled = queue.modify_queue(|q| {
-                if q.len() < 3 {
-                    return 0;
-                }
-                let upcoming = &mut q.make_contiguous()[1..];
-                crate::rand_util::shuffle(upcoming);
-                upcoming.len()
-            });
-            if shuffled == 0 {
+            if shuffle_upcoming(&queue) == 0 {
                 return reply(ctx, interaction, acked, "Karıştırmak için sırada en az 2 şarkı olmalı.").await;
             }
         }
@@ -322,6 +314,18 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
     // Değişikliği hemen karta yansıt.
     music.refresh_card_now(&ctx.http, guild_id).await;
     Ok(())
+}
+
+/// Çalan şarkı yerinde kalır, sıradakiler karışır; karışan şarkı sayısı (2'den azsa 0, dokunulmaz).
+pub fn shuffle_upcoming(queue: &songbird::tracks::TrackQueue) -> usize {
+    queue.modify_queue(|q| {
+        if q.len() < 3 {
+            return 0;
+        }
+        let upcoming = &mut q.make_contiguous()[1..];
+        crate::rand_util::shuffle(upcoming);
+        upcoming.len()
+    })
 }
 
 /// "Ses" ve "Ekle" formları.
