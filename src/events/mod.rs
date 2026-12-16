@@ -300,6 +300,8 @@ async fn handle_inner(
                 });
             } else if id.starts_with(crate::recording::PREFIX) {
                 crate::recording::handle_button(ctx, component).await?;
+            } else if id.starts_with(crate::voice_command::PREFIX) {
+                crate::voice_command::handle_button(ctx, component).await?;
             } else if id.starts_with(crate::rsvp::POLL_PREFIX) {
                 crate::rsvp::handle_poll(ctx, data, component).await?;
             } else if id.starts_with(crate::rsvp::PREFIX) {

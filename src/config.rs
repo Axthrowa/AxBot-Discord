@@ -33,6 +33,17 @@ pub struct Config {
     pub stream_poll_secs: u32,
     /// Web sunucusu (panel + ban itirazı formu); her zaman açık.
     pub web: WebConfig,
+    /// Sesli komut için konuşmayı yazıya çeviren servis; boşsa sesli komut kapalı.
+    pub stt: Option<SttConfig>,
+}
+
+/// OpenAI uyumlu `/audio/transcriptions` servisi (yerel Whisper, Groq, OpenAI…).
+#[derive(Clone)]
+pub struct SttConfig {
+    /// Sonunda `/audio/transcriptions` olmadan, örn. `http://127.0.0.1:8000/v1`.
+    pub url: String,
+    pub model: String,
+    pub api_key: Option<String>,
 }
 
 /// Web sunucusu: bot bu adreste dinler; dışarıdan `public_url` ya da Cloudflare tüneliyle erişilir.
@@ -179,6 +190,11 @@ impl Config {
                 None => DEFAULT_STREAM_POLL_SECS,
             },
             web: web_from_env()?,
+            stt: optional("STT_URL").map(|url| SttConfig {
+                url: url.trim_end_matches('/').to_owned(),
+                model: optional("STT_MODEL").unwrap_or_else(|| "Systran/faster-whisper-small".to_owned()),
+                api_key: optional("STT_API_KEY"),
+            }),
         })
     }
 }
@@ -275,6 +291,7 @@ impl fmt::Debug for Config {
             .field("twitch", &self.twitch.is_some())
             .field("kick", &self.kick.is_some())
             .field("stream_poll_secs", &self.stream_poll_secs)
+            .field("stt", &self.stt.as_ref().map(|s| (&s.url, &s.model)))
             .finish()
     }
 }

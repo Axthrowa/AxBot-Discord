@@ -44,6 +44,7 @@ mod tools;
 mod teamup;
 mod tickets;
 mod utility;
+mod voice_command;
 mod voice_tools;
 
 use anyhow::Context as _;
@@ -113,6 +114,7 @@ fn defined() -> Vec<poise::Command<Data, Error>> {
         fun::hayvan(),
         rp::rp(),
         record::kayit(),
+        voice_command::sesli_komut(),
         tools::duyuru(),
         tools::otocevap(),
         search::ara(),
