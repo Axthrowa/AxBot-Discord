@@ -202,6 +202,9 @@ services:
     image: ghcr.io/speaches-ai/speaches:latest-cpu
     environment:
       WHISPER__COMPUTE_TYPE: int8
+      # Model bellekte kalır: 5 dk boşta kalınca atılırsa sonraki komut ~1 sn gecikir.
+      WHISPER__TTL: -1
+      LOG_LEVEL: info
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

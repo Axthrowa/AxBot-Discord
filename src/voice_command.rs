@@ -25,16 +25,21 @@ use crate::music::Music;
 
 pub const PREFIX: &str = "seslikomut:";
 const MAX_DURATION: Duration = Duration::from_secs(3 * 3600);
-/// 20 ms'lik tık: 35 tık (0,7 sn) sessizlik konuşmayı bitirir.
-const END_SILENCE_TICKS: u32 = 35;
+/// 20 ms'lik tık: 30 tık (0,6 sn) sessizlik konuşmayı bitirir.
+const END_SILENCE_TICKS: u32 = 30;
 const SAMPLE_RATE: usize = 48_000;
 const MIN_SAMPLES: usize = SAMPLE_RATE * 3 / 10;
-const MAX_SAMPLES: usize = SAMPLE_RATE * 8;
+/// Komutlar kısa; mikrofon susmasa da en geç 6 sn'de çözülür.
+const MAX_SAMPLES: usize = SAMPLE_RATE * 6;
+/// Ortalama genliği bunun altındaki dilim sessiz sayılır: mikrofon gürültüsü paket göndermeye devam
+/// etse de konuşmanın bittiği anlaşılır (yoksa her konuşma 6 sn'yi bekler).
+/// shortcut: sabit eşik; kısık mikrofonlu üye kesik duyulursa kişiye göre (gürültü tabanı) ayarlanmalı.
+const LOUD_LEVEL: i64 = 200;
 /// Sunucu başına aynı anda çözülen konuşma; fazlası atılır (kuyruk birikip komutlar gecikmesin).
 const MAX_PARALLEL: usize = 2;
 const STT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Whisper'a örnek: çağrı sözcüğünü ve komutları doğru yazsın.
-const STT_PROMPT: &str = "Ax geç. Ax durdur. Ax devam et. Bot sesi kıs. Ax tarkan çal.";
+const STT_PROMPT: &str = "Ax, geç. Ax, durdur. Ax, devam et. Ax, sesi kıs. Ax, sesi aç. Ax, tarkan çal.";
 /// Whisper "Ax"ı farklı yazabiliyor (küçük modelde "X.", "Eks", "Bat").
 const WAKE_WORDS: [&str; 8] = ["ax", "aks", "axe", "eks", "ex", "x", "bot", "bat"];
 const VOLUME_STEP: f32 = 0.1;
@@ -174,11 +179,25 @@ pub fn consent(guild: GuildId, user: UserId, join: bool) -> Result<(), &'static 
 }
 
 /// Bir tıktaki sesler eklenir; biten (sessizlik ya da süre sınırı) ve yeterince uzun konuşmalar döner.
+fn is_loud(pcm: &[i16]) -> bool {
+    let sum: i64 = pcm.iter().map(|&s| i64::from(s).abs()).sum();
+    !pcm.is_empty() && sum / pcm.len() as i64 >= LOUD_LEVEL
+}
+
 fn step(speech: &mut HashMap<UserId, Speech>, heard: &HashMap<UserId, &[i16]>) -> Vec<(UserId, Vec<i16>)> {
     for (user, pcm) in heard {
-        let entry = speech.entry(*user).or_default();
-        entry.pcm.extend_from_slice(pcm);
-        entry.quiet = 0;
+        let loud = is_loud(pcm);
+        match speech.get_mut(user) {
+            Some(entry) => {
+                entry.pcm.extend_from_slice(pcm);
+                entry.quiet = if loud { 0 } else { entry.quiet + 1 };
+            }
+            // Konuşma yalnızca gerçek sesle başlar (gürültü dilimi yeni konuşma açmaz).
+            None if loud => {
+                speech.insert(*user, Speech { pcm: pcm.to_vec(), quiet: 0 });
+            }
+            None => {}
+        }
     }
     for (user, entry) in speech.iter_mut() {
         if !heard.contains_key(user) {
@@ -315,6 +334,8 @@ fn fold(text: &str) -> String {
             'ö' => 'o',
             'ş' => 's',
             'ü' => 'u',
+            // Whisper bazen "ı" yerine "ý" yazıyor ("sesi kýs").
+            'ý' => 'i',
             c => c,
         })
         .collect()
@@ -337,12 +358,12 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// Duyulanın söylenişe uzaklığı, hata payı içindeyse. Pay: 3 harfe kadar yalnız Türkçe harf farkı
-/// ("gec" = "geç"), 4-7 harfte 1, daha uzunda 2 harf (küçük model "devam eti", "zaret" yazabiliyor).
+/// ("gec" = "geç"), 4-6 harfte 1, daha uzunda 2 harf (küçük model "devam eti", "zaret", "sesekos" yazabiliyor).
 fn closeness(heard: &str, phrase: &str) -> Option<usize> {
     let phrase = fold(phrase);
     let allowed = match phrase.chars().count() {
         0..=3 => 0,
-        4..=7 => 1,
+        4..=6 => 1,
         _ => 2,
     };
     Some(distance(&fold(heard), &phrase)).filter(|d| *d <= allowed)
@@ -403,7 +424,7 @@ impl EventHandler for Listener {
                     _ => Vec::new(),
                 };
                 for (user, pcm) in done {
-                    tokio::spawn(handle(Arc::clone(&session), self.guild, user, pcm));
+                    tokio::spawn(handle(Arc::clone(&session), self.guild, user, pcm, std::time::Instant::now()));
                 }
             }
             EventContext::DriverDisconnect(_) => {
@@ -453,7 +474,8 @@ async fn transcribe(engine: &Engine, wav: Vec<u8>) -> anyhow::Result<String> {
     Ok(reply.text.trim().to_owned())
 }
 
-async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i16>) {
+/// `ended`: konuşmanın bittiği an (süre ölçümü için).
+async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i16>, ended: std::time::Instant) {
     let (Some(engine), Ok(_permit)) = (ENGINE.get(), session.busy.try_acquire()) else {
         debug!(guild = %guild, "Sesli komut meşgul; konuşma atlandı");
         return;
@@ -465,6 +487,7 @@ async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i1
             return;
         }
     };
+    let stt_ms = ended.elapsed().as_millis();
     let (parts, starts) = commands(&text);
     if parts.is_empty() {
         return;
@@ -490,6 +513,9 @@ async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i1
     if let Err(e) = session.text_channel.send_message(&session.ctx.http, message).await {
         warn!(guild = %guild, error = %e, "Sesli komut cevabı gönderilemedi");
     }
+    // Hız ölçümü: konuşma sonundan yazıya çevrilene ve cevap gönderilene kadar (öncesinde 0,6 sn sessizlik beklenir).
+    let audio_ms = pcm.len() * 1000 / SAMPLE_RATE;
+    info!(guild = %guild, heard = %text, audio_ms, stt_ms, total_ms = ended.elapsed().as_millis(), "Sesli komut");
 }
 
 async fn run(session: &Session, engine: &Engine, guild: GuildId, user: UserId, intent: Intent) -> anyhow::Result<String> {
@@ -673,6 +699,9 @@ mod tests {
         assert_eq!(understood("Bot. Zaret."), Some(Intent::Fixed(Fixed::Dice)));
         assert_eq!(understood("x. Durdur"), Some(Intent::Fixed(Fixed::Pause)));
         assert_eq!(understood("Ax sesi kız."), Some(Intent::Fixed(Fixed::VolumeDown)));
+        // Canlı denemede duyulanlar (2026-12-16).
+        assert_eq!(understood("Ax sesekos."), Some(Intent::Fixed(Fixed::VolumeDown)));
+        assert_eq!(understood("Ax. Sesi kýs."), Some(Intent::Fixed(Fixed::VolumeDown)));
         assert_eq!(intent("sesi kis"), Some(Intent::Fixed(Fixed::VolumeDown)));
         assert_eq!(intent("gec"), Some(Intent::Fixed(Fixed::Skip)));
         assert_eq!(intent("tarkan cal"), Some(Intent::Play("tarkan".to_owned())));
@@ -712,7 +741,7 @@ mod tests {
     #[test]
     fn speech_ends_after_silence_and_short_noise_is_dropped() {
         let (a, b) = (UserId::new(1), UserId::new(2));
-        let frame = vec![1i16; 960];
+        let frame = vec![1000i16; 960];
         let mut speech = HashMap::new();
         // a: 0,4 sn konuşur; b: tek tık (öksürük).
         for i in 0..20 {
@@ -734,8 +763,28 @@ mod tests {
     }
 
     #[test]
+    fn speech_ends_when_only_mic_noise_keeps_coming() {
+        let user = UserId::new(1);
+        let (voice, noise) = (vec![1000i16; 960], vec![-30i16; 960]);
+        let mut speech = HashMap::new();
+        // Yalnız gürültüyle konuşma başlamaz.
+        assert!(step(&mut speech, &HashMap::from([(user, noise.as_slice())])).is_empty());
+        assert!(speech.is_empty());
+        for _ in 0..20 {
+            assert!(step(&mut speech, &HashMap::from([(user, voice.as_slice())])).is_empty());
+        }
+        // Paket gelmeye devam etse de sessizlik süresi dolunca konuşma biter (6 sn beklenmez).
+        let mut done = Vec::new();
+        for _ in 0..END_SILENCE_TICKS {
+            done.extend(step(&mut speech, &HashMap::from([(user, noise.as_slice())])));
+        }
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].1.len(), (20 + END_SILENCE_TICKS as usize) * 960);
+    }
+
+    #[test]
     fn long_speech_is_cut_at_the_limit() {
-        let frame = vec![0i16; 960];
+        let frame = vec![1000i16; 960];
         let user = UserId::new(1);
         let mut speech = HashMap::new();
         let mut done = Vec::new();
