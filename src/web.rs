@@ -8,8 +8,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Form, Router};
@@ -58,7 +59,25 @@ pub fn router(state: WebState) -> Router {
         // 6 bayta çıkar) için yeterli; daha büyük istekler reddedilir.
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn(time_request))
         .with_state(state)
+}
+
+/// Sunucu tarafı istek süresi, rota kalıbı başına (adresin kendisi değil: anahtar ve kimlik içerir).
+async fn time_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    // Yalnız GET ve POST: uydurma yöntem adları ölçüm tablosunu şişiremesin.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .filter(|_| method == Method::GET || method == Method::POST)
+        .map(|path| format!("{method} {}", path.as_str()));
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    if let Some(route) = route {
+        crate::timings::record(crate::timings::Kind::Web, &route, started.elapsed());
+    }
+    response
 }
 
 /// Tarayıcı güvenlik başlıkları: sayfa başka sitede çerçevelenemez, dış kaynak yüklenmez,

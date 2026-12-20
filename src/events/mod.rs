@@ -21,6 +21,9 @@ pub async fn handle(
     data: &Data,
 ) -> Result<(), Error> {
     let started = std::time::Instant::now();
+    if let serenity::FullEvent::InteractionCreate { interaction } = event {
+        crate::timings::start_click(interaction);
+    }
     let result = handle_inner(ctx, event, framework, data).await;
     let ms = started.elapsed().as_millis();
     if ms >= SLOW_EVENT_MS {

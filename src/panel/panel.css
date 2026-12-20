@@ -573,3 +573,4 @@ ol.wz li.ok{opacity:1}
 .acard{display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line,#2a2d31);border-radius:12px;background:var(--card,rgba(255,255,255,.02))}
 .acard small{display:block;opacity:.75}
 .acard img,.abadge{flex:none}
+tr.over td { color: var(--err); }

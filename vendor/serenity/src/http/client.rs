@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap as Headers, HeaderValue};
@@ -33,6 +33,9 @@ use crate::constants;
 use crate::internal::prelude::*;
 use crate::json::*;
 use crate::model::prelude::*;
+
+/// AxBot yaması: Discord bir etkileşim cevabını (erteleme ve form dahil) kabul edince çağrılır.
+pub static INTERACTION_RESPONSE_HOOK: OnceLock<fn(InteractionId)> = OnceLock::new();
 
 /// A builder for the underlying [`Http`] client that performs requests to Discord's HTTP API
 ///
@@ -765,7 +768,12 @@ impl Http {
             });
         }
 
-        self.wind(204, request).await
+        // AxBot yaması: ilk cevap süresi ölçümü.
+        let result = self.wind(204, request).await;
+        if let (Ok(()), Some(hook)) = (&result, INTERACTION_RESPONSE_HOOK.get()) {
+            hook(interaction_id);
+        }
+        result
     }
 
     /// Creates a [`RichInvite`] for the given [channel][`GuildChannel`].

@@ -133,6 +133,32 @@ impl Compose for Prefetched {
     }
 
     async fn create_async(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+        let started = Instant::now();
+        let stream = self.open_source().await;
+        if stream.is_ok() {
+            crate::timings::record(crate::timings::Kind::Play, crate::timings::STEP_AUDIO, started.elapsed());
+        }
+        stream
+    }
+
+    fn should_create_async(&self) -> bool {
+        true
+    }
+
+    async fn aux_metadata(&mut self) -> Result<AuxMetadata, AudioStreamError> {
+        if let Some((result, _)) = &self.result {
+            return Ok(result.as_aux_metadata());
+        }
+        if let Some(ref mut inner) = self.inner {
+            inner.aux_metadata().await
+        } else {
+            Ok(AuxMetadata::default())
+        }
+    }
+}
+
+impl Prefetched {
+    async fn open_source(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         // 1. RAM önbelleğinde hazır veri var mı kontrol et. Varsa sıfır disk ve sıfır gecikmeyle aç.
         if !self.target.is_empty() {
             if let Some(bytes) = super::cache::get_cached_audio(&self.target) {
@@ -213,21 +239,6 @@ impl Compose for Prefetched {
             self.open(&result).await
         } else {
             Err(AudioStreamError::Fail("Şarkı akışı başlatılamadı".into()))
-        }
-    }
-
-    fn should_create_async(&self) -> bool {
-        true
-    }
-
-    async fn aux_metadata(&mut self) -> Result<AuxMetadata, AudioStreamError> {
-        if let Some((result, _)) = &self.result {
-            return Ok(result.as_aux_metadata());
-        }
-        if let Some(ref mut inner) = self.inner {
-            inner.aux_metadata().await
-        } else {
-            Ok(AuxMetadata::default())
         }
     }
 }

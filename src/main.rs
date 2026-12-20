@@ -205,6 +205,9 @@ async fn run() -> anyhow::Result<()> {
     let redis_for_shutdown = redis.clone();
     leveling::spawn_flusher(db.clone(), redis.clone());
     analytics::spawn_flusher(db.clone(), redis.clone());
+    timings::spawn_flusher(redis.clone());
+    // Kullanıcının beklediği süre: komut / düğme anından Discord'un ilk cevabı kabul etmesine kadar.
+    let _ = serenity::http::INTERACTION_RESPONSE_HOOK.set(timings::first_reply);
     let automod = Arc::new(AutoMod::new()?);
 
     // Discord, yapay zekâ ve yayın API'leri aynı HTTP istemcisini (DNS önbelleği + bağlantı havuzu) paylaşır.
@@ -314,15 +317,6 @@ async fn run() -> anyhow::Result<()> {
                 .collect(),
             command_check: Some(|ctx| Box::pin(perms::check(ctx))),
             on_error: |err| Box::pin(error::on_error(err)),
-            // Kullanıcının beklediği süre: komut başından ilk cevaba kadar.
-            reply_callback: Some(|ctx, reply| {
-                let deferred = match ctx {
-                    poise::Context::Application(app) => app.has_sent_initial_response.load(std::sync::atomic::Ordering::Relaxed),
-                    poise::Context::Prefix(_) => false,
-                };
-                timings::first_reply(ctx.id(), &ctx.command().qualified_name, deferred);
-                reply
-            }),
             pre_command: |ctx| {
                 Box::pin(async move {
                     debug!(
@@ -350,11 +344,12 @@ async fn run() -> anyhow::Result<()> {
                     let Some(started) = ctx.invocation_data::<std::time::Instant>().await.map(|s| *s) else {
                         return;
                     };
-                    let ms = started.elapsed().as_millis();
+                    let elapsed = started.elapsed();
+                    let ms = elapsed.as_millis();
                     let name = ctx.command().qualified_name.as_str();
                     let interactive = timings::is_interactive(name);
                     if !interactive {
-                        timings::record(name, u32::try_from(ms).unwrap_or(u32::MAX));
+                        timings::record(timings::Kind::Command, name, elapsed);
                     }
                     if ms >= SLOW_COMMAND_MS && !interactive {
                         warn!(command = %ctx.command().qualified_name, ms, "Yavaş komut");
@@ -687,6 +682,10 @@ async fn run() -> anyhow::Result<()> {
     match analytics::flush(&db_for_shutdown, &redis_for_shutdown).await {
         Ok(n) => info!(records = n, "Bekleyen analitik verileri kaydedildi"),
         Err(e) => error!(error = ?e, "Kapanışta analitik verileri kaydedilemedi (Redis'te duruyor, sonraki açılışta yazılır)"),
+    }
+
+    if let Err(e) = timings::flush(&redis_for_shutdown).await {
+        warn!(error = %e, "Kapanışta süre ölçümleri kaydedilemedi");
     }
 
     // Hata olsa bile açık PostgreSQL bağlantılarını düzgünce kapat.

@@ -39,7 +39,11 @@ async fn missing(ctx: Context<'_>, required: Permissions) -> Option<Permissions>
 }
 
 pub async fn check(ctx: Context<'_>) -> Result<bool, Error> {
-    crate::timings::start(ctx.id());
+    // Otomatik tamamlama da (her tuşta) bu kontrolden geçer; komut sayılmaz.
+    let typing = matches!(ctx, poise::Context::Application(app) if app.interaction_type == poise::CommandInteractionType::Autocomplete);
+    if !typing {
+        crate::timings::start(ctx.id(), ctx.command().qualified_name.clone());
+    }
     ctx.set_invocation_data(std::time::Instant::now()).await;
     if let Some(guild_id) = ctx.guild_id() {
         let data = ctx.data();

@@ -1,89 +1,256 @@
-//! Komut süreleri: her komutun son çalışmaları bellekte tutulur, panelin Sistem sayfası komut başına
-//! tipik (ortanca) ve en yavaş %5 süreyi gösterir.
+//! Süre ölçümleri: komutlar, düğmeler / formlar, `/çal` adımları ve panel istekleri.
+//!
+//! Her ölçüm bir süre aralığına (`BOUNDS`) sayılır; sayaçlar bellekte birikir ve dakikada bir Redis'teki
+//! günlük özete (`sure:{gün}`, 30 gün) eklenir. Panelin Sistem sayfası son 7 günü gösterir.
 
-use std::collections::VecDeque;
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use poise::serenity_prelude as serenity;
+use redis::aio::ConnectionManager;
 
-/// Komut başına tutulan son ölçüm sayısı.
-const KEEP: usize = 500;
+/// Süre aralıklarının üst sınırları (ms); sonuncudan uzunlar ayrı aralıkta sayılır.
+const BOUNDS: [u32; 17] = [25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000, 10_000];
+const KEEP_DAYS: i64 = 30;
+const SHOWN_DAYS: i64 = 7;
+const FLUSH_EVERY: Duration = Duration::from_secs(60);
+/// Kullanıcının "yavaş" hissettiği eşik: bundan geç gelen ilk cevap loglanır.
+const SLOW_FIRST_REPLY_MS: u32 = 300;
 
-// shortcut: ölçümler yalnızca bellekte, bot yeniden başlayınca sıfırlanır; geçmiş gerekirse Redis'e yazılmalı.
-static SAMPLES: LazyLock<DashMap<String, VecDeque<u32>>> = LazyLock::new(DashMap::new);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Komut ya da düğme → Discord'un ilk cevabı (erteleme dahil) kabul etmesi.
+    FirstReply,
+    /// Komutun başından sonuna.
+    Command,
+    /// `/çal` içindeki adımlar.
+    Play,
+    /// Panel ve web isteği.
+    Web,
+}
+
+impl Kind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::FirstReply => "ilk",
+            Self::Command => "komut",
+            Self::Play => "cal",
+            Self::Web => "web",
+        }
+    }
+
+    /// En yavaş %5 için hedef (ms); `None` = hedef yok (ses bağlantısı, dış site bekleyen işler).
+    pub fn target(self, name: &str) -> Option<u32> {
+        match (self, name) {
+            (Self::FirstReply, _) => Some(SLOW_FIRST_REPLY_MS),
+            (Self::Web, _) => Some(100),
+            (Self::Play, STEP_SEARCH) => Some(500),
+            (Self::Play, STEP_FIRST_SOUND) => Some(1500),
+            _ => None,
+        }
+    }
+}
+
+pub const STEP_SEARCH: &str = "Şarkıyı bulma";
+pub const STEP_JOIN: &str = "Ses kanalına giriş";
+pub const STEP_AUDIO: &str = "Sesi hazırlama";
+pub const STEP_FIRST_SOUND: &str = "Komuttan ilk sese";
+
+type Counts = HashMap<(String, String), u32>;
+
+/// Henüz Redis'e yazılmamış sayaçlar: (Redis anahtarı, alan) → adet.
+static PENDING: LazyLock<Mutex<Counts>> = LazyLock::new(Mutex::default);
 
 /// Oyun, anket ve soygun komutları oyuncuları bekler (dakikalar sürer); süreleri hız ölçümüne girmez.
 pub fn is_interactive(command: &str) -> bool {
     command.starts_with("oyun ") || matches!(command, "ekonomi blackjack" | "ekonomi soy" | "eğlence anket")
 }
 
-/// Komut başlangıçları (etkileşim kimliği → an); ilk cevaba kadar geçen süre için.
-static STARTED: LazyLock<DashMap<u64, std::time::Instant>> = LazyLock::new(DashMap::new);
-/// Kullanıcının "yavaş" hissettiği eşik: bundan geç gelen ilk cevap loglanır.
-const SLOW_FIRST_REPLY_MS: u128 = 300;
+fn day_key(days_ago: i64) -> String {
+    format!("sure:{}", crate::analytics::today() - chrono::Duration::days(days_ago))
+}
+
+fn bucket(ms: u32) -> usize {
+    BOUNDS.partition_point(|bound| *bound < ms)
+}
+
+pub fn record(kind: Kind, name: &str, elapsed: Duration) {
+    let ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+    let field = format!("{}|{name}|{}", kind.key(), bucket(ms));
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner).entry((day_key(0), field)).or_default() += 1;
+}
+
+/// Cevap bekleyen komut ve düğmeler (etkileşim kimliği → ad, an).
+static STARTED: LazyLock<DashMap<u64, (String, Instant)>> = LazyLock::new(DashMap::new);
 
 /// Komut kontrolden geçmeden önce çağrılır (kontrolün süresi de ölçüme girer).
-pub fn start(id: u64) {
-    STARTED.insert(id, std::time::Instant::now());
+pub fn start(id: u64, name: String) {
+    // Cevapsız kalan düğmeler (ör. süresi geçmiş oyun) birikmesin.
+    if STARTED.len() > 1000 {
+        STARTED.retain(|_, (_, t)| t.elapsed().as_secs() < 900);
+    }
+    STARTED.insert(id, (name, Instant::now()));
 }
 
-/// Her cevaptan hemen önce çağrılır; komutun ilk cevabıysa süreyi loglar. Erteleme (`defer`) bu yoldan
-/// geçmediği için ertelenmiş komutlarda ölçüm yapılmaz.
-pub fn first_reply(id: u64, command: &str, deferred: bool) {
-    let Some((_, started)) = STARTED.remove(&id) else { return };
-    let ms = started.elapsed().as_millis();
-    if !deferred && ms >= SLOW_FIRST_REPLY_MS {
-        tracing::warn!(command, ms, "Yavaş ilk cevap");
+/// Düğme, menü ve form gönderimi.
+pub fn start_click(interaction: &serenity::Interaction) {
+    match interaction {
+        serenity::Interaction::Component(c) => start(c.id.get(), click_name("düğme", &c.data.custom_id)),
+        serenity::Interaction::Modal(m) => start(m.id.get(), click_name("form", &m.data.custom_id)),
+        _ => {}
     }
 }
 
-/// Komut bitince (cevapsız ya da ertelenmiş komutlar dahil) kaydı siler; sınırsız büyümesin.
+/// `music:skip` → "düğme music". Kimliğin başı sayı ya da rastgele ise (oyun düğmeleri) hepsi "diğer" sayılır.
+fn click_name(what: &str, custom_id: &str) -> String {
+    let prefix = custom_id.split_once(':').map_or("", |(prefix, _)| prefix);
+    let known = !prefix.is_empty() && prefix.len() <= 16 && prefix.bytes().all(|b| b.is_ascii_lowercase());
+    format!("{what} {}", if known { prefix } else { "diğer" })
+}
+
+/// Discord bir etkileşim cevabını kabul edince çağrılır (`serenity::http::INTERACTION_RESPONSE_HOOK`).
+pub fn first_reply(id: serenity::InteractionId) {
+    let Some((_, (name, started))) = STARTED.remove(&id.get()) else { return };
+    let elapsed = started.elapsed();
+    record(Kind::FirstReply, &name, elapsed);
+    if elapsed.as_millis() >= u128::from(SLOW_FIRST_REPLY_MS) {
+        tracing::warn!(command = name, ms = elapsed.as_millis(), "Yavaş ilk cevap");
+    }
+}
+
+/// Komut bitince cevapsız kalan kaydı siler.
 pub fn finish(id: u64) {
     STARTED.remove(&id);
-    if STARTED.len() > 1000 {
-        STARTED.retain(|_, t| t.elapsed().as_secs() < 900);
+}
+
+/// `/çal` ile hemen çalacak şarkının komut anı (sunucu kimliği → an).
+static PLAYING: LazyLock<DashMap<u64, Instant>> = LazyLock::new(DashMap::new);
+
+pub fn play_started(guild: serenity::GuildId, at: Instant) {
+    PLAYING.insert(guild.get(), at);
+}
+
+/// Şarkı hemen çalmıyor (sıraya girdi, engelli, hata).
+pub fn play_cancelled(guild: serenity::GuildId) {
+    PLAYING.remove(&guild.get());
+}
+
+/// Sunucuda bir şarkının sesi çalınabilir oldu.
+pub fn play_audible(guild: serenity::GuildId) {
+    if let Some((_, at)) = PLAYING.remove(&guild.get()) {
+        // Açılamayan şarkıdan kalan kayıt, sonra kendiliğinden çalan şarkıya yazılmasın.
+        if at.elapsed() < Duration::from_secs(60) {
+            record(Kind::Play, STEP_FIRST_SOUND, at.elapsed());
+        }
     }
 }
 
-pub fn record(command: &str, ms: u32) {
-    let mut samples = SAMPLES.entry(command.to_owned()).or_default();
-    if samples.len() == KEEP {
-        samples.pop_front();
+/// Biriken sayaçları Redis'e ekler; yazılamazsa sonraki tura kalır.
+pub async fn flush(redis: &ConnectionManager) -> redis::RedisResult<()> {
+    let batch = std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner));
+    if batch.is_empty() {
+        return Ok(());
     }
-    samples.push_back(ms);
+    let mut pipe = redis::pipe();
+    for ((key, field), count) in &batch {
+        pipe.hincr(key, field, *count).ignore();
+        pipe.expire(key, KEEP_DAYS * 86_400).ignore();
+    }
+    let result = pipe.query_async::<()>(&mut redis.clone()).await;
+    if result.is_err() {
+        let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        for (slot, count) in batch {
+            *pending.entry(slot).or_default() += count;
+        }
+    }
+    result
 }
 
+pub fn spawn_flusher(redis: ConnectionManager) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(FLUSH_EVERY).await;
+            crate::supervise::round("Süre ölçümü yazıcısı", Duration::from_secs(30), async {
+                if let Err(e) = flush(&redis).await {
+                    tracing::warn!(error = %e, "Süre ölçümleri yazılamadı, sonraki turda tekrar denenecek");
+                }
+            })
+            .await;
+        }
+    });
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Summary {
-    pub command: String,
-    pub count: usize,
-    pub p50: u32,
-    pub p95: u32,
-    pub max: u32,
+    pub name: String,
+    pub count: u32,
+    /// Ölçümün düştüğü aralığın üst sınırı (ms); `None` = son sınırdan uzun.
+    pub p50: Option<u32>,
+    pub p95: Option<u32>,
 }
 
-/// Sıralı dizide yüzdelik (en yakın sıra yöntemi).
-fn percentile(sorted: &[u32], pct: usize) -> u32 {
-    let rank = (sorted.len() * pct).div_ceil(100).max(1);
-    sorted.get(rank - 1).copied().unwrap_or(0)
+impl Summary {
+    pub fn over(&self, target: u32) -> bool {
+        self.p95.is_none_or(|ms| ms > target)
+    }
 }
 
-fn summarize(command: &str, samples: &VecDeque<u32>) -> Option<Summary> {
-    let mut sorted: Vec<u32> = samples.iter().copied().collect();
-    sorted.sort_unstable();
-    Some(Summary {
-        command: command.to_owned(),
-        count: sorted.len(),
-        p50: percentile(&sorted, 50),
-        p95: percentile(&sorted, 95),
-        max: *sorted.last()?,
-    })
+/// Yüzdeliğin (en yakın sıra) düştüğü aralığın üst sınırı.
+fn percentile(counts: &[u32; BOUNDS.len() + 1], pct: u64) -> Option<u32> {
+    let total: u64 = counts.iter().map(|c| u64::from(*c)).sum();
+    let rank = (total * pct).div_ceil(100).max(1);
+    let mut seen = 0;
+    let index = counts.iter().position(|c| {
+        seen += u64::from(*c);
+        seen >= rank
+    })?;
+    BOUNDS.get(index).copied()
 }
 
-/// Bütün komutlar, en yavaş %5 süresine göre (yavaştan hızlıya).
-pub fn summaries() -> Vec<Summary> {
-    let mut all: Vec<Summary> = SAMPLES.iter().filter_map(|e| summarize(e.key(), e.value())).collect();
-    all.sort_by(|a, b| b.p95.cmp(&a.p95).then_with(|| a.command.cmp(&b.command)));
-    all
+fn summarize<'a>(kind: Kind, fields: impl Iterator<Item = (&'a str, u32)>) -> Vec<Summary> {
+    let mut by_name: BTreeMap<&str, [u32; BOUNDS.len() + 1]> = BTreeMap::new();
+    for (field, count) in fields {
+        let Some((name, index)) = field.strip_prefix(kind.key()).and_then(|f| f.strip_prefix('|')).and_then(|f| f.rsplit_once('|')) else {
+            continue;
+        };
+        if let Some(slot) = index.parse::<usize>().ok().and_then(|i| by_name.entry(name).or_default().get_mut(i)) {
+            *slot += count;
+        }
+    }
+    let mut rows: Vec<Summary> = by_name
+        .into_iter()
+        .map(|(name, counts)| Summary {
+            name: name.to_owned(),
+            count: counts.iter().sum(),
+            p50: percentile(&counts, 50),
+            p95: percentile(&counts, 95),
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.p95.unwrap_or(u32::MAX)));
+    rows
+}
+
+/// Son 7 günün bütün sayaçları; `rows` ile türlere ayrılır.
+pub struct Week(Vec<(String, u32)>);
+
+impl Week {
+    pub async fn load(redis: &ConnectionManager) -> redis::RedisResult<Self> {
+        // Son dakikanın ölçümleri de görünsün.
+        flush(redis).await?;
+        let mut pipe = redis::pipe();
+        for day in 0..SHOWN_DAYS {
+            pipe.hgetall(day_key(day));
+        }
+        let days: Vec<HashMap<String, u32>> = pipe.query_async(&mut redis.clone()).await?;
+        Ok(Self(days.into_iter().flatten().collect()))
+    }
+
+    /// Ada göre özet, yavaştan hızlıya.
+    pub fn rows(&self, kind: Kind) -> Vec<Summary> {
+        summarize(kind, self.0.iter().map(|(field, count)| (field.as_str(), *count)))
+    }
 }
 
 #[cfg(test)]
@@ -91,26 +258,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percentiles_use_nearest_rank() -> Result<(), &'static str> {
-        let samples: VecDeque<u32> = (1..=100).collect();
-        let s = summarize("x", &samples).ok_or("örnek yok")?;
-        assert_eq!((s.count, s.p50, s.p95, s.max), (100, 50, 95, 100));
-        let one: VecDeque<u32> = [7].into_iter().collect();
-        let s = summarize("y", &one).ok_or("örnek yok")?;
-        assert_eq!((s.p50, s.p95, s.max), (7, 7, 7));
-        assert!(summarize("z", &VecDeque::new()).is_none());
-        Ok(())
+    fn buckets_include_their_upper_bound() {
+        assert_eq!(bucket(0), 0);
+        assert_eq!(BOUNDS.get(bucket(300)), Some(&300));
+        assert_eq!(BOUNDS.get(bucket(301)), Some(&400));
+        assert_eq!(BOUNDS.get(bucket(10_001)), None);
     }
 
     #[test]
-    fn keeps_only_recent_samples() -> Result<(), &'static str> {
-        for ms in 0..(KEEP as u32 + 10) {
-            record("test-tut", ms);
-        }
-        let samples = SAMPLES.get("test-tut").ok_or("kayıt yok")?;
-        assert_eq!(samples.len(), KEEP);
-        assert_eq!(samples.front().copied(), Some(10));
-        Ok(())
+    fn summary_merges_days_and_separates_kinds() {
+        let fast = format!("ilk|çal|{}", bucket(90));
+        let slow = format!("ilk|çal|{}", bucket(700));
+        let over = format!("ilk|düğme music|{}", BOUNDS.len());
+        let fields = [(fast.as_str(), 50), (fast.as_str(), 40), (slow.as_str(), 10), (over.as_str(), 1), ("komut|çal|3", 5), ("ilk|bozuk", 1)];
+        let rows = summarize(Kind::FirstReply, fields.into_iter());
+        assert_eq!(
+            rows,
+            [
+                Summary { name: "düğme music".to_owned(), count: 1, p50: None, p95: None },
+                Summary { name: "çal".to_owned(), count: 100, p50: Some(100), p95: Some(750) },
+            ]
+        );
+        assert!(rows.iter().all(|r| r.over(300)));
+        assert!(!Summary { name: String::new(), count: 1, p50: Some(300), p95: Some(300) }.over(300));
+    }
+
+    #[test]
+    fn click_names_stay_few() {
+        assert_eq!(click_name("düğme", "music:skip"), "düğme music");
+        assert_eq!(click_name("form", "ticket:form:3"), "form ticket");
+        assert_eq!(click_name("düğme", "1450123456789:a1"), "düğme diğer");
+        assert_eq!(click_name("düğme", "devam"), "düğme diğer");
     }
 
     #[test]
@@ -118,5 +296,23 @@ mod tests {
         assert!(is_interactive("oyun adam-asmaca"));
         assert!(is_interactive("ekonomi blackjack"));
         assert!(!is_interactive("ekonomi bakiye"));
+    }
+
+    /// Yazılan ölçüm Redis'ten geri okunur (bot yeniden başlasa da durur).
+    #[tokio::test]
+    #[ignore = "Redis gerekir"]
+    async fn live_timings_survive_in_redis() -> anyhow::Result<()> {
+        dotenvy::dotenv()?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let name = format!("deneme-{}", crate::rand_util::random_u64());
+        record(Kind::Command, &name, Duration::from_millis(120));
+        record(Kind::Command, &name, Duration::from_millis(120));
+        flush(&redis).await?;
+        assert!(PENDING.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        let row = Week::load(&redis).await?.rows(Kind::Command).into_iter().find(|r| r.name == name);
+        let mut conn = redis.clone();
+        let _: () = redis::cmd("HDEL").arg(day_key(0)).arg(format!("komut|{name}|{}", bucket(120))).query_async(&mut conn).await?;
+        assert_eq!(row.map(|r| (r.count, r.p50)), Some((2, Some(150))));
+        Ok(())
     }
 }

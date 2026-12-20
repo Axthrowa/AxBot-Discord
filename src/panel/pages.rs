@@ -514,6 +514,7 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
     if !state.panel.is_owner(session.user) {
         return forbidden();
     }
+    let timings = timings_tables(&state.redis).await;
     let url = state.panel.public_url.get().unwrap_or_else(|| "—".to_owned());
     let invite = crate::commands::invite_url(state.cache.current_user().id);
     let restart = if state.panel.restartable {
@@ -539,7 +540,7 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
          <tr><th>Üye olayları (intent)</th><td>{intent}</td></tr>\
          <tr><th>Discord ile giriş</th><td>{oauth}</td></tr>\
          <tr><th>Botu sunucuya ekle</th><td><a href=\"{invite}\" target=\"_blank\" rel=\"noopener\">Davet bağlantısı</a></td></tr></table>\
-         <h2>Komut süreleri</h2><div class=\"box\">{timings}</div>\
+         <h2>Süreler</h2><div class=\"box\">{timings}</div>\
          <h2>Bot durumu</h2><div class=\"box\">{presence}</div>\
          <h2>Yeniden başlat</h2><div class=\"box\">{restart}</div>\
          <h2>Güncelleme</h2><div class=\"box\">1. Bilgisayarında <code>Sunucu Güncellemesi Hazırla.cmd</code>'ye çift tıkla → \
@@ -558,34 +559,62 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
             escape(&auth::oauth_redirect_uri(&state))
         ),
         invite = escape(&invite),
-        timings = timings_table(),
     );
     Html(layout(&state, &session, Nav::System, None, Page { title: "Sistem", body }).await).into_response()
 }
 
-/// Bot açıldığından beri komut başına süreler (kullanıcının gördüğü süreye Discord gidiş-dönüşü eklenir).
-fn timings_table() -> String {
-    let rows = crate::timings::summaries();
-    if rows.is_empty() {
-        return "<p class=\"note\">Bot açıldığından beri komut kullanılmadı.</p>".to_owned();
-    }
-    let mut out = String::from("<table><tr><th>Komut</th><th>Kullanım</th><th>Tipik</th><th>En yavaş %5</th><th>En uzun</th></tr>");
-    for row in rows {
+/// Son 7 günün süreleri: ilk cevaplar, komutların tamamı, `/çal` adımları ve panel sayfaları.
+async fn timings_tables(redis: &redis::aio::ConnectionManager) -> String {
+    use crate::timings::Kind;
+    let week = match crate::timings::Week::load(redis).await {
+        Ok(week) => week,
+        Err(e) => {
+            tracing::warn!(error = %e, "Süre ölçümleri okunamadı");
+            return "<p class=\"note\">Süreler şu an okunamadı.</p>".to_owned();
+        }
+    };
+    let mut out = String::new();
+    for (kind, title) in [
+        (Kind::FirstReply, "İlk cevap (komut ve düğmeler)"),
+        (Kind::Play, "Şarkı çalma adımları"),
+        (Kind::Command, "Komutun tamamı"),
+        (Kind::Web, "Panel sayfaları"),
+    ] {
+        let rows = week.rows(kind);
+        if rows.is_empty() {
+            continue;
+        }
         let _ = write!(
             out,
-            "<tr><td><code>/{}</code></td><td>{}</td><td>{} ms</td><td>{} ms</td><td>{} ms</td></tr>",
-            escape(&row.command),
-            row.count,
-            row.p50,
-            row.p95,
-            row.max
+            "<h3>{title}</h3><div class=\"overflow-auto\"><table><tr><th>Ad</th><th>Kullanım</th><th>Tipik</th><th>En yavaş %5</th><th>Hedef</th></tr>"
         );
+        for row in rows {
+            let target = kind.target(&row.name);
+            let _ = write!(
+                out,
+                "<tr{}><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                if target.is_some_and(|t| row.over(t)) { " class=\"over\"" } else { "" },
+                escape(&row.name),
+                row.count,
+                upper_ms(row.p50),
+                upper_ms(row.p95),
+                target.map_or_else(|| "—".to_owned(), |t| format!("{t} ms")),
+            );
+        }
+        out.push_str("</table></div>");
+    }
+    if out.is_empty() {
+        return "<p class=\"note\">Son 7 günde ölçüm yok.</p>".to_owned();
     }
     out.push_str(
-        "</table><p class=\"note\">Bot açıldığından beri, komut başına son 500 kullanım. Hedef: tipik süre 300 ms altı. \
-         Oyunlar ve anketler oyuncu beklediği için sayılmaz.</p>",
+        "<p class=\"note\">Son 7 gün. Süreler üst sınırdır: ≤ 300 ms, ölçümün 250 ile 300 ms arasında olduğunu gösterir. \
+         Hedefi aşan satırlar kırmızıdır. Oyunlar ve anketler oyuncu beklediği için komutun tamamında sayılmaz.</p>",
     );
     out
+}
+
+fn upper_ms(bound: Option<u32>) -> String {
+    bound.map_or_else(|| "&gt; 10 sn".to_owned(), |ms| format!("≤ {ms} ms"))
 }
 
 pub async fn restart(State(state): State<WebState>, headers: HeaderMap, Form(form): Form<CsrfForm>) -> Response {

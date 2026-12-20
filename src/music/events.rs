@@ -17,6 +17,8 @@ use super::{extra, format_duration, Shared, TrackInfo};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrackNotice {
+    /// Sesi çalınabilir oldu (`/çal` ölçümü).
+    Audible,
     Started,
     Ended,
     Failed,
@@ -40,6 +42,11 @@ impl EventHandler for TrackNotifier {
         for (_, handle) in *tracks {
             let id = handle.uuid();
             match self.notice {
+                TrackNotice::Audible => {
+                    if let Some(guild) = music.tracks.get(&id).map(|t| t.guild_id) {
+                        crate::timings::play_audible(guild);
+                    }
+                }
                 TrackNotice::Started => {
                     // Duraklatıp devam edince de Play gelir; sadece ilk başlangıçta duyur.
                     if let Some((guild, video, title)) = music

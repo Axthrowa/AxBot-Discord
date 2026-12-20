@@ -2091,6 +2091,7 @@ impl Shared {
             this.tracks.insert(handle.uuid(), info);
             added.push(handle.uuid());
             for (event, notice) in [
+                (TrackEvent::Playable, TrackNotice::Audible),
                 (TrackEvent::Play, TrackNotice::Started),
                 (TrackEvent::End, TrackNotice::Ended),
                 (TrackEvent::Error, TrackNotice::Failed),

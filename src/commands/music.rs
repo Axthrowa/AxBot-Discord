@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use crate::data::Context;
 use crate::error::Error;
 use crate::music::{format_duration, TrackInfo, MAX_QUEUE};
+use crate::timings;
 
 const QUEUE_PAGE: usize = 10;
 
@@ -101,6 +102,7 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
     // Şarkı hızlı bulunursa (önbellek, öneri listesi) "bulundu" mesajı ilk cevap olur; ayrıca ertelenmez.
     let resolve = async {
         let resolved = super::quick_or_defer(ctx, music.resolve_with_cache(&query, ctx.author().id, guild_id)).await;
+        timings::record(timings::Kind::Play, timings::STEP_SEARCH, started.elapsed());
         let handle = match &resolved {
             Ok(Ok((_, info))) => ctx.say(format!("🎵 **{}** bulundu, hazırlanıyor…", info.title)).await.ok(),
             // Hata hemen söylenir; ses kanalı bağlantısı beklenmez (ilk cevap 3 sn'yi geçmesin).
@@ -112,7 +114,12 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         };
         (resolved, handle)
     };
-    let (join_res, (resolved_res, found)) = tokio::join!(music.ensure_connected(&http, guild_id, user_channel), resolve);
+    let join = async {
+        let joined = music.ensure_connected(&http, guild_id, user_channel).await;
+        timings::record(timings::Kind::Play, timings::STEP_JOIN, started.elapsed());
+        joined
+    };
+    let (join_res, (resolved_res, found)) = tokio::join!(join, resolve);
 
     if let Err(e) = join_res {
         tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılım başlatılamadı");
@@ -140,6 +147,8 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         }
     }
 
+    // Sıra boşsa şarkı hemen çalar: ilk sese kadar geçen süre ölçülür (`TrackNotice::Audible`).
+    timings::play_started(guild_id, started);
     let enqueued = match music
         .enqueue(
             Arc::clone(&ctx.serenity_context().http),
@@ -153,12 +162,16 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
     {
         Ok(enqueued) => enqueued,
         Err(e) => {
+            timings::play_cancelled(guild_id);
             tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
             ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.")
                 .await?;
             return Ok(());
         }
     };
+    if enqueued.position > 0 || enqueued.added == 0 {
+        timings::play_cancelled(guild_id);
+    }
     tracing::info!(
         guild = %guild_id,
         title = %info.title,
