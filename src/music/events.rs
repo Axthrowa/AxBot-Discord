@@ -65,8 +65,10 @@ impl EventHandler for TrackNotifier {
                         crate::listens::on_track_start(Weak::clone(&self.music), id, info);
                     }
                     let guild_id = music.tracks.get(&id).map(|t| t.guild_id);
-                    if let Some((guild, title)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone())) {
+                    if let Some((guild, title, artist)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone(), t.artist.clone())) {
                         Shared::show_status(&music, &self.http, guild, &title);
+                        // Duraklatıp devam edince de gelir; panel aynı şarkıyı iki kez yazmaz.
+                        crate::panel::publish(crate::panel::RealtimeEvent::TrackChange { guild_id: guild.get(), title, artist });
                     }
                     let notices = guild_id.is_some_and(|g| music.settings.get(&g).is_none_or(|s| s.track_notices));
                     if let Some(info) = info.filter(|_| notices) {

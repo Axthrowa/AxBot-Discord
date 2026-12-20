@@ -1065,3 +1065,50 @@
     });
   }
 })();
+
+// ---- Canlı bağlantı: oturum açık her sayfada tek WebSocket. Sunucu sayfasında olaylar "Canlı akış"a eklenir.
+(function () {
+  var badge = document.getElementById("ws-live-badge");
+  if (!badge) return; // giriş ve hata sayfalarında oturum yok
+  var en = document.documentElement.lang === "en";
+  var feed = document.getElementById("canli-akis");
+  var lastTrack = "";
+  function line(ev) {
+    var d = ev.data;
+    switch (ev.type) {
+      case "member_flow": return (d.joined ? "📥 " : "📤 ") + d.tag + (d.joined ? (en ? " joined" : " sunucuya katıldı") : (en ? " left" : " sunucudan ayrıldı"));
+      case "moderation": return d.action + " · " + d.target;
+      case "ticket": return "🎫 " + (en ? "Ticket #" : "Bilet #") + d.ticket_id + " " + (d.status === "open" ? (en ? "opened" : "açıldı") : (en ? "closed" : "kapandı"));
+      case "track_change":
+        if (d.title === lastTrack) return null; // duraklatıp devam etme
+        lastTrack = d.title;
+        return "🎵 " + d.title + (d.artist ? " · " + d.artist : "");
+      case "stream_status": return d.live ? "🔴 " + d.streamer + (en ? " is live" : " yayında") + (d.title ? ": " + d.title : "") : null;
+    }
+    return null;
+  }
+  function add(ev) {
+    if (!feed || !ev.data || ev.data.guild_id !== feed.getAttribute("data-guild")) return;
+    var text = line(ev);
+    if (!text) return;
+    var empty = feed.querySelector(".note");
+    if (empty) empty.remove();
+    var li = document.createElement("li");
+    var time = document.createElement("time");
+    time.textContent = new Date().toLocaleTimeString(en ? "en-GB" : "tr-TR", { hour: "2-digit", minute: "2-digit" });
+    li.append(time, " " + text);
+    feed.prepend(li);
+    while (feed.children.length > 30) feed.lastElementChild.remove();
+  }
+  function status(live) {
+    badge.textContent = live ? (en ? "● Live" : "● Canlı") : (en ? "○ Connecting" : "○ Bağlanıyor");
+    badge.style.color = live ? "var(--ok)" : "var(--warn)";
+  }
+  function connect() {
+    var ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/panel/ws");
+    ws.onopen = function () { status(true); };
+    ws.onmessage = function (e) { try { add(JSON.parse(e.data)); } catch (err) {} };
+    ws.onclose = function () { status(false); setTimeout(connect, 3000); };
+  }
+  connect();
+})();

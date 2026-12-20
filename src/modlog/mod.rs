@@ -92,6 +92,11 @@ impl ModLog {
     }
 
     pub async fn case(&self, http: &Http, db: &PgPool, guild_id: GuildId, log: CaseLog<'_>) {
+        crate::panel::publish(crate::panel::RealtimeEvent::Moderation {
+            guild_id: guild_id.get(),
+            action: log.action.title().to_owned(),
+            target: log.target.tag(),
+        });
         let event = match log.action {
             ModAction::Timeout | ModAction::Quarantine => "mod_mute",
             ModAction::Untimeout | ModAction::Unquarantine => "mod_unmute",
@@ -124,6 +129,11 @@ impl ModLog {
     }
 
     pub async fn automod(&self, http: &Http, db: &PgPool, guild_id: GuildId, log: AutoModLog<'_>) {
+        crate::panel::publish(crate::panel::RealtimeEvent::Moderation {
+            guild_id: guild_id.get(),
+            action: format!("🛡️ Auto-mod: {}", log.reason),
+            target: log.author.tag(),
+        });
         let embed = CreateEmbed::new()
             .title(if log.deleted { "🛡️ Auto-mod | Mesaj silindi" } else { "🛡️ Auto-mod | Kural ihlali" })
             .colour(serenity::Colour::DARK_GREY)

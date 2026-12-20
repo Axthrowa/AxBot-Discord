@@ -478,7 +478,20 @@ mod live_tests {
         let cache = Arc::new(Cache::new());
         let mut event: poise::serenity_prelude::GuildCreateEvent = serde_json::from_value(preview_guild(cache.current_user().id.get()))?;
         cache.update(&mut event);
-        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        // Canlı akış denensin diye 1 numaralı sunucuya birkaç saniyede bir örnek olay.
+        let event_bus = crate::panel::ws::event_bus();
+        tokio::spawn(async {
+            use crate::panel::RealtimeEvent as E;
+            for i in 0u64.. {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                crate::panel::publish(match i % 4 {
+                    0 => E::MemberFlow { guild_id: 1, joined: i % 8 == 0, tag: "deneme_uye".to_owned() },
+                    1 => E::TrackChange { guild_id: 1, title: format!("Şarkı {i}"), artist: Some("Sanatçı".to_owned()) },
+                    2 => E::Ticket { guild_id: 1, ticket_id: i, status: "open".to_owned() },
+                    _ => E::Moderation { guild_id: 1, action: "🔨 Yasaklama".to_owned(), target: "<b>kotu</b>".to_owned() },
+                });
+            }
+        });
         let state = WebState {
             http,
             cache,

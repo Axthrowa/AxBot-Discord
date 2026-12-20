@@ -457,6 +457,7 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
         "<p><a href=\"/panel\">← Sunucular</a></p>\
          <div class=\"ghead\">{icon}<div><h1>{name}</h1>\
          <div class=\"sub\" style=\"margin:0\">{members} üye · <a href=\"https://discord.com/channels/{id}\" target=\"_blank\" rel=\"noopener\">Discord'da aç</a></div></div></div>\
+         <h2>Canlı akış</h2><ul id=\"canli-akis\" class=\"feed\" data-guild=\"{id}\" aria-live=\"polite\"><li class=\"note\">Bu sayfa açıkken sunucuda olanlar burada görünür.</li></ul>\
          <h2 class=\"phead\">Modüller</h2><div class=\"ptools\">{tabs}\
          <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\"></div>\
          {plugins}<script src=\"{panel_js}\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
@@ -726,35 +727,6 @@ pub const SCRIPT: &str = r#"(() => {
   }
   onlyWarn.addEventListener('change', () => { box.textContent = ''; after = 0; tick(); });
   tick(); setInterval(tick, 2000);
-})();
-(() => {
-  if (!location.pathname.startsWith('/panel')) return;
-  let ws, timer;
-  function connect() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/panel/ws');
-    ws.onopen = () => {
-      const badge = document.getElementById('ws-live-badge');
-      if (badge) { badge.textContent = '● Canlı'; badge.style.color = '#57f287'; }
-    };
-    ws.onmessage = (e) => {
-      try {
-        const ev = JSON.parse(e.data);
-        if (window.onRealtimeEvent) window.onRealtimeEvent(ev);
-        if (ev.type === 'track_change' && ev.data) {
-          const trackEl = document.getElementById('now-track-title');
-          if (trackEl) trackEl.textContent = ev.data.title;
-        }
-      } catch (err) {}
-    };
-    ws.onclose = () => {
-      const badge = document.getElementById('ws-live-badge');
-      if (badge) { badge.textContent = '○ Bağlanıyor'; badge.style.color = '#faa81a'; }
-      clearTimeout(timer);
-      timer = setTimeout(connect, 3000);
-    };
-  }
-  connect();
 })();"#;
 
 #[cfg(test)]

@@ -56,7 +56,7 @@ use serde::Deserialize;
 use tracing::{debug, info};
 
 pub use auth::create_login;
-pub use ws::RealtimeEvent;
+pub use ws::{publish, RealtimeEvent};
 
 use crate::web::WebState;
 

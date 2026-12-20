@@ -389,7 +389,7 @@ async fn run() -> anyhow::Result<()> {
                 if let Some(saved) = presence::load(&redis).await {
                     ctx.set_presence(saved.activity_data(), saved.online_status());
                 }
-                let (event_bus, _) = tokio::sync::broadcast::channel(256);
+                let event_bus = crate::panel::ws::event_bus();
                 // Açılışta PgPool ve ağ yükünü dağıtmak için arka plan görevleri kademeli (staggered: 5-65 sn) başlar.
                 tokio::spawn({
                     let ctx = ctx.clone();

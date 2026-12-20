@@ -516,6 +516,11 @@ async fn open_inner(
         .await?;
 
     AWAITING_STAFF.insert(channel.id, (guild_id, user.id));
+    crate::panel::publish(crate::panel::RealtimeEvent::Ticket {
+        guild_id: guild_id.get(),
+        ticket_id: u64::try_from(number).unwrap_or_default(),
+        status: "open".to_owned(),
+    });
 
     let mut ping = user.id.mention().to_string();
     if let Some(role) = settings.support_role_id {
@@ -649,6 +654,11 @@ pub async fn finish_close(
     extras: &TicketExtras,
 ) {
     let Closing { number, opener, opened_unix, claimed_by, reason, topic } = closing;
+    crate::panel::publish(crate::panel::RealtimeEvent::Ticket {
+        guild_id: guild_id.get(),
+        ticket_id: u64::try_from(number).unwrap_or_default(),
+        status: "closed".to_owned(),
+    });
     let guild_name = ctx
         .cache
         .guild(guild_id)
