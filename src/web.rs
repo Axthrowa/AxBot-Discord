@@ -482,7 +482,7 @@ mod live_tests {
         let event_bus = crate::panel::ws::event_bus();
         tokio::spawn(async {
             use crate::panel::RealtimeEvent as E;
-            for i in 0u64.. {
+            for i in 0u64..u64::MAX {
                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 crate::panel::publish(match i % 4 {
                     0 => E::MemberFlow { guild_id: 1, joined: i % 8 == 0, tag: "deneme_uye".to_owned() },
