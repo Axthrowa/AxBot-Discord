@@ -206,6 +206,7 @@ async fn run() -> anyhow::Result<()> {
     leveling::spawn_flusher(db.clone(), redis.clone());
     analytics::spawn_flusher(db.clone(), redis.clone());
     timings::spawn_flusher(redis.clone());
+    supervise::spawn_stall_watch();
     // Kullanıcının beklediği süre: komut / düğme anından Discord'un ilk cevabı kabul etmesine kadar.
     let _ = serenity::http::INTERACTION_RESPONSE_HOOK.set(timings::first_reply);
     let automod = Arc::new(AutoMod::new()?);

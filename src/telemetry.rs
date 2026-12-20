@@ -14,8 +14,8 @@ const DEFAULT_FILTER: &str = "info,serenity=warn,sqlx=warn,songbird=warn";
 /// Dosya loglarında tutulacak gün sayısı.
 const MAX_LOG_FILES: usize = 7;
 
-/// Program bitene kadar yaşamalı; düşürülünce kuyruktaki loglar dosyaya yazılır.
-pub struct LogGuard(#[allow(dead_code)] Option<WorkerGuard>);
+/// Program bitene kadar yaşamalı; düşürülünce kuyruktaki loglar konsola ve dosyaya yazılır.
+pub struct LogGuard(#[allow(dead_code)] WorkerGuard, #[allow(dead_code)] Option<WorkerGuard>);
 
 /// `LOG_DIR` doluysa loglar ayrıca `LOG_DIR/bot.YYYY-MM-DD.log` dosyalarına yazılır.
 pub fn init() -> anyhow::Result<LogGuard> {
@@ -34,7 +34,10 @@ pub fn init() -> anyhow::Result<LogGuard> {
         Err(_) => filter,
     };
 
+    // Windows, pencerede metin seçiliyken konsola yazmayı bekletir; doğrudan yazılırsa bot donar.
+    let (console_writer, console_guard) = tracing_appender::non_blocking(std::io::stdout());
     let console = fmt::layer()
+        .with_writer(console_writer)
         .with_target(true)
         // Çıktı bir dosyaya/boruya yönlendirildiyse renk kodları yazılmasın.
         .with_ansi(std::io::stdout().is_terminal())
@@ -75,5 +78,5 @@ pub fn init() -> anyhow::Result<LogGuard> {
         .try_init()
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    Ok(LogGuard(guard))
+    Ok(LogGuard(console_guard, guard))
 }

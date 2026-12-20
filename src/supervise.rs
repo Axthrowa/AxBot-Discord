@@ -6,10 +6,10 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt as _;
-use tracing::error;
+use tracing::{error, warn};
 
 /// `fut`'u en fazla `limit` süre çalıştırır; panik ve zaman aşımı loglanır, dışarı taşmaz.
 pub async fn round<F: Future<Output = ()>>(task: &'static str, limit: Duration, fut: F) {
@@ -24,6 +24,31 @@ pub async fn round<F: Future<Output = ()>>(task: &'static str, limit: Duration, 
             error!(task, panic = %message, "Arka plan görevi bu turda çöktü; sonraki turda devam edecek");
         }
         Err(_) => error!(task, limit_secs = limit.as_secs(), "Arka plan görevi bu turda takıldı (zaman aşımı); sonraki turda devam edecek"),
+    }
+}
+
+/// Botun donduğu anları loglar ve nedenini ayırır: async görev de ayrı iş parçacığı da gecikirse bilgisayar
+/// (işlemci, disk, uyku) durmuştur; yalnız async görev gecikirse botun kendi iş parçacıkları tutulmuştur.
+pub fn spawn_stall_watch() {
+    const TICK: Duration = Duration::from_millis(250);
+    const STALL: Duration = Duration::from_millis(500);
+    tokio::spawn(async {
+        loop {
+            let started = Instant::now();
+            tokio::time::sleep(TICK).await;
+            report_stall("botun iş parçacıkları", started.elapsed().saturating_sub(TICK), STALL);
+        }
+    });
+    std::thread::spawn(|| loop {
+        let started = Instant::now();
+        std::thread::sleep(TICK);
+        report_stall("bilgisayar", started.elapsed().saturating_sub(TICK), STALL);
+    });
+}
+
+fn report_stall(source: &'static str, late: Duration, limit: Duration) {
+    if late >= limit {
+        warn!(source, ms = late.as_millis(), "Bot dondu");
     }
 }
 
