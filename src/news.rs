@@ -747,14 +747,20 @@ async fn fresh_items(news: &NewsContext, source: &Source, items: &[NewsItem]) ->
         .filter(|i| is_suitable(i))
         .cloned()
         .collect();
+    let known = seen.len();
     for item in items.iter().rev() {
         if !seen.contains(&item.id) {
             seen.push(item.id.clone());
         }
     }
-    let overflow = seen.len().saturating_sub(MAX_SEEN);
-    seen.drain(..overflow);
-    redis::cmd("SET").arg(&key).arg(serde_json::to_string(&seen)?).arg("EX").arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    // Liste 30 KB'ı bulur ve Redis her yazmayı diske ekler: yeni haber yoksa yalnız ömrü uzatılır.
+    if seen.len() == known && !first_read {
+        redis::cmd("EXPIRE").arg(&key).arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    } else {
+        let overflow = seen.len().saturating_sub(MAX_SEEN);
+        seen.drain(..overflow);
+        redis::cmd("SET").arg(&key).arg(serde_json::to_string(&seen)?).arg("EX").arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    }
     if first_read {
         return Ok(Vec::new());
     }

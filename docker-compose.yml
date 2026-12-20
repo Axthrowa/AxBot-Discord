@@ -107,7 +107,8 @@ services:
     <<: *defaults
     image: postgres:17-alpine
     # Küçük bot veritabanı: varsayılan bellek ayarları gereğinden büyük.
-    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=2MB -c effective_cache_size=256MB
+    # Kontrol noktası 30 dk'da bir ve WAL sıkıştırılmış: diske daha az yazılır (kayıtlar yine hemen diske iner).
+    command: postgres -c shared_buffers=64MB -c max_connections=20 -c work_mem=2MB -c effective_cache_size=256MB -c checkpoint_timeout=30min -c wal_compression=on
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER .env içinde tanımlı olmalı}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD .env içinde tanımlı olmalı}
@@ -118,9 +119,12 @@ services:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
+      # Seyrek denetim: her denetim kapsayıcıda süreç açar. Açılışta 2 sn'de bir bakılır ki bot beklemesin.
+      interval: 5m
       timeout: 3s
       retries: 10
+      start_period: 60s
+      start_interval: 2s
 
   redis:
     <<: *defaults
@@ -131,6 +135,12 @@ services:
       - ${REDIS_PASSWORD:?REDIS_PASSWORD .env içinde tanımlı olmalı}
       - --appendonly
       - "yes"
+      # SSD'ye az yazılsın: ayrıca anlık görüntü (dump.rdb) alınmaz, diske inme zamanını işletim sistemi seçer.
+      # Elektrik kesilirse son ~30 sn'nin Redis verisi (yazılmamış XP, ölçümler) gidebilir; para PostgreSQL'dedir.
+      - --appendfsync
+      - "no"
+      - --save
+      - ""
       # XP canlı verisi silinmesin diye noeviction: dolarsa yazmalar hata verir (bot loglar).
       - --maxmemory
       - 64mb
@@ -144,9 +154,12 @@ services:
       - redis_data:/data
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
-      interval: 5s
+      # Seyrek denetim: her denetim kapsayıcıda süreç açar. Açılışta 2 sn'de bir bakılır ki bot beklemesin.
+      interval: 5m
       timeout: 3s
       retries: 10
+      start_period: 60s
+      start_interval: 2s
 
   searxng:
     <<: *defaults
@@ -166,9 +179,11 @@ services:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
-      interval: 10s
+      interval: 5m
       timeout: 5s
       retries: 12
+      start_period: 120s
+      start_interval: 3s
 
   # İsteğe bağlı RSS köprüsü (RSSHub): /akış ekle X / Instagram / TikTok bunun üzerinden okunur.
   # Yalnızca .env'de COMPOSE_PROFILES=rsshub yazılıysa başlar. Bot exe olarak çalışıyorsa

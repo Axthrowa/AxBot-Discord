@@ -352,6 +352,19 @@ async fn try_ytdlp_ram_download(
     Ok(Bytes::from(buf))
 }
 
+/// YouTube'da önce denenen istemci: yt-dlp'nin varsayılanı imza için deno çalıştırıyor ve reklam süresi kadar (3-5 sn)
+/// bekliyor, bu ikisi de olmadan aynı sesi veriyor. Bazı videoları (ör. yaş sınırlı) açamaz; o zaman varsayılana dönülür.
+/// İstemci ayarla ya da bot engeli yüzünden zaten seçilmişse ona dokunulmaz.
+fn fast_client_args(user_args: &[String], target: &str) -> Option<Vec<String>> {
+    let youtube = target.contains("youtube.com/") || target.contains("youtu.be/");
+    if !youtube || user_args.iter().any(|a| a.contains("player_client=")) {
+        return None;
+    }
+    let mut args = user_args.to_vec();
+    args.extend(["--extractor-args".to_owned(), "youtube:player_client=visionos".to_owned()]);
+    Some(args)
+}
+
 /// Aynı anda aynı parçanın çift indirilmesini önleyen küme.
 static DOWNLOADING: LazyLock<DashSet<String>> = LazyLock::new(DashSet::new);
 
@@ -427,7 +440,14 @@ pub async fn download_to_ram_cache(
 
     // 2. Yol: yt-dlp stdout indirmesi
     debug!(target, "yt-dlp stdout ile RAM önbelleğe indirme başlatılıyor");
-    let bytes = try_ytdlp_ram_download(ytdlp, user_args, target).await?;
+    let quick = match fast_client_args(user_args, target) {
+        Some(args) => try_ytdlp_ram_download(ytdlp, &args, target).await.map_err(|e| debug!(target, error = %e, "Hızlı YouTube istemcisi olmadı, varsayılanla deneniyor")).ok(),
+        None => None,
+    };
+    let bytes = match quick {
+        Some(bytes) => bytes,
+        None => try_ytdlp_ram_download(ytdlp, user_args, target).await?,
+    };
     info!(target, bytes = bytes.len(), "Şarkı yt-dlp stdout ile RAM önbelleğine alındı");
     put_cached_audio(target, bytes.clone());
     Ok(bytes)
@@ -598,6 +618,17 @@ mod tests {
         let res_read3 = source.read(&mut buf4);
         assert_eq!(res_read3.ok(), Some(4));
         assert_eq!(&buf4, b"ghij");
+    }
+
+    #[test]
+    fn fast_client_only_for_youtube_without_a_chosen_client() {
+        let base = vec!["--js-runtimes".to_owned()];
+        let args = fast_client_args(&base, "https://www.youtube.com/watch?v=x").unwrap_or_default();
+        assert_eq!(args.first(), base.first());
+        assert!(args.iter().any(|a| a == "youtube:player_client=visionos"));
+        assert!(fast_client_args(&base, "https://soundcloud.com/a/b").is_none());
+        let chosen = vec!["--extractor-args".to_owned(), "youtube:player_client=mweb".to_owned()];
+        assert!(fast_client_args(&chosen, "https://youtu.be/x").is_none());
     }
 
     #[test]
