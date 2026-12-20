@@ -129,7 +129,8 @@ botu düzgünce kapatır (bekleyen XP kaydedilir).
 Gerekenler: [Rust](https://rustup.rs), Docker Desktop ve Visual Studio Build Tools (C++ ve CMake).
 Müzik için ayrıca `yt-dlp`, `deno` (YouTube koruması için) ve `ffmpeg` (SoundCloud, filtreler, efektler) PATH'te ya da proje içindeki
 `tools\` klasöründe olmalı: `winget install yt-dlp.yt-dlp DenoLand.Deno Gyan.FFmpeg`. yt-dlp'yi güncel tutun
-(`yt-dlp -U` veya `winget upgrade yt-dlp.yt-dlp`); YouTube değiştikçe eski sürümler çalışmaz.
+(`yt-dlp -U` veya `winget upgrade yt-dlp.yt-dlp`); YouTube değiştikçe eski sürümler çalışmaz. SSD'yi yormamak için `tools\` klasörüne
+yt-dlp'nin `yt-dlp_win.zip` paketini açın (`yt-dlp.exe` + `_internal\`): tek dosyalık `yt-dlp.exe` her şarkıda kendini diske ~29 MB açar.
 
 Servisleri elle yönetmek için:
 
