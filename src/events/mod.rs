@@ -24,7 +24,7 @@ pub async fn handle(
     if let serenity::FullEvent::InteractionCreate { interaction } = event {
         crate::timings::start_click(interaction);
     }
-    let result = handle_inner(ctx, event, framework, data).await;
+    let result = crate::supervise::watch_polls(event.snake_case_name(), handle_inner(ctx, event, framework, data)).await;
     let ms = started.elapsed().as_millis();
     if ms >= SLOW_EVENT_MS {
         warn!(event = event.snake_case_name(), ms, "Yavaş gateway olayı");

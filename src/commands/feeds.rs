@@ -175,15 +175,16 @@ async fn akis_haber_ozeti(ctx: Context<'_>, #[description = "Hangi kategori"] ka
     let category = news::category(kategori.key().unwrap_or("teknoloji")).ok_or_else(|| anyhow::anyhow!("kategori yok"))?;
 
     let cache_key = format!("{guild_id}:{}:{}", category.key, settings.target_language().unwrap_or(""));
-    if let Some(entry) = HABER_OZET_CACHE.get(&cache_key) {
-        let (ref embeds, ref note, at) = *entry;
+    // Kopyalanır: kilit mesaj gönderilirken tutulursa aynı tabloya gelen başka görev iş parçacığını durdurur.
+    let cached = HABER_OZET_CACHE.get(&cache_key).map(|entry| entry.clone());
+    if let Some((embeds, note, at)) = cached {
         if at.elapsed() < HABER_OZET_CACHE_TTL {
             let mut reply = poise::CreateReply::default().allowed_mentions(serenity::CreateAllowedMentions::new());
             if let Some(note) = note {
                 reply = reply.content(note);
             }
             for embed in embeds {
-                reply = reply.embed(embed.clone());
+                reply = reply.embed(embed);
             }
             ctx.send(reply).await?;
             return Ok(());

@@ -13,7 +13,7 @@ use tracing::{error, warn};
 
 /// `fut`'u en fazla `limit` süre çalıştırır; panik ve zaman aşımı loglanır, dışarı taşmaz.
 pub async fn round<F: Future<Output = ()>>(task: &'static str, limit: Duration, fut: F) {
-    match tokio::time::timeout(limit, AssertUnwindSafe(fut).catch_unwind()).await {
+    match tokio::time::timeout(limit, AssertUnwindSafe(watch_polls(task, fut)).catch_unwind()).await {
         Ok(Ok(())) => {}
         Ok(Err(panic)) => {
             let message = panic
@@ -25,6 +25,22 @@ pub async fn round<F: Future<Output = ()>>(task: &'static str, limit: Duration, 
         }
         Err(_) => error!(task, limit_secs = limit.as_secs(), "Arka plan görevi bu turda takıldı (zaman aşımı); sonraki turda devam edecek"),
     }
+}
+
+/// `fut` iş parçacığını beklemeden (await'siz) uzun tutarsa adıyla loglar: "Bot dondu" satırının sorumlusu budur.
+pub async fn watch_polls<F: Future>(task: &'static str, fut: F) -> F::Output {
+    const HELD: Duration = Duration::from_millis(250);
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        let started = Instant::now();
+        let out = fut.as_mut().poll(cx);
+        let held = started.elapsed();
+        if held >= HELD {
+            warn!(task, ms = held.as_millis(), "Görev iş parçacığını tuttu");
+        }
+        out
+    })
+    .await
 }
 
 /// Botun donduğu anları loglar ve nedenini ayırır: async görev de ayrı iş parçacığı da gecikirse bilgisayar
