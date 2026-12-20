@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -59,6 +60,7 @@ pub fn router(state: WebState) -> Router {
         // 6 bayta çıkar) için yeterli; daha büyük istekler reddedilir.
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn(compress_html))
         .layer(axum::middleware::from_fn(time_request))
         .with_state(state)
 }
@@ -80,6 +82,29 @@ async fn time_request(request: Request, next: Next) -> Response {
     response
 }
 
+/// HTML sayfaları sıkıştırılmış gider (durağan dosyalar zaten sıkıştırılmış durur, `panel::assets`).
+async fn compress_html(request: Request, next: Next) -> Response {
+    let accepted = crate::panel::assets::accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    let html = response.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+    // Küçük gövdede kazanç yok; HEAD cevabının gövdesi de boştur.
+    let large = response.body().size_hint().exact().is_some_and(|size| size > 1024);
+    if !(accepted && html && large) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(plain) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(gzip) = crate::panel::assets::gzip(&plain, flate2::Compression::fast()) else {
+        return Response::from_parts(parts, Body::from(plain));
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts.headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    Response::from_parts(parts, Body::from(gzip))
+}
+
 /// Tarayıcı güvenlik başlıkları: sayfa başka sitede çerçevelenemez, dış kaynak yüklenmez,
 /// bağlantıdaki gizli anahtar Referer ile sızmaz ve sayfa önbelleğe alınmaz.
 async fn security_headers(mut response: Response) -> Response {
@@ -87,7 +112,8 @@ async fn security_headers(mut response: Response) -> Response {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Kendi kuralını yazan cevaplar (durağan dosyalar, rozet resimleri) dışında hiçbir şey saklanmaz.
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         // Panel: kendi betiği, Discord avatarları ve kendi adresine istekler dışında hiçbir şey yüklenmez.
@@ -498,7 +524,8 @@ mod live_tests {
             "premium_tier": 0, "preferred_locale": "tr", "nsfw_level": 0, "premium_progress_bar_enabled": false,
             "joined_at": "2026-01-01T00:00:00Z", "large": false, "unavailable": false, "member_count": 42,
             "emojis": [], "stickers": [],
-            "members": [{ "user": { "id": bot_id.to_string(), "username": "AxBot", "discriminator": "0000", "avatar": null, "bot": true }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 }], "voice_states": [], "presences": [], "threads": [],
+            "members": [{ "user": { "id": bot_id.to_string(), "username": "AxBot", "discriminator": "0000", "avatar": null, "bot": true }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 },
+                { "user": { "id": "1", "username": "Önizleme", "discriminator": "0000", "avatar": null }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 }], "voice_states": [], "presences": [], "threads": [],
             "stage_instances": [], "guild_scheduled_events": [],
             "roles": [role(1, "@everyone", 0, 0, "0"), role(10, "Yönetici", 0xE5534B, 3, "8"), role(11, "Moderatör", 0x4C8DF6, 2, "0"), role(12, "Üye", 0x3FBF6F, 1, "0")],
             "channels": [

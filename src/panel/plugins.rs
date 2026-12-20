@@ -735,7 +735,8 @@ pub async fn page(
     };
     let body = format!(
         "<div class=\"mhead\"><span class=\"mico\">{icon}</span><div class=\"mtitle\"><h1>{name} {badge}</h1><p class=\"sub\">{about}</p></div>\
-         {switch_label}{switch}</div>{perms}{flash}{main}{meta}<script src=\"/panel/panel.js\"></script>",
+         {switch_label}{switch}</div>{perms}{flash}{main}{meta}<script src=\"{panel_js}\"></script>",
+        panel_js = super::assets::url("/panel/panel.js"),
         meta = picker_meta(&state, guild_id, session.lang == crate::i18n::Lang::En),
         icon = super::icons::icon(super::icons::module(plugin.slug)),
         name = escape(plugin.name),

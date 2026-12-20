@@ -10,6 +10,7 @@
 //!   port açmadan `https://….trycloudflare.com`); o da yoksa sadece bu bilgisayar (`http://127.0.0.1`).
 
 mod analytics;
+pub mod assets;
 mod auth;
 mod automation;
 mod botpage;
@@ -104,6 +105,8 @@ pub struct PanelInfo {
     pub members_intent: bool,
     /// (kullanıcı, sunucu) → (yönetebilir mi, ne zaman bakıldı); her sayfada Discord'a gitmemek için.
     perm_cache: DashMap<(UserId, GuildId), (bool, Instant)>,
+    /// Kullanıcı → (görünen ad, avatar adresi, ne zaman bakıldı); üst köşede her sayfada yazar.
+    names: DashMap<UserId, (String, String, Instant)>,
 }
 
 impl PanelInfo {
@@ -127,6 +130,7 @@ impl PanelInfo {
             ai,
             members_intent,
             perm_cache: DashMap::new(),
+            names: DashMap::new(),
         }
     }
 
@@ -156,6 +160,22 @@ pub async fn can_manage(state: &WebState, user: UserId, guild_id: GuildId) -> bo
     }
     state.panel.perm_cache.insert((user, guild_id), (allowed, Instant::now()));
     allowed
+}
+
+/// Giriş yapanın adı ve avatarı. Discord'a sormak sayfa başına 100 ms'den uzun sürüyor; cevap 10 dk saklanır.
+async fn name_and_avatar(state: &WebState, user: UserId) -> (String, String) {
+    const TTL: Duration = Duration::from_secs(600);
+    if let Some(entry) = state.panel.names.get(&user).filter(|e| e.2.elapsed() < TTL) {
+        return (entry.0.clone(), entry.1.clone());
+    }
+    match user.to_user((&state.cache, &*state.http)).await {
+        Ok(u) => {
+            let (name, avatar) = (u.global_name.clone().unwrap_or_else(|| u.name.clone()), u.face());
+            state.panel.names.insert(user, (name.clone(), avatar.clone(), Instant::now()));
+            (name, avatar)
+        }
+        Err(_) => ("Kullanıcı".to_owned(), String::new()),
+    }
 }
 
 async fn fetch_member(state: &WebState, user: UserId, guild_id: GuildId) -> Option<poise::serenity_prelude::Member> {
@@ -206,7 +226,7 @@ pub fn router() -> Router<WebState> {
         .route("/siralama/{guild}", get(levels::public_leaderboard))
         .route("/siralama/{guild}/afis.jpg", get(board_admin::banner))
         .route("/davet/{code}", get(board_admin::invite_page))
-        .route("/basarimlar/ara.js", get(achievements_page::script))
+        .route("/basarimlar/ara.js", get(assets::serve))
         .route("/basarimlar/{guild}", get(achievements_page::page))
         .route("/basarimlar/{guild}/{user}", get(achievements_page::member))
         .route("/basarimlar/{guild}/rozet/{file}", get(achievements_page::badge))
@@ -231,11 +251,12 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/ayarlar-disa-aktar", get(transfer::export))
         .route("/panel/sunucu/{guild}/otomasyon/test", post(automation::dry_run_handler))
         .route("/panel/sunucu/{guild}/yz/dene", post(botpage::test_chat_handler))
-        .route("/panel/panel.js", get(pages::script))
-        .route("/panel/theme.js", get(pages::theme_script))
-        .route("/panel/pico.css", get(pages::pico_css))
-        .route("/panel/shell.js", get(pages::shell_script))
-        .route("/panel/icons.svg", get(icons::sprite))
+        .route("/panel/panel.js", get(assets::serve))
+        .route("/panel/theme.js", get(assets::serve))
+        .route("/panel/pico.css", get(assets::serve))
+        .route("/panel/panel.css", get(assets::serve))
+        .route("/panel/shell.js", get(assets::serve))
+        .route("/panel/icons.svg", get(assets::serve))
         .route("/panel/gorunum", get(components::page))
         // Eski ve elle yazılabilecek adresler aynı sayfaya gider.
         .route("/panel/g%C3%B6r%C3%BCn%C3%BCm", get(components::page))

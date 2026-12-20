@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Form, Json};
 use poise::serenity_prelude::{GuildId, UserId};
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::auth::{self, CsrfForm, Session};
+use super::assets::url as asset;
 use super::can_manage;
 use crate::logbuffer;
 use crate::setup_report::{self, State as FeatureState, Target};
@@ -39,14 +40,16 @@ pub enum Nav {
     Look,
 }
 
-const CSS: &str = concat!(include_str!("tokens.css"), include_str!("panel.css"));
-
 fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
-         <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"/panel/pico.css\"><style>{CSS}</style><script src=\"/panel/theme.js\"></script><script src=\"/panel/shell.js\" defer></script></head><body>{body}</body></html>",
-        escape(title)
+         <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"{pico}\"><link rel=\"stylesheet\" href=\"{css}\"><script src=\"{theme}\"></script><script src=\"{shell}\" defer></script></head><body>{body}</body></html>",
+        escape(title),
+        pico = asset("/panel/pico.css"),
+        css = asset("/panel/panel.css"),
+        theme = asset("/panel/theme.js"),
+        shell = asset("/panel/shell.js"),
     )
 }
 
@@ -67,10 +70,7 @@ pub fn layout_bare(page: Page<'_>) -> String {
 }
 
 pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option<GuildNav<'_>>, page: Page<'_>) -> String {
-    let (name, avatar) = match state.http.get_user(session.user).await {
-        Ok(u) => (u.global_name.clone().unwrap_or_else(|| u.name.clone()), u.face()),
-        Err(_) => ("Kullanıcı".to_owned(), String::new()),
-    };
+    let (name, avatar) = super::name_and_avatar(state, session.user).await;
     let owner = state.panel.is_owner(session.user);
     let l = session.lang;
     let t_overview = crate::i18n::t(l, "panel.overview", &[]);
@@ -459,10 +459,11 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
          <div class=\"sub\" style=\"margin:0\">{members} üye · <a href=\"https://discord.com/channels/{id}\" target=\"_blank\" rel=\"noopener\">Discord'da aç</a></div></div></div>\
          <h2 class=\"phead\">Modüller</h2><div class=\"ptools\">{tabs}\
          <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\"></div>\
-         {plugins}<script src=\"/panel/panel.js\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
+         {plugins}<script src=\"{panel_js}\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
          <h2>Tüm özelliklerin durumu</h2><table><tr><th>Özellik</th><th>Durum</th><th>Discord'dan açmak / değiştirmek için</th></tr>{rows}</table>",
         icon = guild_icon(&report.guild_name, report.icon_url.as_deref()),
         tabs = super::plugins::category_tabs(),
+        panel_js = asset("/panel/panel.js"),
         name = escape(&report.guild_name),
         members = report.member_count,
         id = guild_id,
@@ -478,11 +479,13 @@ pub async fn logs(State(state): State<WebState>, headers: HeaderMap) -> Response
     if !state.panel.is_owner(session.user) {
         return forbidden();
     }
-    let body = "<h1>Loglar</h1><p class=\"sub\">Canlı: yeni satırlar 2 saniyede bir eklenir (bot açıldığından beri son 1000 satır).</p>\
+    let body = format!(
+        "<h1>Loglar</h1><p class=\"sub\">Canlı: yeni satırlar 2 saniyede bir eklenir (bot açıldığından beri son 1000 satır).</p>\
                 <div class=\"toolbar\"><label><input type=\"checkbox\" id=\"onlywarn\"> Sadece uyarı ve hatalar</label>\
                 <label><input type=\"checkbox\" id=\"follow\" checked> Otomatik kaydır</label></div>\
-                <pre id=\"log\"></pre><script src=\"/panel/panel.js\"></script>"
-        .to_owned();
+                <pre id=\"log\"></pre><script src=\"{}\"></script>",
+        asset("/panel/panel.js")
+    );
     Html(layout(&state, &session, Nav::Logs, None, Page { title: "Loglar", body }).await).into_response()
 }
 
@@ -643,7 +646,7 @@ pub async fn restart(State(state): State<WebState>, headers: HeaderMap, Form(for
     .into_response()
 }
 
-const SCRIPT: &str = r#"(() => {
+pub const SCRIPT: &str = r#"(() => {
   const filter = document.getElementById('pfilter');
   if (!filter) return;
   window.addEventListener('keydown', (e) => {
@@ -753,27 +756,6 @@ const SCRIPT: &str = r#"(() => {
   }
   connect();
 })();"#;
-
-pub async fn shell_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], concat!(include_str!("discord.js"), "\n", include_str!("shell.js"))).into_response()
-}
-
-/// Pico CSS (v2.0.6, MIT): panelin temel öğe stilleri. Renkleri `tokens.css` panel temalarına bağlar.
-pub async fn pico_css() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=86400")],
-        include_str!("pico.min.css"),
-    )
-        .into_response()
-}
-
-pub async fn theme_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("theme.js")).into_response()
-}
-
-pub async fn script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], SCRIPT).into_response()
-}
 
 #[cfg(test)]
 mod shell_tests {

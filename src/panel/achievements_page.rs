@@ -20,11 +20,6 @@ use crate::web::{escape, WebState};
 /// Sayfaların kendi biçimi (panelin ortak CSS'ine dokunmadan; panel sekmesi de kullanır).
 const STYLE: &str = concat!("<style>", include_str!("achievements.css"), "</style>");
 
-/// `GET /basarimlar/ara.js`
-pub async fn script() -> Response {
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=3600")], include_str!("achievements.js")).into_response()
-}
-
 #[derive(serde::Deserialize)]
 pub struct BadgeQuery {
     k: Option<usize>,
@@ -202,8 +197,9 @@ pub async fn server_view(state: &WebState, guild_id: GuildId, settings: &Achieve
     let cards: String = all.iter().enumerate().map(|(i, e)| server_card(guild_id, i, e, members)).collect();
     let _ = write!(
         body,
-        "<h2>Bütün başarımlar</h2>{}<div class=\"mx-grid\">{cards}</div><script src=\"/basarimlar/ara.js\" defer></script>",
-        tools(false)
+        "<h2>Bütün başarımlar</h2>{}<div class=\"mx-grid\">{cards}</div><script src=\"{}\" defer></script>",
+        tools(false),
+        super::assets::url("/basarimlar/ara.js")
     );
     if !latest.is_empty() {
         let _ = write!(body, "<h2>Son kazananlar</h2><ul>{latest}</ul>");
@@ -362,10 +358,11 @@ pub async fn member(State(state): State<WebState>, Path((guild, user)): Path<(u6
          <div class=\"mx-stat\"><b>{earned} / {tier_total}</b><small>Kazanılan kademe</small></div>\
          <div class=\"mx-stat\"><b>{completed} / {}</b><small>Tamamlanan başarım</small></div>\
          <div class=\"mx-stat\"><b>{}</b><small>Eksik kademe</small></div></div>\
-         {}<div class=\"mx-grid\">{cards}</div><script src=\"/basarimlar/ara.js\" defer></script>",
+         {}<div class=\"mx-grid\">{cards}</div><script src=\"{}\" defer></script>",
         all.len(),
         tier_total - earned.min(tier_total),
-        tools(true)
+        tools(true),
+        super::assets::url("/basarimlar/ara.js")
     );
     Html(layout_public(&format!("{who} · başarımlar"), &body)).into_response()
 }
