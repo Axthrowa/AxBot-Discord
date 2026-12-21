@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-21", "Müzik kumandası tamamlandı", "Müzik sayfasındaki \"Şu an çalan\" sekmesinden şarkı ekle, çubuğu sürükleyip sar, şarkıyı tekrarlat ve sırayı karıştır."),
     ("2026-12-21", "Önizlemeler anında", "Karşılama kartı, rütbe kartı, seviye atlama kartı ve başarım rozetleri kaydetmeden, sen değiştirdikçe yeniden çizilir; sekme değiştirince o sekmenin mesajı önizlenir."),
     ("2026-12-21", "Herkese açık durum sayfası", "Panel adresinin sonuna /durum yaz: botun çalışıp çalışmadığını ve son 7 günün cevap hızını giriş yapmadan herkes görür."),
     ("2026-12-21", "Panel telefona kurulabilir", "Paneli telefonda aç, tarayıcı menüsünden \"Ana ekrana ekle\"yi seç: panel kendi simgesiyle, tam ekran açılır."),

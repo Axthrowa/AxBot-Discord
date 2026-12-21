@@ -13,7 +13,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::auth::{self, Session};
-use super::can_manage;
+use super::{can_manage, translate};
+use crate::i18n::Lang;
 use crate::music::Music;
 use crate::web::WebState;
 
@@ -21,6 +22,10 @@ use crate::web::WebState;
 const QUEUE_SHOWN: usize = 50;
 /// Bot sıraya şarkı eklerken ses kilidi birkaç saniye tutulabilir; istek o kadar beklemez.
 const LOCK_LIMIT: Duration = Duration::from_secs(5);
+/// Şarkıyı bulmak ve bazı şarkıları sarmak yt-dlp'yi bekler.
+const SLOW_LIMIT: Duration = Duration::from_secs(25);
+const BUSY: &str = "Bot şu an meşgul; birkaç saniye sonra tekrar dene.";
+const GONE: &str = "Bu şarkı artık çalmıyor ya da sırada değil.";
 
 fn players(state: &WebState) -> impl Iterator<Item = &Music> {
     std::iter::once(&state.music).chain(state.music_helper.as_ref())
@@ -47,6 +52,7 @@ async fn view(state: &WebState, music: &Music, guild_id: GuildId) -> Option<Valu
         "konum": now.position.as_secs(),
         "hiz": now.speed,
         "durdu": now.paused,
+        "dongu": now.looping,
         "ses": (now.volume * 100.0).round() as u16,
         "sira": rows.take(QUEUE_SHOWN).collect::<Vec<_>>(),
         "toplam": tracks.len() - 1,
@@ -54,7 +60,8 @@ async fn view(state: &WebState, music: &Music, guild_id: GuildId) -> Option<Valu
 }
 
 /// Sunucudaki çalarlar; `no` düğmelerin hangi çalara gideceğini söyler (0 = ana bot, 1 = yardımcı bot).
-async fn status(state: &WebState, guild_id: GuildId) -> Response {
+/// `note`: yapılan işin sonucu (ör. eklenen şarkı).
+async fn status(state: &WebState, lang: Lang, guild_id: GuildId, note: Option<String>) -> Response {
     let read = async {
         let mut out = Vec::new();
         for (no, music) in players(state).enumerate() {
@@ -66,17 +73,17 @@ async fn status(state: &WebState, guild_id: GuildId) -> Response {
         out
     };
     match tokio::time::timeout(LOCK_LIMIT, read).await {
-        Ok(found) => Json(json!({ "calarlar": found })).into_response(),
-        Err(_) => problem(StatusCode::SERVICE_UNAVAILABLE, "Bot şu an meşgul; birkaç saniye sonra tekrar dene."),
+        Ok(found) => Json(json!({ "calarlar": found, "mesaj": note.map(|n| translate::line(lang, &n)) })).into_response(),
+        Err(_) => problem(lang, StatusCode::SERVICE_UNAVAILABLE, BUSY),
     }
 }
 
-fn problem(status: StatusCode, text: &str) -> Response {
-    (status, Json(json!({ "hata": text }))).into_response()
+fn problem(lang: Lang, status: StatusCode, text: &str) -> Response {
+    (status, Json(json!({ "hata": translate::line(lang, text) }))).into_response()
 }
 
 async fn allowed(state: &WebState, headers: &HeaderMap, guild: u64) -> Result<(Session, GuildId), Box<Response>> {
-    let refused = || Box::new(problem(StatusCode::FORBIDDEN, "Oturum doğrulanamadı; sayfayı yenileyip tekrar dene."));
+    let refused = || Box::new(problem(Lang::Tr, StatusCode::FORBIDDEN, "Oturum doğrulanamadı; sayfayı yenileyip tekrar dene."));
     let session = auth::session(state, headers).await.ok_or_else(refused)?;
     let guild_id = (guild != 0).then(|| GuildId::new(guild)).ok_or_else(refused)?;
     if !can_manage(state, session.user, guild_id).await {
@@ -88,7 +95,7 @@ async fn allowed(state: &WebState, headers: &HeaderMap, guild: u64) -> Result<(S
 /// `GET /panel/sunucu/{guild}/calan`
 pub async fn show(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>) -> Response {
     match allowed(&state, &headers, guild).await {
-        Ok((_, guild_id)) => status(&state, guild_id).await,
+        Ok((session, guild_id)) => status(&state, session.lang, guild_id, None).await,
         Err(response) => *response,
     }
 }
@@ -101,14 +108,14 @@ fn track_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
 #[derive(serde::Deserialize)]
 pub struct Order {
     no: usize,
-    /// Ekranda görünen şarkı: bu arada şarkı değiştiyse yanlış şarkı geçilmez.
-    #[serde(deserialize_with = "track_id")]
+    /// Ekranda görünen şarkı: bu arada şarkı değiştiyse yanlış şarkı geçilmez. `Ekle` için gerekmez (boş kimlik).
+    #[serde(default, deserialize_with = "track_id")]
     id: Uuid,
     #[serde(flatten)]
     action: Action,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "eylem", content = "deger", rename_all = "snake_case")]
 enum Action {
     Duraklat,
@@ -122,6 +129,14 @@ enum Action {
     Cal,
     /// `id` şarkısını sıradan çıkarır.
     Cikar,
+    /// Çalan şarkıyı tekrarlar / tekrarı kapatır.
+    Dongu(bool),
+    /// Sıradakileri karıştırır (çalan yerinde kalır).
+    Karistir,
+    /// Çalan şarkıyı verilen saniyeye sarar.
+    Sar(u64),
+    /// Şarkı adı ya da bağlantı.
+    Ekle(String),
 }
 
 /// `POST /panel/sunucu/{guild}/calan`: düğmeyi uygular ve yeni durumu döner.
@@ -131,54 +146,92 @@ pub async fn act(State(state): State<WebState>, headers: HeaderMap, Path(guild):
         Err(response) => return *response,
     };
     if headers.get("X-CSRF").and_then(|v| v.to_str().ok()) != Some(session.csrf.as_str()) {
-        return problem(StatusCode::FORBIDDEN, "Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.");
+        return problem(session.lang, StatusCode::FORBIDDEN, "Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.");
     }
     let Some(music) = players(&state).nth(order.no) else {
-        return problem(StatusCode::NOT_FOUND, "Şu an müzik çalmıyor.");
+        return problem(session.lang, StatusCode::NOT_FOUND, "Şu an müzik çalmıyor.");
     };
+    let mut note = None;
     if order.action == Action::Durdur {
         music.stop_and_leave(guild_id).await;
     } else {
-        match tokio::time::timeout(LOCK_LIMIT, apply(music, guild_id, &order)).await {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return problem(StatusCode::CONFLICT, "Bu şarkı artık çalmıyor ya da sırada değil."),
-            Ok(Err(e)) => {
-                warn!(guild = %guild_id, error = ?e, "Panel: müzik düğmesi uygulanamadı");
-                return problem(StatusCode::INTERNAL_SERVER_ERROR, "Uygulanamadı; biraz sonra tekrar dene.");
+        let limit = if matches!(order.action, Action::Sar(_) | Action::Ekle(_)) { SLOW_LIMIT } else { LOCK_LIMIT };
+        let run = async {
+            match &order.action {
+                Action::Ekle(query) => add(&state, music, guild_id, &session, query).await.map(Some),
+                Action::Sar(_) if !is_playing(music, guild_id, order.id).await => Err(GONE.to_owned()),
+                Action::Sar(second) => music.seek_to(&state.http, guild_id, Duration::from_secs(*second)).await.map(|()| None),
+                _ => match apply(music, guild_id, &order).await {
+                    Ok(true) => Ok(None),
+                    Ok(false) => Err(GONE.to_owned()),
+                    Err(e) => {
+                        warn!(guild = %guild_id, error = ?e, "Panel: müzik düğmesi uygulanamadı");
+                        Err("Uygulanamadı; biraz sonra tekrar dene.".to_owned())
+                    }
+                },
             }
-            Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "Bot şu an meşgul; birkaç saniye sonra tekrar dene."),
+        };
+        match tokio::time::timeout(limit, run).await {
+            Ok(Ok(done)) => note = done,
+            // Müzik metinleri Discord biçimindedir; panel düz yazı gösterir.
+            Ok(Err(reason)) => return problem(session.lang, StatusCode::CONFLICT, reason.replace(['*', '`'], "").trim_start_matches("❌ ")),
+            Err(_) => return problem(session.lang, StatusCode::SERVICE_UNAVAILABLE, BUSY),
         }
         // Discord'daki kart da hemen değişsin; panel bunun için beklemez.
         let (music, http) = (music.clone(), std::sync::Arc::clone(&state.http));
         tokio::spawn(async move { music.refresh_card_now(&http, guild_id).await });
     }
     info!(user = %session.user, guild = %guild_id, action = ?order.action, "Panelden müzik yönetildi");
-    status(&state, guild_id).await
+    status(&state, session.lang, guild_id, note).await
+}
+
+async fn is_playing(music: &Music, guild_id: GuildId, id: Uuid) -> bool {
+    match music.songbird().get(guild_id) {
+        Some(call) => call.lock().await.queue().current().is_some_and(|c| c.uuid() == id),
+        None => false,
+    }
+}
+
+/// Şarkıyı botun bulunduğu ses kanalına ekler; bot seste değilse paneldeki kişinin kanalına girer.
+async fn add(state: &WebState, music: &Music, guild_id: GuildId, session: &Session, query: &str) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() || query.chars().count() > 300 {
+        return Err("Şarkı adı ya da bağlantı yaz (en fazla 300 karakter).".to_owned());
+    }
+    let own = || state.cache.guild(guild_id).and_then(|g| g.voice_states.get(&session.user)?.channel_id);
+    let voice = music.channel_in(guild_id).await.or_else(own).ok_or("Önce Discord'da bir ses kanalına gir.")?;
+    let (title, position) = music.add_song(&state.http, guild_id, voice, None, session.user, query).await?;
+    Ok(if position == 0 { format!("Çalıyor: {title}") } else { format!("Sıraya eklendi (#{position}): {title}") })
 }
 
 /// `Ok(false)`: istenen şarkı artık orada değil.
 async fn apply(music: &Music, guild_id: GuildId, order: &Order) -> anyhow::Result<bool> {
-    match order.action {
+    match &order.action {
         Action::Cal => return Ok(music.jump_to(guild_id, order.id).await.is_some()),
         Action::Cikar => return Ok(music.remove_upcoming(guild_id, order.id).await.is_some()),
         Action::Ses(level) => {
-            music.apply_volume(guild_id, f32::from(level.min(150)) / 100.0).await;
+            music.apply_volume(guild_id, f32::from((*level).min(150)) / 100.0).await;
             return Ok(true);
         }
-        Action::Duraklat | Action::Devam | Action::Gec | Action::Durdur => {}
+        _ => {}
     }
     let Some(call) = music.songbird().get(guild_id) else {
         return Ok(false);
     };
     let handler = call.lock().await;
     let queue = handler.queue();
-    if queue.current().is_none_or(|c| c.uuid() != order.id) {
+    let Some(current) = queue.current().filter(|c| c.uuid() == order.id) else {
         return Ok(false);
-    }
+    };
     match order.action {
         Action::Duraklat => queue.pause()?,
         Action::Devam => queue.resume()?,
-        _ => queue.skip()?,
+        Action::Gec => queue.skip()?,
+        Action::Dongu(true) => current.enable_loop()?,
+        Action::Dongu(false) => current.disable_loop()?,
+        Action::Karistir => return Ok(crate::music::card::shuffle_upcoming(queue) > 0),
+        // Bunlar yukarıda ya da `act` içinde uygulanır.
+        Action::Durdur | Action::Ses(_) | Action::Cal | Action::Cikar | Action::Sar(_) | Action::Ekle(_) => return Ok(false),
     }
     Ok(true)
 }
@@ -206,7 +259,22 @@ mod tests {
         assert!(apply(&music, guild, &press(0, Action::Ses(400))).await?);
         assert_eq!(music.volume_of(guild), 1.5);
         assert_eq!(titles().await, ["bir", "iki", "dört"]);
+        // Karıştırınca çalan yerinde kalır, şarkı kaybolmaz; eski ekrandan gelen istek karıştırmaz.
+        assert!(!apply(&music, guild, &press(1, Action::Karistir)).await?);
+        assert!(apply(&music, guild, &press(0, Action::Karistir)).await?);
+        let mut mixed = titles().await;
+        assert_eq!(mixed.remove(0), "bir");
+        mixed.sort();
+        assert_eq!(mixed, ["dört", "iki"]);
+        assert!(is_playing(&music, guild, ids[0]).await && !is_playing(&music, guild, ids[1]).await);
         Ok(())
+    }
+
+    #[test]
+    fn answers_in_the_session_language() {
+        assert_eq!(translate::line(Lang::En, "Sıraya eklendi (#3): Tarkan - Şımarık"), "Added to the queue (#3): Tarkan - Şımarık");
+        assert_eq!(translate::line(Lang::En, GONE), "This song is no longer playing or in the queue.");
+        assert_eq!(translate::line(Lang::Tr, GONE), GONE);
     }
 
     #[test]
@@ -215,6 +283,11 @@ mod tests {
         let read = |rest: &str| serde_json::from_str::<Order>(&format!("{{\"no\":0,\"id\":\"{id}\",{rest}}}")).map(|o| o.action);
         assert_eq!(read("\"eylem\":\"gec\"")?, Action::Gec);
         assert_eq!(read("\"eylem\":\"ses\",\"deger\":80")?, Action::Ses(80));
+        assert_eq!(read("\"eylem\":\"dongu\",\"deger\":true")?, Action::Dongu(true));
+        assert_eq!(read("\"eylem\":\"sar\",\"deger\":95")?, Action::Sar(95));
+        // Müzik çalmıyorken eklemede şarkı kimliği yoktur.
+        let add: Order = serde_json::from_str("{\"no\":0,\"eylem\":\"ekle\",\"deger\":\"tarkan\"}")?;
+        assert_eq!((add.action, add.id), (Action::Ekle("tarkan".to_owned()), Uuid::nil()));
         assert!(read("\"eylem\":\"ses\"").is_err());
         assert!(read("\"eylem\":\"baska\"").is_err());
         Ok(())

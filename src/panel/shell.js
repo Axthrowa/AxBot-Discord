@@ -1306,16 +1306,36 @@
     var no = ++reading;
     return fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF": csrf }, body: JSON.stringify(body) } : {})
       .then(function (r) { return r.json(); })
-      .then(function (d) { if (d.hata) throw d.hata; if (lost) { lost = false; note(""); } if (no === reading) draw(d.calarlar); })
+      .then(function (d) { if (d.hata) throw d.hata; if (lost) { lost = false; note(""); } if (no === reading) draw(d.calarlar); if (d.mesaj) note(d.mesaj, true); return true; })
       .catch(function (e) { note(typeof e === "string" ? e : T("Bota ulaşılamadı.", "Could not reach the bot.")); lost = !body; soon(body ? 150 : 5000); });
   }
   function soon(ms) { clearTimeout(timer); timer = setTimeout(read, ms || 150); }
-  function note(text) { message.textContent = text ? "❌ " + text : ""; }
+  function note(text, ok) { message.textContent = text ? (ok ? "✅ " : "❌ ") + text : ""; message.classList.toggle("ok", !!ok); }
+  // Şarkı ekleme satırı. Alanın `name`i yok: ayar formuna karışmaz.
+  function adder(no) {
+    var row = el("div", "calar-dugme"), input = el("input"), busy = false;
+    input.type = "text"; input.maxLength = 300; input.placeholder = T("Şarkı adı ya da bağlantı", "Song name or link"); input.setAttribute("aria-label", T("Eklenecek şarkı", "Song to add"));
+    var add = button(T("Ekle", "Add"), T("Şarkı ekle", "Add song"), function () {
+      var text = input.value.trim();
+      if (!text || busy) return;
+      busy = add.disabled = true; note(""); add.textContent = T("Aranıyor…", "Searching…");
+      read({ no: no, eylem: "ekle", deger: text }).then(function (ok) {
+        busy = add.disabled = false; add.textContent = T("Ekle", "Add");
+        if (ok) input.value = "";
+      });
+    });
+    input.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); add.click(); } };
+    row.append(input, add);
+    return row;
+  }
   function box(no) {
     var b = { el: el("div", "calar") }, p;
     function send(action, id, value) { note(""); read({ no: no, id: id || p.calan.id, eylem: action, deger: value }); }
     b.name = el("b", "calar-ad"); b.info = el("span", "note");
-    b.bar = el("progress"); b.time = el("span", "note calar-sure");
+    b.bar = el("input"); b.bar.type = "range"; b.bar.step = 1; b.bar.setAttribute("aria-label", T("Şarkının neresinde", "Position in song"));
+    b.bar.oninput = function () { b.seeking = true; b.tick(); };
+    b.bar.onchange = function () { b.seeking = false; send("sar", null, Number(b.bar.value)); };
+    b.time = el("span", "note calar-sure");
     b.pause = button("⏸", "", function () { send(p.durdu ? "devam" : "duraklat"); });
     b.volume = el("input"); b.volume.type = "range"; b.volume.max = 150; b.volume.step = 5;
     b.volume.setAttribute("aria-label", T("Ses seviyesi", "Volume"));
@@ -1323,17 +1343,22 @@
     b.volume.oninput = function () { b.dragging = true; b.level.textContent = "%" + b.volume.value; };
     b.volume.onchange = function () { b.dragging = false; send("ses", null, Number(b.volume.value)); };
     b.list = el("ol", "calar-sira"); b.count = el("h4");
+    b.loop = button("🔁", T("Şarkıyı tekrarla", "Repeat song"), function () { send("dongu", null, !p.dongu); });
+    b.mix = button("🔀", T("Sırayı karıştır", "Shuffle queue"), function () { send("karistir"); });
     var stop = button("⏹", T("Durdur ve kanaldan ayrıl", "Stop and leave"), function () {
       if (confirm(T("Müzik durdurulsun ve sıra silinsin mi?", "Stop the music and clear the queue?"))) send("durdur");
     });
-    var row = el("div", "calar-dugme"), line = el("div", "calar-dugme");
-    row.append(b.pause, button("⏭", T("Geç", "Skip"), function () { send("gec"); }), stop, "🔊", b.volume, b.level);
+    var row = el("div", "calar-dugme"), line = el("div", "calar-dugme"), sound = el("div", "calar-dugme calar-ses");
+    sound.append("🔊", b.volume, b.level);
+    row.append(b.pause, button("⏭", T("Geç", "Skip"), function () { send("gec"); }), stop, b.loop, b.mix, sound);
     line.append(b.bar, b.time);
-    b.el.append(b.name, b.info, line, row, b.count, b.list);
+    b.el.append(b.name, b.info, line, row, adder(no), b.count, b.list);
     b.tick = function () {
       var pos = p.konum + (p.durdu ? 0 : (Date.now() - b.at) / 1000 * p.hiz), total = p.calan.sure;
       if (total) pos = Math.min(pos, total);
-      b.bar.hidden = !total; b.bar.max = total || 1; b.bar.value = pos;
+      b.bar.hidden = !total; b.bar.max = Math.max(1, (total || 1) - 1);
+      if (b.seeking) pos = Number(b.bar.value); else b.bar.value = pos;
+      b.bar.setAttribute("aria-valuetext", clock(pos));
       b.time.textContent = clock(pos) + (total ? " / " + clock(total) : "");
     };
     b.update = function (next) {
@@ -1343,6 +1368,7 @@
       b.pause.textContent = p.durdu ? "▶" : "⏸";
       b.pause.title = p.durdu ? T("Devam et", "Resume") : T("Duraklat", "Pause");
       b.pause.setAttribute("aria-label", b.pause.title);
+      b.loop.setAttribute("aria-pressed", String(p.dongu)); b.mix.disabled = p.toplam < 2;
       if (!b.dragging) { b.volume.value = p.ses; b.level.textContent = "%" + p.ses; }
       var key = JSON.stringify(p.sira);
       if (key !== b.key) {
@@ -1372,10 +1398,10 @@
     // Yerleşim yalnız çalar gelince/gidince yeniden kurulur (odak kaybolmasın).
     if (shown !== Object.keys(boxes).join()) {
       shown = Object.keys(boxes).join();
-      root.replaceChildren.apply(root, keep.map(function (k) { return k[1].el; }).concat(keep.length ? [] : [empty], [message]));
+      root.replaceChildren.apply(root, keep.map(function (k) { return k[1].el; }).concat(keep.length ? [] : [empty, starter], [message]));
     }
   }
-  var message = el("p", "calar-hata"), empty = el("p", "note", T("Şu an müzik çalmıyor. Bir ses kanalına girip Discord'da /çal yaz.", "No music is playing. Join a voice channel and use /çal in Discord."));
+  var message = el("p", "calar-hata"), empty = el("p", "note", T("Şu an müzik çalmıyor. Discord'da bir ses kanalına gir, sonra buradan şarkı ekle ya da /çal yaz.", "No music is playing. Join a voice channel in Discord, then add a song here or use /çal.")), starter = adder(0);
   message.setAttribute("role", "status");
   document.addEventListener("ax:canli", function (e) {
     var ev = e.detail;

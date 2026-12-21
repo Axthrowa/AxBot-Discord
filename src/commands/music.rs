@@ -130,21 +130,8 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         Err(_) => return Ok(()),
     };
 
-    let max_len = music.settings(guild_id).max_length_secs;
-    if max_len > 0 {
-        if let Some(d) = info.duration {
-            if d.as_secs() > u64::from(max_len) {
-                return private(
-                    ctx,
-                    &format!(
-                        "⏱️ Bu şarkı çok uzun ({}). Bu sunucuda en fazla {} saniyelik şarkılara izin veriliyor.",
-                        crate::music::format_duration(d),
-                        max_len
-                    ),
-                )
-                .await;
-            }
-        }
+    if let Some(problem) = music.too_long(&info) {
+        return private(ctx, &problem).await;
     }
 
     // Sıra boşsa şarkı hemen çalar: ilk sese kadar geçen süre ölçülür (`TrackNotice::Audible`).

@@ -137,6 +137,14 @@ fn translate_tag(tag: &str) -> String {
     .into_owned()
 }
 
+/// Sayfa dışında dönen tek satır (JSON cevabı) oturumun dilinde; sözlükte yoksa Türkçe kalır.
+pub fn line(lang: crate::i18n::Lang, text: &str) -> String {
+    match lang {
+        crate::i18n::Lang::En => lookup(text).unwrap_or_else(|| text.to_owned()),
+        crate::i18n::Lang::Tr => text.to_owned(),
+    }
+}
+
 /// Bütün sayfayı çevirir.
 pub fn page(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + html.len() / 8);

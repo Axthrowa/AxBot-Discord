@@ -1571,6 +1571,48 @@ impl Music {
         Ok(call)
     }
 
+    /// Şarkı sunucunun süre sınırını aşıyorsa üyeye gösterilecek açıklama.
+    pub fn too_long(&self, info: &TrackInfo) -> Option<String> {
+        let limit = self.settings(info.guild_id).max_length_secs;
+        let length = info.duration.filter(|d| limit > 0 && d.as_secs() > u64::from(limit))?;
+        Some(format!("⏱️ Bu şarkı çok uzun ({}). Bu sunucuda en fazla {limit} saniyelik şarkılara izin veriliyor.", format_duration(length)))
+    }
+
+    /// Kartın "Ekle" formu ve panel: tek şarkıyı bulup sıraya ekler. `Ok`: adı ve sırası (0 = hemen çalıyor),
+    /// `Err`: üyeye gösterilecek neden. `text_channel` yoksa kart eski kanalında, o da yoksa ses kanalının sohbetinde.
+    pub async fn add_song(
+        &self,
+        http: &Arc<Http>,
+        guild_id: GuildId,
+        voice_channel: ChannelId,
+        text_channel: Option<ChannelId>,
+        requester: UserId,
+        query: &str,
+    ) -> Result<(String, usize), String> {
+        if is_playlist_url(query) || extra::spotify_link(query).is_some() {
+            return Err("📜 Çalma listesi ve Spotify bağlantıları için Discord'da `/çal` komutunu kullan.".to_owned());
+        }
+        if let Some(call) = self.songbird.get(guild_id) {
+            if call.lock().await.queue().len() >= MAX_QUEUE {
+                return Err(format!("📜 Kuyruk dolu (en fazla {MAX_QUEUE} şarkı)."));
+            }
+        }
+        let (input, info) = self.resolve_with_cache(query, requester, guild_id).await?;
+        if let Some(problem) = self.too_long(&info) {
+            return Err(problem);
+        }
+        let title = info.title.clone();
+        let text_channel = text_channel.or_else(|| self.text_channels.get(&guild_id).map(|c| *c)).unwrap_or(voice_channel);
+        let done = self.enqueue(Arc::clone(http), guild_id, voice_channel, text_channel, input, info).await.map_err(|e| {
+            warn!(guild = %guild_id, error = ?e, "Şarkı eklenemedi");
+            "❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.".to_owned()
+        })?;
+        match done.blocked.into_iter().next() {
+            Some(reason) => Err(reason),
+            None => Ok((title, done.position)),
+        }
+    }
+
     /// Gerekirse ses kanalına katılır ve parçayı kuyruğa ekler.
     pub async fn enqueue(
         &self,
