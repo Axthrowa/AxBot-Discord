@@ -21,6 +21,9 @@ pub struct SavedTrack {
     /// Şarkının bağlantısı; yoksa başlıkla aranır.
     #[serde(default)]
     pub url: Option<String>,
+    /// Süre (sn): sunucunun süre sınırı şarkı sıraya girmeden uygulanır. Eski listelerde yoktur.
+    #[serde(default)]
+    pub secs: Option<u64>,
 }
 
 /// Liste adını temizler: baştaki / sondaki boşluklar atılır, küçük harfe çevrilir; boş ya da uzunsa `None`.
@@ -83,10 +86,10 @@ mod tests {
 
     #[test]
     fn tracks_round_trip_and_old_rows_load() -> anyhow::Result<()> {
-        let tracks = vec![SavedTrack { title: "Şarkı".to_owned(), url: Some("https://youtu.be/x".to_owned()) }, SavedTrack { title: "Aranacak".to_owned(), url: None }];
+        let tracks = vec![SavedTrack { title: "Şarkı".to_owned(), url: Some("https://youtu.be/x".to_owned()), secs: Some(200) }, SavedTrack { title: "Aranacak".to_owned(), url: None, secs: None }];
         assert_eq!(serde_json::from_str::<Vec<SavedTrack>>(&serde_json::to_string(&tracks)?)?, tracks);
         let old: Vec<SavedTrack> = serde_json::from_str(r#"[{"title":"Eski"}]"#)?;
-        assert_eq!(old.first().and_then(|t| t.url.clone()), None);
+        assert_eq!(old, [SavedTrack { title: "Eski".to_owned(), url: None, secs: None }]);
         Ok(())
     }
 }

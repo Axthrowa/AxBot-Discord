@@ -68,7 +68,11 @@ pub fn spawn(music: Music, who: &'static str, http: Arc<Http>, cache: Arc<Cache>
         let mut ticker = tokio::time::interval(EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                // Durdurulan müziğin kaydı hemen silinir: bot o anda kapanırsa açılışta yeniden başlamasın.
+                () = music.stopped.notified() => {}
+            }
             crate::supervise::round("müzik sırasını saklama", Duration::from_secs(60), save_round(&music, who, &redis, &mut known)).await;
         }
     });
@@ -231,7 +235,7 @@ fn items(music: &Music, guild: GuildId, songs: &[Song]) -> Vec<(Input, TrackInfo
             let (input, info) = match song.url.as_deref() {
                 Some(url) => {
                     let search = url.strip_prefix("ytsearch1:");
-                    let track = playlists::SavedTrack { title: search.unwrap_or(&song.title).to_owned(), url: search.is_none().then(|| url.to_owned()) };
+                    let track = playlists::SavedTrack { title: search.unwrap_or(&song.title).to_owned(), url: search.is_none().then(|| url.to_owned()), secs: song.secs };
                     music.saved_inputs(vec![track], requester, guild).pop()?
                 }
                 None => {

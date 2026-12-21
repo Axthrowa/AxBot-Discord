@@ -227,6 +227,8 @@ pub struct Shared {
     pub(crate) autoplayed: dashmap::DashSet<Uuid>,
     /// Otomatik çalmanın benzerini aradığı şarkı: üyenin son eklediği (zincir konudan kaymasın).
     seeds: DashMap<GuildId, String>,
+    /// Müzik durdurulup kanaldan çıkıldı (bkz. `resume.rs`).
+    stopped: tokio::sync::Notify,
 }
 
 /// Açık panel sayfalarına müziğin değiştiğini bildirir (bkz. `panel/player.rs`).
@@ -488,6 +490,7 @@ impl Music {
             forget_end: dashmap::DashSet::new(),
             autoplayed: dashmap::DashSet::new(),
             seeds: DashMap::new(),
+            stopped: tokio::sync::Notify::new(),
         }))
     }
 
@@ -526,6 +529,7 @@ impl Music {
             forget_end: dashmap::DashSet::new(),
             autoplayed: dashmap::DashSet::new(),
             seeds: DashMap::new(),
+            stopped: tokio::sync::Notify::new(),
         }))
     }
 
@@ -917,7 +921,8 @@ impl Music {
                     None => (format!("ytsearch1:{}", t.title), YoutubeDl::new_search_ytdl_like(self.ytdlp, self.http.clone(), t.title.clone())),
                 };
                 let input = prefetch::Prefetched::lazy(target, source.user_args(self.args()), self.args(), Some(self.http.clone()));
-                let info = TrackInfo { guild_id, title: t.title, url, duration: None, thumbnail: None, requester, announce: false, spotify_url: None, artist: None, filter: Default::default() };
+                let duration = t.secs.map(Duration::from_secs);
+                let info = TrackInfo { guild_id, title: t.title, url, duration, thumbnail: None, requester, announce: false, spotify_url: None, artist: None, filter: Default::default() };
                 (input, info)
             })
             .collect()
@@ -1772,6 +1777,7 @@ impl Music {
         }
         self.restore_bitrate_later(guild_id);
         self.tracks.retain(|_, t| t.guild_id != guild_id);
+        self.stopped.notify_one();
         announce_change(guild_id);
         let _ = cache::prune_cache();
     }
@@ -2084,6 +2090,7 @@ impl Shared {
 
     /// Süresi bilinmeyen çalan şarkının süresini yt-dlp'den öğrenir (çoğunlukla önbellekten) ve kartı yeniler:
     /// kalan süre ve atlama menüsü böylece listeden / otomatik çalmadan gelen şarkıda da görünür.
+    /// Üyenin eklediği şarkı süre sınırını aşıyorsa geçilir.
     pub(crate) async fn fill_duration(this: Arc<Self>, http: Arc<Http>, id: Uuid) {
         let Some((Some(url), guild_id)) = this.tracks.get(&id).map(|t| (t.url.clone(), t.guild_id)) else {
             return;
@@ -2098,9 +2105,38 @@ impl Shared {
             t.duration = Some(duration);
             true
         });
-        if filled {
-            this.refresh_card_now(&http, guild_id).await;
+        if !filled {
+            return;
         }
+        if let Some(reason) = Self::skip_too_long(&this, id, guild_id).await {
+            let channel = this.text_channels.get(&guild_id).map(|c| *c);
+            if let Some(channel) = channel {
+                let message = serenity::CreateMessage::new().content(reason).allowed_mentions(serenity::CreateAllowedMentions::new());
+                let _ = channel.send_message(&http, message).await;
+            }
+            return;
+        }
+        this.refresh_card_now(&http, guild_id).await;
+    }
+
+    /// Çalan şarkı süre sınırını aşıyorsa geçer ve nedenini döner.
+    async fn skip_too_long(this: &Arc<Self>, id: Uuid, guild_id: GuildId) -> Option<String> {
+        // Otomatik çalmanın seçtiği geçilmez: sınır çok kısaysa her seçilen geçilir, döngü hiç bitmez.
+        if this.autoplayed.contains(&id) {
+            return None;
+        }
+        let info = this.tracks.get(&id).map(|t| t.clone())?;
+        let reason = Music(Arc::clone(this)).too_long(&info)?;
+        let queue = this.songbird.get(guild_id)?.lock().await.queue().clone();
+        if queue.current()?.uuid() != id {
+            return None;
+        }
+        this.forget_end.insert(id);
+        if queue.skip().is_err() {
+            this.forget_end.remove(&id);
+            return None;
+        }
+        Some(reason)
     }
 
     /// Kartı hemen yeniden çizer (buton/ses değişikliğinden sonra).
@@ -2962,6 +2998,47 @@ mod live_tests {
         let done = music.enqueue_many(Arc::new(Http::new("")), guild_id, ChannelId::new(1), ChannelId::new(2), items).await?;
         assert_eq!((done.added, done.blocked.len()), (0, 2));
         assert!(done.blocked[0].contains("Biri - a") && done.blocked[0].contains("300 saniye"), "{}", done.blocked[0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_known_length_follows_the_limit() -> anyhow::Result<()> {
+        let guild_id = GuildId::new(5);
+        let music = Music::test_queue(guild_id, &["uzun", "sıradaki"]).await?;
+        let call = music.songbird.get(guild_id).ok_or_else(|| anyhow::anyhow!("çağrı yok"))?;
+        let ids: Vec<Uuid> = call.lock().await.queue().current_queue().iter().map(|t| t.uuid()).collect();
+        for id in &ids {
+            music.tracks.alter(id, |_, t| TrackInfo { duration: Some(Duration::from_secs(900)), ..t });
+        }
+        assert_eq!(Shared::skip_too_long(&music.0, ids[0], guild_id).await, None, "sınır yok");
+        music.settings.insert(guild_id, MusicSettings { max_length_secs: 300, ..Default::default() });
+        assert_eq!(Shared::skip_too_long(&music.0, ids[1], guild_id).await, None, "çalmayan şarkı");
+        music.autoplayed.insert(ids[0]);
+        assert_eq!(Shared::skip_too_long(&music.0, ids[0], guild_id).await, None, "otomatik çalma");
+        music.autoplayed.remove(&ids[0]);
+        let reason = Shared::skip_too_long(&music.0, ids[0], guild_id).await.unwrap_or_default();
+        assert!(reason.contains("uzun") && reason.contains("300 saniye"), "{reason}");
+        assert!(music.forget_end.contains(&ids[0]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saved_lists_carry_the_length() {
+        let music = Music::new(Songbird::serenity(), reqwest::Client::new());
+        let guild_id = GuildId::new(5);
+        music.settings.insert(guild_id, MusicSettings { max_length_secs: 300, ..Default::default() });
+        let song = |secs| playlists::SavedTrack { title: "a".to_owned(), url: None, secs };
+        let items = music.saved_inputs(vec![song(Some(300)), song(None), song(Some(301))], UserId::new(1), guild_id);
+        let refused: Vec<bool> = items.iter().map(|(_, info)| music.refused(info).is_some()).collect();
+        assert_eq!(refused, [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn stopping_wakes_the_saver() -> anyhow::Result<()> {
+        let guild_id = GuildId::new(5);
+        let music = Music::test_queue(guild_id, &["a"]).await?;
+        music.stop_and_leave(guild_id).await;
+        tokio::time::timeout(Duration::from_secs(1), music.stopped.notified()).await?;
         Ok(())
     }
 

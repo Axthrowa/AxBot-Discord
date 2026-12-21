@@ -1217,7 +1217,7 @@ async fn m_liste_kaydet(ctx: Context<'_>, #[description = "Listenin adı"] #[max
     };
     let handles = call.lock().await.queue().current_queue();
     let music = player(ctx, guild_id).await;
-    let tracks: Vec<SavedTrack> = handles.iter().filter_map(|h| music.track_info(h.uuid())).take(playlists::MAX_TRACKS).map(|i| SavedTrack { title: i.title, url: i.url }).collect();
+    let tracks: Vec<SavedTrack> = handles.iter().filter_map(|h| music.track_info(h.uuid())).take(playlists::MAX_TRACKS).map(|i| SavedTrack { title: i.title, url: i.url, secs: i.duration.map(|d| d.as_secs()) }).collect();
     if tracks.is_empty() {
         return private(ctx, "Kaydedilecek bir sıra yok; önce `/çal` ile şarkı ekle.").await;
     }
