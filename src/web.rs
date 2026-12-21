@@ -225,8 +225,11 @@ async fn submit_form(State(state): State<WebState>, Path(token): Path<String>, F
 }
 
 async fn file(state: &WebState, guild_id: poise::serenity_prelude::GuildId, user_id: poise::serenity_prelude::UserId, why: &str, plea: &str) -> anyhow::Result<Filed> {
-    let user = state.http.get_user(user_id).await?;
     let channel = appeals::appeal_channel(&state.db, guild_id).await?;
+    if channel.is_none() {
+        return Ok(Filed::Closed);
+    }
+    let user = state.http.get_user(user_id).await?;
     appeals::file_appeal(&state.http, &state.db, guild_id, channel, &user, why, plea).await
 }
 

@@ -219,8 +219,14 @@ pub async fn file_appeal(
         return Ok(Filed::Blocked(problem));
     }
     // Hâlâ yasaklı mı? (Yasak kalkmışsa itiraza gerek yok.)
-    if http.get_ban(guild_id, user.id).await.ok().flatten().is_none() {
-        return Ok(Filed::NotBanned);
+    match http.get_ban(guild_id, user.id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(Filed::NotBanned),
+        // Discord'a sorulamadı: "yasaklı değilsin" demek yanlış olur, bağlantı da boşa harcanırdı.
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "İtiraz için yasak durumu okunamadı");
+            return Ok(Filed::Failed);
+        }
     }
 
     let content = format!("Neden yasaklandı: {why}\nNeden kaldırılmalı: {plea}");
