@@ -212,6 +212,20 @@ impl PrebufferedPipeReader {
     }
 }
 
+impl PrebufferedPipeReader {
+    /// İlk ses baytını bekler; süreçler hiç ses vermeden kapandıysa hata döner. Engelleyici.
+    fn wait_first(&self) -> Result<(), AudioStreamError> {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        while state.data.is_empty() && !state.finished {
+            state = self.inner.1.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.data.is_empty() {
+            return Err(AudioStreamError::Fail("yt-dlp ses vermeden kapandı".into()));
+        }
+        Ok(())
+    }
+}
+
 impl Read for PrebufferedPipeReader {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         let Ok(mut state) = self.inner.0.lock() else {
@@ -270,11 +284,14 @@ impl Drop for PrebufferedPipeReader {
 }
 
 pub fn pcm_stream_prebuffered(children: Vec<Child>) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-    let reader = PrebufferedPipeReader::new(children)?;
+    Ok(pcm_stream(PrebufferedPipeReader::new(children)?))
+}
+
+fn pcm_stream(reader: PrebufferedPipeReader) -> AudioStream<Box<dyn MediaSource>> {
     let pcm = ReadOnlySource::new(reader);
-    Ok(AudioStream {
+    AudioStream {
         input: Box::new(RawAdapter::new(pcm, TARGET_SAMPLE_RATE, TARGET_CHANNELS)) as Box<dyn MediaSource>,
-    })
+    }
 }
 
 /// RAM seek için ffmpeg argümanlarını üretir: `-i pipe:0`'dan SONRA `-ss <seek_str>` yer alır.
@@ -425,7 +442,10 @@ pub fn open_ytdlp_pipeline(
         }
     };
 
-    pcm_stream_prebuffered(vec![ytdl_child, ff_child])
+    // yt-dlp engellenince boru boş kapanır; boş akış "şarkı bitti" sayılıp sessizce sıradakine geçiliyordu.
+    let reader = PrebufferedPipeReader::new(vec![ytdl_child, ff_child])?;
+    reader.wait_first()?;
+    Ok(pcm_stream(reader))
 }
 
 fn spawn(args: &[&str], stdin: Stdio) -> Result<std::process::Child, AudioStreamError> {
@@ -611,6 +631,18 @@ mod tests {
         wav.extend((samples * 2).to_le_bytes());
         wav.resize(wav.len() + (samples * 2) as usize, 0);
         wav
+    }
+
+    #[test]
+    fn a_pipe_that_closes_without_audio_is_an_error() {
+        let run = |args: &[&str]| Command::new("cmd").args(args).stdout(Stdio::piped()).spawn();
+        if !cfg!(windows) {
+            return;
+        }
+        let empty = run(&["/c", "exit 1"]).map_err(|e| e.to_string()).and_then(|c| PrebufferedPipeReader::new(vec![c]).map_err(|e| e.to_string()));
+        assert!(empty.is_ok_and(|r| r.wait_first().is_err()));
+        let full = run(&["/c", "echo ses"]).map_err(|e| e.to_string()).and_then(|c| PrebufferedPipeReader::new(vec![c]).map_err(|e| e.to_string()));
+        assert!(full.is_ok_and(|r| r.wait_first().is_ok()));
     }
 
     struct Bytes(Vec<u8>, bool);

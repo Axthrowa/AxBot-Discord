@@ -45,6 +45,7 @@ impl EventHandler for TrackNotifier {
                 TrackNotice::Audible => {
                     if let Some(guild) = music.tracks.get(&id).map(|t| t.guild_id) {
                         crate::timings::play_audible(guild);
+                        music.failures.remove(&guild);
                     }
                 }
                 TrackNotice::Started => {
@@ -124,7 +125,15 @@ impl EventHandler for TrackNotifier {
                         super::announce_change(info.guild_id);
                         let err_detail = handle.get_info().await.map(|st| format!("{:?}", st.playing)).unwrap_or_default();
                         warn!(title = %info.title, error = %err_detail, "Parça çalınamadı");
-                        let text = format!("⚠️ **{}** çalınamadı, sıradakine geçiliyor.", info.title);
+                        let failures = {
+                            let mut n = music.failures.entry(info.guild_id).or_insert(0);
+                            *n += 1;
+                            *n
+                        };
+                        let mut text = format!("⚠️ **{}** çalınamadı, sıradakine geçiliyor.", info.title);
+                        if failures == super::MAX_FAILURES && music.settings.get(&info.guild_id).is_some_and(|s| s.autoplay) {
+                            text.push_str("\nÜst üste 3 şarkı çalınamadı: otomatik çalma, bir şarkı çalana kadar yeni şarkı eklemeyecek.");
+                        }
                         self.send(&music, info.guild_id, CreateMessage::new().content(text)).await;
                     }
                 }

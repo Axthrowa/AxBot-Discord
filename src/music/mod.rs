@@ -179,6 +179,8 @@ pub struct Shared {
     card_tasks: dashmap::DashSet<GuildId>,
     /// Otomatik çalma sorgusu çalışan sunucular (çift istek/çakışma engeli).
     pub(crate) autoplay_tasks: Arc<dashmap::DashSet<GuildId>>,
+    /// Üst üste çalınamayan şarkı sayısı; ses gelince silinir. Sınırda otomatik çalma yeni şarkı eklemez.
+    pub(crate) failures: DashMap<GuildId, u32>,
     /// Ses kanalında dinleyici kalmadığında geçen süreyi takip eder.
     pub(crate) empty_channels: Arc<DashMap<GuildId, std::time::Instant>>,
     /// Çözümlenmiş kapak görselleri (adres → görsel; bulunamadıysa `None`).
@@ -369,10 +371,10 @@ fn server_ytdlp_args() -> Vec<String> {
     if let Some(url) = var("YTDLP_POT_URL") {
         args.extend(["--extractor-args".to_owned(), format!("youtubepot-bgutilhttp:base_url={url}")]);
     }
-    // Sunucunun IPv6 adresi engellenmemişse YouTube'a IPv6 ile gidilir (kapsayıcıda IPv6 açık olmalı).
-    if var("YTDLP_FORCE_IPV6").is_some_and(|v| v == "1") {
-        args.push("--force-ipv6".to_owned());
-    }
+    // YouTube ev bağlantılarının IPv6 adresini de "bot" sayabiliyor (2026-12-21); yt-dlp ikisinden birini kendi seçtiği
+    // için IPv4 sabitlenir. Sunucunun IPv4'ü engelliyse `YTDLP_FORCE_IPV6=1` (kapsayıcıda IPv6 açık olmalı).
+    let ipv6 = var("YTDLP_FORCE_IPV6").is_some_and(|v| v == "1");
+    args.push(if ipv6 { "--force-ipv6" } else { "--force-ipv4" }.to_owned());
     // Dosya konmadıysa sessizce geçilir (çerez isteğe bağlı).
     if let Some(path) = var("YTDLP_COOKIES").filter(|p| Path::new(p).is_file()) {
         let copy = std::env::temp_dir().join("axbot-yt-cookies.txt");
@@ -428,6 +430,7 @@ impl Music {
             card_bumps: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
+            failures: DashMap::new(),
             empty_channels: Arc::new(DashMap::new()),
             covers: DashMap::new(),
             names: DashMap::new(),
@@ -465,6 +468,7 @@ impl Music {
             card_bumps: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
+            failures: DashMap::new(),
             empty_channels: Arc::new(DashMap::new()),
             covers: DashMap::new(),
             names: DashMap::new(),
@@ -1634,6 +1638,7 @@ impl Music {
     pub async fn stop_and_leave(&self, guild_id: GuildId) {
         self.session_started.remove(&guild_id);
         self.autoplay_tasks.remove(&guild_id);
+        self.failures.remove(&guild_id);
         self.empty_channels.remove(&guild_id);
         self.card_tasks.remove(&guild_id);
         self.position_offsets.remove(&guild_id);
@@ -2169,6 +2174,9 @@ impl Shared {
     /// geçiş beklemesiz olur. `ahead` değilse şarkı bittikten sonra kuyruk boşsa ekler (yedek yol).
     async fn autoplay_after(this: Arc<Self>, http: Arc<Http>, finished: TrackInfo, ahead: bool) {
         let guild_id = finished.guild_id;
+        if this.failures.get(&guild_id).is_some_and(|n| *n >= MAX_FAILURES) {
+            return;
+        }
         // Bitişten hemen sonra sıradaki şarkı başlamış olabilir; kısa bekleyip bakılır. Bekleme kilitten
         // ÖNCE: yoksa yeni başlayan şarkının önceden eklemesi kilide takılıp atlanıyordu.
         if !ahead {
@@ -2242,6 +2250,9 @@ impl Shared {
         info!(guild = %guild_id, "Otomatik çalma: benzer şarkı eklendi");
     }
 }
+
+/// Otomatik çalma bu kadar şarkı üst üste çalınamayınca durur (YouTube engelinde sonsuza kadar şarkı değiştiriyordu).
+pub(crate) const MAX_FAILURES: u32 = 3;
 
 /// Canlı kart görevinin turlar arası durumu.
 #[derive(Default)]
