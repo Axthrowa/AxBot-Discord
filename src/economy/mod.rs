@@ -991,6 +991,14 @@ mod live_tests {
         assert_eq!(owned(&db, guild, b, tea_id).await?, 1);
         assert_eq!(take_items(&db, guild, b, tea_id, 1).await?, Some(0));
         assert_eq!(owned(&db, guild, b, tea_id).await?, 0);
+        // Son adet de hediye edilir ve üretimde harcanır.
+        assert!(gift(&db, guild, a, b, tea_id).await?);
+        assert_eq!((owned(&db, guild, a, tea_id).await?, owned(&db, guild, b, tea_id).await?), (0, 1));
+        add_item(&db, guild, &NewItem { name: "Demlik", price: 1, ..NewItem::default() }).await?;
+        let pot = find_item(&db, guild, "demlik").await?.ok_or_else(|| anyhow::anyhow!("ürün yok"))?.id;
+        items::set_recipe(&db, guild, pot, &[(tea_id, 1)]).await?;
+        assert!(matches!(items::craft(&db, guild, b, pot).await?, items::Craft::Done));
+        assert_eq!((owned(&db, guild, b, tea_id).await?, owned(&db, guild, b, pot).await?), (0, 1));
 
         let top = leaderboard(&db, guild, 10).await?;
         assert_eq!(top.first().map(|(u, _)| *u), Some(a));
