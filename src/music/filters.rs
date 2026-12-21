@@ -54,7 +54,7 @@ impl Filter {
         }
     }
 
-    fn code(self) -> u8 {
+    pub(super) fn code(self) -> u8 {
         match self {
             Self::Off => 0,
             Self::Bass => 1,
@@ -64,7 +64,7 @@ impl Filter {
         }
     }
 
-    fn from_code(code: u8) -> Self {
+    pub(super) fn from_code(code: u8) -> Self {
         match code {
             1 => Self::Bass,
             2 => Self::Nightcore,

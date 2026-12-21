@@ -231,6 +231,7 @@ async fn run() -> anyhow::Result<()> {
     let helper_token = config.music_helper_token.clone();
     let helper_songbird = helper_token.as_ref().map(|_| songbird::Songbird::serenity_from_config(recording::voice_config()));
     let music_helper = helper_songbird.as_ref().map(|sb| music.helper(Arc::clone(sb)));
+    let (resume_main, resume_helper) = (music.clone(), music_helper.clone());
     music.load_settings(&db).await?;
     match music.ytdlp_version().await {
         Some(version) => info!(yt_dlp = %version, "Müzik etkin"),
@@ -650,6 +651,8 @@ async fn run() -> anyhow::Result<()> {
         .framework(framework)
         .await
         .context("Discord istemcisi oluşturulamadı")?;
+    // Yeniden başlamadan önce çalan müzik, kanalda hâlâ dinleyen varsa kaldığı yerden sürer.
+    music::resume::spawn(resume_main, "ana", Arc::clone(&client.http), Arc::clone(&client.cache), Arc::clone(&client.cache));
 
     // Ctrl+C (SIGINT) veya `docker stop` (SIGTERM) gelince shard'ları kapat; ardından aşağıda
     // bekleyen XP yazılır ve veritabanı havuzu kapatılır.
@@ -669,6 +672,9 @@ async fn run() -> anyhow::Result<()> {
             .register_songbird_with(songbird)
             .await
             .context("Yardımcı müzik botu oluşturulamadı")?;
+        if let Some(music) = resume_helper {
+            music::resume::spawn(music, "yardimci", Arc::clone(&helper.http), Arc::clone(&helper.cache), Arc::clone(&client.cache));
+        }
         tokio::spawn(async move {
             if let Err(e) = helper.start().await {
                 error!(error = %e, "Yardımcı müzik botunun bağlantısı kapandı");

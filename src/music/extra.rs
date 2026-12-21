@@ -29,6 +29,15 @@ pub struct Station {
     pub url: &'static str,
 }
 
+impl Station {
+    /// Sıradaki "📻 Metro FM" adından yayın.
+    pub fn by_title(title: &str) -> Option<Self> {
+        use RadioChoice as R;
+        let name = title.strip_prefix("📻 ")?;
+        [R::SuperFm, R::MetroFm, R::JoyFm, R::JoyTurk, R::JoyJazz, R::Virgin, R::Lofi].into_iter().map(R::station).find(|s| s.name == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum RadioChoice {
     #[name = "Süper FM"]

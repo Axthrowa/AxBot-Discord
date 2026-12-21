@@ -48,6 +48,7 @@ use crate::db::snowflake;
 use crate::guild_config::to_id;
 
 mod bitrate;
+pub mod resume;
 pub use self::bitrate::restore_leftovers;
 mod status;
 
@@ -154,6 +155,23 @@ pub struct TrackInfo {
     pub artist: Option<String>,
     /// Çalmaya başlarken uygulanan filtre (konum ve kalan süre hızına göre hesaplanır).
     pub filter: filters::Applied,
+}
+
+impl TrackInfo {
+    fn radio(station: &extra::Station, requester: UserId, guild_id: GuildId) -> Self {
+        Self {
+            guild_id,
+            title: format!("📻 {}", station.name),
+            url: None,
+            duration: None,
+            thumbnail: None,
+            requester,
+            announce: false,
+            spotify_url: None,
+            artist: None,
+            filter: Default::default(),
+        }
+    }
 }
 
 pub struct Shared {
@@ -840,21 +858,13 @@ impl Music {
             call.lock().await.queue().stop();
             self.tracks.retain(|_, t| t.guild_id != guild_id);
         }
-        let input: Input = songbird::input::HttpRequest::new(self.http.clone(), station.url.to_owned()).into();
-        let info = TrackInfo {
-            guild_id,
-            title: format!("📻 {}", station.name),
-            url: None,
-            duration: None,
-            thumbnail: None,
-            requester,
-            announce: false,
-            spotify_url: None,
-            artist: None,
-            filter: Default::default(),
-        };
-        self.enqueue_many(http, guild_id, voice_channel, text_channel, vec![(input, info)]).await?;
+        let item = (self.radio_input(station), TrackInfo::radio(station, requester, guild_id));
+        self.enqueue_many(http, guild_id, voice_channel, text_channel, vec![item]).await?;
         Ok(())
+    }
+
+    fn radio_input(&self, station: &extra::Station) -> Input {
+        songbird::input::HttpRequest::new(self.http.clone(), station.url.to_owned()).into()
     }
 
     /// Spotify şarkı/liste/albümünü YouTube araması olarak sıraya hazırlar (sırası gelince aranır).
@@ -1765,7 +1775,7 @@ impl Music {
             return;
         };
         let bot_channel = call.lock().await.current_channel().map(|c| ChannelId::new(c.0.get()));
-        let humans_left = bot_channel.map_or(0, |channel| humans_in(ctx, guild_id, channel));
+        let humans_left = bot_channel.map_or(0, |channel| humans_in(&ctx.cache, guild_id, channel));
 
         if humans_left > 0 {
             self.empty_channels.remove(&guild_id);
@@ -1808,7 +1818,7 @@ impl Music {
                 music.empty_channels.remove(&guild_id);
                 return;
             }
-            if channel.is_some_and(|c| humans_in(&ctx, guild_id, c) > 0) {
+            if channel.is_some_and(|c| humans_in(&ctx.cache, guild_id, c) > 0) {
                 music.empty_channels.remove(&guild_id);
                 return;
             }
@@ -1837,9 +1847,9 @@ pub fn use_helper(main_at: Option<ChannelId>, helper_at: Option<ChannelId>, user
 
 /// Kanaldaki bot olmayan üye sayısı. Önbellekteki ses durumlarında `member` her zaman dolu
 /// gelmediği için bot kontrolü üye önbelleğinden de yapılır.
-fn humans_in(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId) -> usize {
-    let bot_id = ctx.cache.current_user().id;
-    ctx.cache.guild(guild_id).map_or(1, |guild| {
+fn humans_in(cache: &serenity::Cache, guild_id: GuildId, channel: ChannelId) -> usize {
+    let bot_id = cache.current_user().id;
+    cache.guild(guild_id).map_or(1, |guild| {
         guild
             .voice_states
             .values()
