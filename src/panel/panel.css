@@ -192,6 +192,8 @@ textarea { max-width: 100%; resize: vertical; } input[type=number] { max-width: 
 [type=checkbox]:not([role=switch]) { border-radius: 5px; }
 [role=switch]:checked { --pico-switch-color: #fff; }
 .check + .field, .check + .sect { margin-top: 12px; }
+.fielderr, .field small.fielderr { display: block; margin: 4px 0 8px; color: var(--err); font-size: 0.8rem; font-weight: 600; }
+[aria-errormessage] { border-color: var(--err) !important; }
 .checks {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 3px 12px;
   max-height: 240px; overflow-y: auto; background: var(--field); border: 1px solid var(--line);

@@ -418,7 +418,7 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
             c.profile.merge(profile);
             c
         } else {
-            let Some(prompt) = new_prompt.or_else(|| (profile != Profile::default()).then(String::new)) else { return Err("bos") };
+            let Some(prompt) = new_prompt.or_else(|| (profile != Profile::default()).then(String::new)) else { return Err(input.at("new_prompt", "bos")) };
             if settings.characters.len() >= characters::MAX_CHARACTERS {
                 return Err("limit");
             }
@@ -432,7 +432,7 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
         };
         character.full = character.full_prompt();
     } else if new_prompt.is_some() {
-        return Err("bos");
+        return Err(input.at("new_name", "bos"));
     }
 
     // Kanal karakterleri: yalnızca seçili sohbet kanalları için; anahtar var olan bir karakteri göstermeli.
@@ -553,7 +553,7 @@ pub async fn profile_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
         return Ok(());
     }
     presence::apply_profile(&state.http, guild_id, &old, &new).await.map_err(|e| match e {
-        ProfileError::Image => "adres",
+        ProfileError::Image => input.at("", "adres"),
         ProfileError::Discord => "discord",
     })?;
     state.settings.set(&state.db, guild_id, new).await.map_err(&failed)

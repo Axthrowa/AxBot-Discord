@@ -708,7 +708,7 @@ mod tests {
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_punishment(&Input { form: &form, options: &options }).map(|r| r.map(|r| (r.warn_count, r.punishment, r.duration, r.window)))
+            parse_punishment(&Input::new(&form, &options)).map(|r| r.map(|r| (r.warn_count, r.punishment, r.duration, r.window)))
         };
         assert_eq!(parse(&[("punish_count", "")]), Ok(None));
         // Süresiz susturma 1 saat olur; atmada süre yok sayılır.

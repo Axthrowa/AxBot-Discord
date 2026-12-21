@@ -439,8 +439,8 @@ pub async fn stream_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
             if youtube::count(&state.db, guild_id).await.map_err(&failed)? >= youtube::MAX_PER_GUILD {
                 return Err("limit");
             }
-            let yt_channel_id = youtube::resolve_channel(&state.http_client, source).await.map_err(|_| "kaynak")?;
-            let feed = youtube::fetch_feed(&state.http_client, &yt_channel_id).await.map_err(|_| "kaynak")?;
+            let yt_channel_id = youtube::resolve_channel(&state.http_client, source).await.map_err(|_| input.at("sub_source", "kaynak"))?;
+            let feed = youtube::fetch_feed(&state.http_client, &yt_channel_id).await.map_err(|_| input.at("sub_source", "kaynak"))?;
             let sub = youtube::Subscription { yt_channel_id, name: feed.channel_name.chars().take(100).collect(), channel_id, role_id };
             youtube::add(&state.db, guild_id, &sub, feed.videos.first().map(|v| v.id.as_str())).await.map_err(&failed)
         }
@@ -451,10 +451,10 @@ pub async fn stream_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
             if streams::count(&state.db, guild_id).await.map_err(&failed)? >= streams::MAX_SUBSCRIPTIONS_PER_GUILD {
                 return Err("limit");
             }
-            let login = streams::normalize_login(source).ok_or("kaynak")?;
+            let login = streams::normalize_login(source).ok_or_else(|| input.at("sub_source", "kaynak"))?;
             match state.streams.resolve(platform, &login).await {
                 Ok(Some(_)) => {}
-                _ => return Err("kaynak"),
+                _ => return Err(input.at("sub_source", "kaynak")),
             }
             streams::upsert(&state.db, guild_id, &streams::Subscription { platform, login, channel_id, role_id }).await.map_err(&failed)
         }
@@ -515,7 +515,7 @@ pub async fn reply_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let addition = if raw_trigger_given {
         let response = input.text("reply_text")?.ok_or("bos")?;
         if trigger.is_empty() || trigger.chars().count() > 100 {
-            return Err("metin");
+            return Err(input.at("reply_trigger", "metin"));
         }
         let mode = MODES.iter().find(|(mode, _)| mode.db() == input.raw("reply_mode")).map(|(mode, _)| *mode).ok_or("hata")?;
         Some((response, mode))

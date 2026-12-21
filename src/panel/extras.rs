@@ -204,7 +204,7 @@ fn parse_menu(input: &Input<'_>) -> Result<Option<Menu>, &'static str> {
         pairs.push(Pair { emoji, role: role.get(), label });
     }
     if pairs.is_empty() {
-        return Err("bos");
+        return Err(input.at("pair_role_0", "bos"));
     }
     Ok(Some(Menu {
         message_id: 0,
@@ -329,7 +329,7 @@ fn parse_command(input: &Input<'_>) -> Result<Option<Command>, &'static str> {
     if raw_name.is_empty() {
         // Cevap ya da regex yazılıp ad unutulduysa sessizce kaydetmemek yerine uyarılır.
         let filled = !input.raw("cmd_response").is_empty() || !input.raw("cmd_pattern").is_empty();
-        return if filled { Err("ad_bos") } else { Ok(None) };
+        return if filled { Err(input.at("cmd_name", "ad_bos")) } else { Ok(None) };
     }
     let name = crate::tags::normalize_name(raw_name.trim_start_matches(crate::tags::PREFIX)).map_err(|_| "ad")?;
     let response = short(input, "cmd_response", customcmd::MAX_RESPONSE)?.ok_or("bos")?;
@@ -442,7 +442,7 @@ fn parse_timer(input: &Input<'_>, id: u32, now: i64) -> Result<Option<Timer>, &'
         _ => return Err("hata"),
     };
     if !(recurring::MIN_INTERVAL_MINS..=recurring::MAX_INTERVAL_MINS).contains(&interval_mins) {
-        return Err("sayi");
+        return Err(input.at("timer_every", "sayi"));
     }
     let times: Vec<String> = input.raw("timer_times").split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
     if times.len() > recurring::MAX_TIMES || times.iter().any(|t| recurring::parse_time(t).is_none()) {
@@ -671,7 +671,7 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
                 .map_err(send_failed)?;
             *saved = content;
         }
-        (Some(_), None) => return Err("bos"),
+        (Some(_), None) => return Err(input.at("embed_title", "bos")),
         (None, Some(mut content)) => {
             let Some(channel) = channel else {
                 return Err("kanal");
@@ -746,7 +746,7 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     let (channel, role) = (input.channel("channel")?, input.role("role")?);
     let anniversary_channel = input.channel("anniversary_channel")?;
     if input.checked("anniversary") && anniversary_channel.is_none() {
-        return Err("bos");
+        return Err(input.at("anniversary_channel", "bos"));
     }
     let previous = state.settings.get::<BirthdaySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let settings = BirthdaySettings {
@@ -1044,8 +1044,8 @@ pub async fn feed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
         let role = input.id("feed_role", &input.options.all_roles, "rol")?;
         let message = short(input, "feed_message", feeds::MAX_MESSAGE_LEN)?;
         // Biçim hataları ağa çıkmadan yakalanır.
-        feeds::resolve_source(kind, source).map_err(|e| if e == feeds::BRIDGE_MISSING { "kopru" } else { "adres" })?;
-        Some(feeds::prepare(kind, source, channel.get(), role, message, 0).await.map_err(|_| "akis")?)
+        feeds::resolve_source(kind, source).map_err(|e| if e == feeds::BRIDGE_MISSING { "kopru" } else { input.at("feed_source", "adres") })?;
+        Some(feeds::prepare(kind, source, channel.get(), role, message, 0).await.map_err(|_| input.at("feed_source", "akis"))?)
     };
 
     let current = state.settings.get::<FeedSettings>(&state.db, guild_id).await.map_err(&failed)?;
@@ -1334,7 +1334,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_menu(&Input { form: &form, options: &options }).map(|m| m.map(|m| (m.mode, m.pairs.len(), m.pairs.first().map(|p| p.label.clone()))))
+            parse_menu(&Input::new(&form, &options)).map(|m| m.map(|m| (m.mode, m.pairs.len(), m.pairs.first().map(|p| p.label.clone()))))
         };
         assert_eq!(parse(&[("title", "x")]), Ok(None));
         let base = [("channel", "10"), ("title", "Roller"), ("mode", "reactions")];
@@ -1357,7 +1357,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_command(&Input { form: &form, options: &options }).map(|c| c.map(|c| (c.name, c.cooldown_secs, c.add_roles)))
+            parse_command(&Input::new(&form, &options)).map(|c| c.map(|c| (c.name, c.cooldown_secs, c.add_roles)))
         };
         assert_eq!(parse(&[]), Ok(None));
         // Ad unutulup cevap ya da regex yazıldıysa uyarılır (eskiden sessizce kaydedilmiyordu).
@@ -1379,7 +1379,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_timer(&Input { form: &form, options: &options }, 7, 1_000).map(|t| t.map(|t| (t.id, t.interval_mins, t.next_unix)))
+            parse_timer(&Input::new(&form, &options), 7, 1_000).map(|t| t.map(|t| (t.id, t.interval_mins, t.next_unix)))
         };
         assert_eq!(parse(&[("timer_message", "x")]), Ok(None));
         let base = [("timer_channel", "10"), ("timer_message", "merhaba")];
@@ -1396,7 +1396,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_embed(&Input { form: &form, options: &options }).map(|e| e.map(|e| (e.title, e.colour, e.image)))
+            parse_embed(&Input::new(&form, &options)).map(|e| e.map(|e| (e.title, e.colour, e.image)))
         };
         assert_eq!(parse(&[("embed_colour", "#ffffff")]), Ok(None));
         assert_eq!(

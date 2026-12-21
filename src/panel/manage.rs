@@ -769,7 +769,7 @@ pub async fn giveaway_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     };
     let duration = Duration::from_secs(seconds);
     if duration > giveaway::MAX_DURATION {
-        return Err("sayi");
+        return Err(input.at("gw_every", "sayi"));
     }
     // Çekilişi panelden başlatan kişi yerine bot "düzenleyen" olarak görünür.
     let host = state.cache.current_user().id;

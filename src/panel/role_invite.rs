@@ -44,7 +44,7 @@ pub async fn create(State(state): State<WebState>, headers: HeaderMap, Path(guil
     };
     let result = if form.iter().any(|(k, v)| k == "csrf" && *v == session.csrf) {
         match Options::load(&state, guild_id) {
-            Some(options) => make(&state, &Input { form: &form, options: &options }, &session).await,
+            Some(options) => make(&state, &Input::new(&form, &options), &session).await,
             None => return forbidden(),
         }
     } else {

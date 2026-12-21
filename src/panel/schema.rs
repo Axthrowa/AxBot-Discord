@@ -267,7 +267,7 @@ fn apply_list(f: &Field, item: &[Field], max: usize, unique: &[&str], replace: b
         let started = item[1..].iter().any(|sub| {
             matches!(sub.kind, Kind::Channel | Kind::Role { .. } | Kind::Text { .. } | Kind::Line { .. }) && !input.raw(&name(sub.key)).is_empty()
         });
-        return if started { Err("bos") } else { Ok(Value::Array(rows)) };
+        return if started { Err(input.at(&name(first.key), "bos")) } else { Ok(Value::Array(rows)) };
     }
     let mut added = Map::new();
     for sub in item {
@@ -406,7 +406,7 @@ mod tests {
     fn applies_valid_form_and_keeps_other_fields() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let data = form(&[("on", "1"), ("n", "3"), ("t", "selam"), ("ch", "10"), ("roles", "21"), ("pick", "b")]);
-        let input = Input { form: &data, options: &options };
+        let input = Input::new(&data, &options);
         let out = schema().apply(&input, json!({ "eski": 7, "t": "x" }))?;
         assert_eq!(out, json!({ "eski": 7, "on": true, "n": 3, "t": "selam", "ch": 10, "roles": [21], "pick": "b" }));
         let (html, enabled) = schema().render(&out, &options);
@@ -426,12 +426,12 @@ mod tests {
         ];
         for (pairs, code) in cases {
             let data = form(pairs);
-            let input = Input { form: &data, options: &options };
+            let input = Input::new(&data, &options);
             assert_eq!(schema().apply(&input, json!({})).err(), Some(*code), "{pairs:?}");
         }
         // Boş metin ve kanal kapalı demektir.
         let data = form(&[("n", "2"), ("pick", "a")]);
-        let out = schema().apply(&Input { form: &data, options: &options }, json!({}))?;
+        let out = schema().apply(&Input::new(&data, &options), json!({}))?;
         assert_eq!((out["t"].clone(), out["ch"].clone(), out["on"].clone()), (Value::Null, Value::Null, json!(false)));
         Ok(())
     }
@@ -462,7 +462,7 @@ mod tests {
     fn list_adds_removes_and_validates_rows() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let schema = Schema { title: "L", fields: LIST, store: store::<crate::modules::ModuleSettings>(), enabled_by: Some("rows"), extra: None, verify: None };
-        let run = |pairs: &[(&str, &str)], current: Value| schema.apply(&Input { form: &form(pairs), options: &options }, current);
+        let run = |pairs: &[(&str, &str)], current: Value| schema.apply(&Input::new(&form(pairs), &options), current);
         let one = run(&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "3")], json!({}))?;
         assert_eq!(one, json!({ "rows": [{ "ad": "A", "ch": 10, "n": 3 }] }));
         // İlk alan boşsa yalnızca silme uygulanır.
@@ -510,7 +510,7 @@ mod tests {
     fn starboard_schema_adds_board() -> Result<(), Box<dyn std::error::Error>> {
         let options = options();
         let data = form(&[("boards__emoji", "😂"), ("boards__channel", "10"), ("boards__threshold", "3")]);
-        let out = super::super::media::STARBOARDS.apply(&Input { form: &data, options: &options }, json!({ "boards": [] }))?;
+        let out = super::super::media::STARBOARDS.apply(&Input::new(&data, &options), json!({ "boards": [] }))?;
         let parsed: crate::starboard::StarboardSettings = serde_json::from_value(out.clone())?;
         assert_eq!(parsed.boards.len(), 1, "{out}");
         Ok(())
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn replacing_list_updates_same_key_and_stores_numeric_choice() -> Result<(), &'static str> {
         let options = options();
-        let run = |pairs: &[(&str, &str)], current: &Value| list_apply(&BOOSTS, &Input { form: &form(pairs), options: &options }, current);
+        let run = |pairs: &[(&str, &str)], current: &Value| list_apply(&BOOSTS, &Input::new(&form(pairs), &options), current);
         let one = run(&[("b__role", "21"), ("b__percent", "125")], &json!([]))?;
         let two = run(&[("b__role", "21"), ("b__percent", "200")], &one)?;
         assert_eq!(two, json!([{ "role": 21, "percent": 200 }]));

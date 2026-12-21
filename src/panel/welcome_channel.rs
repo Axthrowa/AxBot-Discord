@@ -275,7 +275,7 @@ pub async fn save(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     let Some(options) = Options::load(&state, guild_id) else {
         return forbidden();
     };
-    let input = Input { form: &form, options: &options };
+    let input = Input::new(&form, &options);
     let code = if input.raw("csrf") == session.csrf { apply(&state, guild_id, &input).await.unwrap_or_else(|e| e) } else { "oturum" };
     info!(guild = %guild_id, user = %session.user, code, "Panel: karşılama kanalı");
     Redirect::to(&format!("/panel/sunucu/{guild_id}/karsilama-kanali?durum={code}")).into_response()

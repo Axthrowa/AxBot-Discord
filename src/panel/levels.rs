@@ -334,12 +334,12 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     let new_reward = match (input.raw("reward_level"), input.role("reward_role")?) {
         ("", None) => None,
         (level, Some(role)) if !level.is_empty() => {
-            let level: u32 = level.parse().ok().filter(|l| (1..=MAX_REWARD_LEVEL).contains(l)).ok_or("sayi")?;
+            let level: u32 = level.parse().ok().filter(|l| (1..=MAX_REWARD_LEVEL).contains(l)).ok_or_else(|| input.at("reward_level", "sayi"))?;
             Some((level, role))
         }
         // Sadece seviye ya da sadece rol girilmiş.
         (_, None) => return Err("rol"),
-        (_, Some(_)) => return Err("sayi"),
+        (_, Some(_)) => return Err(input.at("reward_level", "sayi")),
     };
 
     // 2) Kaydet.

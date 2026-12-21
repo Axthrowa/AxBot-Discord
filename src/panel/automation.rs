@@ -344,7 +344,7 @@ fn parse_extras(input: &Input<'_>, a: &mut Automation) -> Result<(), &'static st
     }
     a.schedule_days = input.ids("a_days", &weekdays(), "hata")?.into_iter().filter_map(|d| u8::try_from(d).ok()).collect();
     if a.trigger == Trigger::Scheduled && a.schedule_time.is_none() {
-        return Err("saat");
+        return Err(input.at("a_time", "saat"));
     }
     a.button_label = short(input, "a_button", 80)?;
     a.reply = input.text("a_reply")?;
@@ -409,11 +409,11 @@ fn parse_automation(input: &Input<'_>, id: u32) -> Result<Option<Automation>, &'
     let mut automation = automation;
     parse_extras(input, &mut automation)?;
     if !automation.has_action() {
-        return Err("bos");
+        return Err(input.at("", "bos"));
     }
     // Kanalsız olaylarda (giriş, çıkış, rol, yayın, zamanlı) mesaj gönderilecekse hedef kanal belli olmalı.
     if (trigger.channelless() && automation.message.is_some() || trigger == Trigger::Scheduled) && automation.message_channel.is_none() {
-        return Err("kanal");
+        return Err(input.at("a_message_channel", "kanal"));
     }
     Ok(Some(automation))
 }
@@ -865,7 +865,7 @@ mod tests {
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_automation(&Input { form: &form, options: &options }, 4).map(|a| a.map(|a| (a.id, a.trigger, a.message_channel, a.add_roles)))
+            parse_automation(&Input::new(&form, &options), 4).map(|a| a.map(|a| (a.id, a.trigger, a.message_channel, a.add_roles)))
         };
         assert_eq!(parse(&[("a_trigger", "message")]), Ok(None));
         assert_eq!(
@@ -911,7 +911,7 @@ mod tests {
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_achievement(&Input { form: &form, options: &options }, "c9".to_owned()).map(|d| d.map(|d| (d.key, d.kind, d.threshold, d.reward_role, d.reward_xp)))
+            parse_achievement(&Input::new(&form, &options), "c9".to_owned()).map(|d| d.map(|d| (d.key, d.kind, d.threshold, d.reward_role, d.reward_xp)))
         };
         assert_eq!(parse(&[("c_kind", "voice")]), Ok(None));
         assert_eq!(

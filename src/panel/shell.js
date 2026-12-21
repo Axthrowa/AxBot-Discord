@@ -199,10 +199,43 @@
     try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (e) {}
     location.replace(url + location.hash);
   }
+  // Sunucunun `alan` ile bildirdiği hatalı alan: açıklama altına yazılır, gizli sekmedeyse sekmesi açılır.
+  function unpin() {
+    document.querySelectorAll(".fielderr").forEach(function (n) { n.remove(); });
+    document.querySelectorAll("[aria-errormessage]").forEach(function (n) {
+      n.removeAttribute("aria-errormessage"); n.removeAttribute("aria-invalid");
+    });
+  }
+  function pin(form, name, text) {
+    unpin();
+    var field = name && Array.prototype.find.call(form.elements, function (f) { return f.name === name && f.type !== "hidden"; });
+    if (!field) return false;
+    var box = field.closest(".checks") || field.closest("label") || field;
+    // Aramalı seçicide görünen kutu, gizlenen `select`in yanındadır.
+    var control = field.hidden ? box.querySelector(".cbx-in") || field : field;
+    var note = document.createElement("small");
+    note.className = "fielderr";
+    note.id = "alan-hatasi";
+    note.textContent = text;
+    if (box.matches("label.field")) box.appendChild(note); else box.after(note);
+    control.setAttribute("aria-invalid", "true");
+    control.setAttribute("aria-errormessage", note.id);
+    field.addEventListener("input", unpin, { once: true });
+    field.addEventListener("change", unpin, { once: true });
+    field.dispatchEvent(new CustomEvent("ax:reveal", { bubbles: true }));
+    var fold = field.closest("details");
+    if (fold) fold.open = true;
+    box.scrollIntoView({ block: "center" });
+    // Seçiciye odaklanmak listesini açar ve açıklamayı örter.
+    if (control === field) field.focus({ preventScroll: true });
+    return true;
+  }
   // `durum` adresten silinir: yenileyince eski "Kaydedildi" çıkmasın, aynı adrese dönüş gerçekten yüklensin.
   var here = new URL(location.href);
+  var wrong = here.searchParams.get("alan");
   if (here.searchParams.has("durum")) {
     here.searchParams.delete("durum");
+    here.searchParams.delete("alan");
     history.replaceState(null, "", here.pathname + here.search + here.hash);
   }
   var scroll = null;
@@ -241,6 +274,8 @@
     undo.addEventListener("click", function () { form.reset(); update(); });
     var flash = document.querySelector(".flash");
     if (scroll !== null && flash) say(flash.textContent, flash.classList.contains("ok") ? "ok" : "err");
+    // Sekmeler ve seçiciler kurulduktan sonra.
+    if (wrong && flash) window.addEventListener("load", function () { pin(form, wrong, flash.textContent); });
 
     form.addEventListener("submit", function (e) {
       var by = e.submitter;
@@ -262,6 +297,7 @@
           form.inert = false;
           var old = document.querySelector(".flash");
           if (old) old.remove();
+          unpin();
           if (ok) {
             // "Geri al" artık kaydedilen hâle döner.
             Array.prototype.forEach.call(form.elements, function (f) {
@@ -275,7 +311,8 @@
             update();
           }
           say(result.textContent, ok ? "ok" : "err");
-          if (focused) focused.focus({ preventScroll: true });
+          var pinned = !ok && pin(form, new URL(r.res.url).searchParams.get("alan"), result.textContent);
+          if (focused && !pinned) focused.focus({ preventScroll: true });
         })
         .catch(function (status) {
           form.inert = false;

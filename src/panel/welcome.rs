@@ -338,7 +338,7 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        let input = Input { form: &form, options: &options };
+        let input = Input::new(&form, &options);
         assert_eq!(colour(&input, "text_color"), Ok("#12ABEF".to_owned()));
         assert_eq!(colour(&input, "bg_color"), Err("renk"));
         assert_eq!(short_text(&input, "card_title", 100), Ok(Some("Merhaba".to_owned())));

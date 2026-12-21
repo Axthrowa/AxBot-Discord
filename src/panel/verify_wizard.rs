@@ -112,7 +112,7 @@ pub async fn run(State(state): State<WebState>, headers: HeaderMap, Path(guild):
     let Some(options) = Options::load(&state, guild_id) else {
         return super::pages::forbidden();
     };
-    let input = Input { form: &form, options: &options };
+    let input = Input::new(&form, &options);
     let result = match input.raw("wizard") {
         "setup" => setup(&state, guild_id, &input).await,
         "revert" => revert(&state, guild_id).await,

@@ -167,7 +167,7 @@ pub async fn emoji_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let upload = match (input.raw("yeni_ad"), input.raw("yeni_veri")) {
         ("", "") => None,
         (name, data) if valid_name(name) && image_data_ok(data) => Some((name.to_owned(), data.to_owned())),
-        (name, _) if !valid_name(name) => return Err("emoji_ad"),
+        (name, _) if !valid_name(name) => return Err(input.at("yeni_ad", "emoji_ad")),
         _ => return Err("emoji_yukle"),
     };
     if let Some((_, data)) = &upload {
