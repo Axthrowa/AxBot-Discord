@@ -723,6 +723,40 @@ pub async fn fetch_image_cached(url: &str) -> Option<RgbaImage> {
     img.map(|i| (*i).clone())
 }
 
+/// Son kullanılan kart arka planları: panel önizlemesi her değişiklikte, toplu girişte her üye aynı resmi ister.
+type BackdropCache = Vec<(String, std::time::Instant, std::sync::Arc<RgbaImage>)>;
+static BACKDROPS: std::sync::Mutex<BackdropCache> = std::sync::Mutex::new(Vec::new());
+const BACKDROP_TTL: Duration = Duration::from_secs(300);
+const BACKDROP_CACHE_MAX: usize = 8;
+
+/// `fetch_image`, beş dakikalık bellek önbelleğiyle; resim kartı dolduracak kadar küçültülür.
+pub async fn fetch_backdrop(url: &str) -> Option<RgbaImage> {
+    let cached = BACKDROPS.lock().ok().and_then(|list| list.iter().find(|(u, at, _)| u == url && at.elapsed() < BACKDROP_TTL).map(|(_, _, img)| img.clone()));
+    if let Some(img) = cached {
+        return Some((*img).clone());
+    }
+    let img = fetch_image(url).await?;
+    let img = tokio::task::spawn_blocking(move || shrink_to_cover(img, WELCOME_W, WELCOME_H)).await.ok()?;
+    if let Ok(mut list) = BACKDROPS.lock() {
+        list.retain(|(u, at, _)| u != url && at.elapsed() < BACKDROP_TTL);
+        if list.len() >= BACKDROP_CACHE_MAX {
+            list.remove(0);
+        }
+        list.push((url.to_owned(), std::time::Instant::now(), std::sync::Arc::new(img.clone())));
+    }
+    Some(img)
+}
+
+/// Oranı bozmadan, w×h alanı hâlâ dolduracak en küçük boya indirir; küçük resme dokunmaz.
+fn shrink_to_cover(img: RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let (sw, sh) = img.dimensions();
+    let scale = (w as f32 / sw.max(1) as f32).max(h as f32 / sh.max(1) as f32);
+    if scale >= 1.0 {
+        return img;
+    }
+    imageops::resize(&img, ((sw as f32 * scale).ceil() as u32).max(w), ((sh as f32 * scale).ceil() as u32).max(h), FilterType::Triangle)
+}
+
 /// Bir resmi indirip çözer. Adres herkese açık değilse, çok büyükse ya da resim değilse `None`.
 pub async fn fetch_image(url: &str) -> Option<RgbaImage> {
     let bytes = fetch_bytes(url, MAX_IMAGE_BYTES).await?;
@@ -752,6 +786,15 @@ mod tests {
         let jpeg = render_achievement(&card)?;
         assert!(is_jpeg(&jpeg));
         Ok(())
+    }
+
+    #[test]
+    fn backdrops_shrink_but_still_cover_the_card() {
+        let size = |w, h| shrink_to_cover(RgbaImage::new(w, h), 1000, 400).dimensions();
+        assert_eq!(size(4000, 2000), (1000, 500));
+        assert_eq!(size(1000, 4000), (1000, 4000));
+        assert_eq!(size(5000, 800), (2500, 400));
+        assert_eq!(size(300, 200), (300, 200));
     }
 
     #[test]

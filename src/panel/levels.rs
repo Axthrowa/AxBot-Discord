@@ -235,22 +235,43 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     tabs.add("Kartlar", &section(
         "Sunucu rütbe kartı",
         "<p class=\"note\">Kendi kartını <code>/kartım</code> ile ayarlamamış üyeler bu görünümü alır. Öncelik: üye → sunucu → bot.</p>".to_owned()
+            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=rutbe\" data-canli=\"{CARD_FIELDS}\" alt=\"Rütbe kartı önizlemesi\" loading=\"lazy\">")
             + &field("Vurgu rengi", &format!("<input type=\"color\" name=\"card_accent\" value=\"{}\">", escape(settings.card_accent.as_deref().unwrap_or("#5865F2"))), "")
             + &field(
                 "Arka plan resmi",
                 &format!("<input type=\"url\" name=\"card_background\" maxlength=\"{}\" placeholder=\"https://…\" value=\"{}\">", crate::rankcard::MAX_URL_LEN, escape(settings.card_background.as_deref().unwrap_or_default())),
                 "Boşsa vurgu renginde ışıklı zemin. Resim koyulaştırılır ki yazılar okunsun.",
             )
-            + &field("Yazı tipi", &fonts, "")
-            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=rutbe\" alt=\"Rütbe kartı önizlemesi\" loading=\"lazy\">")
-            + "<p class=\"note\">Önizleme kayıtlı ayarlarla çizilir; değiştirince önce kaydet.</p>",
+            + &field("Yazı tipi", &fonts, ""),
     ));
     tabs.add("Kartlar", &section(
         "Seviye atlama kartı",
         checkbox("levelup_card", settings.levelup_card, "Seviye atlama duyurusuna resimli kart ekle (avatar, eski → yeni seviye, kazanılan rol)")
-            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=seviye-atladi\" alt=\"Seviye atlama kartı önizlemesi\" loading=\"lazy\">"),
+            + &format!("<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=seviye-atladi\" data-canli=\"{CARD_FIELDS}\" alt=\"Seviye atlama kartı önizlemesi\" loading=\"lazy\">"),
     ));
     Ok((tabs.render(), settings.enabled))
+}
+
+/// Kart önizlemesini etkileyen form alanları (`shell.js` bunları önizleme adresine ekler).
+const CARD_FIELDS: &str = "card_accent card_background card_font";
+
+/// Sunucu kartının görünümü; kaydetme ve kaydetmeden önizleme (`welcome::card_preview`) aynı kuralları kullanır.
+pub(super) fn card_fields(input: &Input<'_>, settings: &mut LevelSettings) -> Result<(), &'static str> {
+    settings.card_accent = match input.raw("card_accent") {
+        "" | "#5865F2" | "#5865f2" => None,
+        raw => Some(crate::cards::parse_hex(raw).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")?),
+    };
+    settings.card_background = match input.raw("card_background").trim() {
+        "" => None,
+        url if url.starts_with("https://") && url.len() <= crate::rankcard::MAX_URL_LEN && !url.contains(char::is_whitespace) => Some(url.to_owned()),
+        _ => return Err("adres"),
+    };
+    settings.card_font = match input.raw("card_font") {
+        "" | "noto" => None,
+        key if crate::cards::FONTS.iter().any(|(k, _)| *k == key) => Some(key.to_owned()),
+        _ => return Err("hata"),
+    };
+    Ok(())
 }
 
 /// Formu doğrular ve kaydeder; hata kodu `plugins::flash` anahtarlarından biridir.
@@ -273,7 +294,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     })?;
     let role_boosts = schema::list_apply(&ROLE_BOOSTS, input, &serde_json::to_value(&current.role_boosts).map_err(|_| "hata")?)?;
     let role_boosts: Vec<RoleBoost> = serde_json::from_value(role_boosts).map_err(|_| "hata")?;
-    let settings = LevelSettings {
+    let mut settings = LevelSettings {
         role_boosts,
         enabled: input.checked("enabled"),
         announce,
@@ -308,22 +329,10 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         voice_ignore_afk: input.checked("voice_ignore_afk"),
         // Sıralama sayfasındaki yönetici araçlarından ayarlanır.
         join_invite: current.join_invite.clone(),
-        card_accent: match input.raw("card_accent") {
-            "" | "#5865F2" | "#5865f2" => None,
-            raw => Some(crate::cards::parse_hex(raw).map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).ok_or("renk")?),
-        },
-        card_background: match input.raw("card_background").trim() {
-            "" => None,
-            url if url.starts_with("https://") && url.len() <= crate::rankcard::MAX_URL_LEN && !url.contains(char::is_whitespace) => Some(url.to_owned()),
-            _ => return Err("adres"),
-        },
-        card_font: match input.raw("card_font") {
-            "" | "noto" => None,
-            key if crate::cards::FONTS.iter().any(|(k, _)| *k == key) => Some(key.to_owned()),
-            _ => return Err("hata"),
-        },
         levelup_card: input.checked("levelup_card"),
+        ..LevelSettings::default()
     };
+    card_fields(input, &mut settings)?;
 
     let mut channel_items = input.options.channels.clone();
     channel_items.extend(input.options.categories.iter().cloned());

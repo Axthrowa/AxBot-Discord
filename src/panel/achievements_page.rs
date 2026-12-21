@@ -31,17 +31,22 @@ pub async fn badge(State(state): State<WebState>, Path((guild, file)): Path<(u64
     let Some(key) = file.strip_suffix(".png") else { return not_found() };
     let Some(guild_id) = (guild != 0).then(|| GuildId::new(guild)).filter(|g| state.cache.guild(*g).is_some()) else { return not_found() };
     let Ok(settings) = state.settings.get::<AchievementSettings>(&state.db, guild_id).await else { return not_found() };
-    let Some(definition) = settings.definitions().into_iter().find(|d| d.key == key) else { return not_found() };
-    let (shape, colour, label) = achievements::badge_look(&definition, query.k.unwrap_or(0).min(definition.tiers.len()));
+    match draw_badge(&settings, key, query.k.unwrap_or(0)).await {
+        Some(png) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=3600")], png).into_response(),
+        None => not_found(),
+    }
+}
+
+/// Başarımın `tier` kademesindeki rozeti (PNG).
+pub(super) async fn draw_badge(settings: &AchievementSettings, key: &str, tier: usize) -> Option<Vec<u8>> {
+    let definition = settings.definitions().into_iter().find(|d| d.key == key)?;
+    let (shape, colour, label) = achievements::badge_look(&definition, tier.min(definition.tiers.len()));
     let picture = match definition.badge.image.as_str() {
         "" => None,
         url => crate::cards::fetch_image_cached(url).await,
     };
     let _permit = crate::cards::RENDER_SEMAPHORE.acquire().await.ok();
-    match tokio::task::spawn_blocking(move || crate::cards::render_badge(&shape, colour, &label, picture.as_ref())).await {
-        Ok(Ok(png)) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=3600")], png).into_response(),
-        _ => not_found(),
-    }
+    tokio::task::spawn_blocking(move || crate::cards::render_badge(&shape, colour, &label, picture.as_ref())).await.ok()?.ok()
 }
 
 /// Bir başarım ve kademeleri (kayıt anahtarı, kazanan üye sayısı).

@@ -250,7 +250,7 @@ pub async fn welcome_card(settings: &WelcomeSettings, user: &User, guild: &str, 
     };
     let backdrop = async {
         match settings.background_url.as_deref() {
-            Some(url) => cards::fetch_image(url).await,
+            Some(url) => cards::fetch_backdrop(url).await,
             None => None,
         }
     };

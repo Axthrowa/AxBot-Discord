@@ -173,6 +173,8 @@ input:not([type=checkbox], [type=radio], [type=range]), select, textarea {
 input[type=color] { width: 56px; height: 36px; padding: 3px; cursor: pointer; }
 input[type=text].wide { max-width: 560px; }
 .preview { display: block; width: 100%; max-width: 560px; border-radius: var(--r-md); border: 1px solid var(--line); margin-top: 6px; min-height: 56px; background: var(--field); }
+/* Kart alanları değişirken resim görünür kalsın. */
+.preview[data-canli] { position: sticky; top: 64px; z-index: 5; margin: 6px 0 14px; }
 input[type=text] { width: 100%; max-width: 260px; }
 .sect td .note { margin: 2px 0 0; } .sect td select { max-width: 240px; }
 .field { display: block; margin-bottom: 12px; } .field:last-child { margin-bottom: 0; }

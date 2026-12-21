@@ -402,6 +402,7 @@
     if (focus) tabs[i].focus();
     // Adres #sekmeN: bir öğenin kimliğiyle aynı olursa tarayıcı Tab gezinmesini oradan başlatır (içeriğe geç bağlantısı atlanır).
     if (!preview) history.replaceState(null, "", "#sekme" + i);
+    if (panels[i]) panels[i].dispatchEvent(new CustomEvent("ax:sekme", { bubbles: true }));
   }
   function visible() { return tabs.filter(function (t) { return t.offsetParent !== null; }); }
   tabs.forEach(function (t, i) {
@@ -442,7 +443,9 @@
   if (!box || typeof AxDiscord === "undefined") return;
   var en = document.documentElement.lang === "en";
   var out = box.querySelector("[data-prev]"), note = box.querySelector("[data-prev-note]");
-  var current = document.querySelector("textarea[data-msg]");
+  // Açık sekmedeki ilk mesaj; hiçbiri görünmüyorsa sayfadaki ilk mesaj.
+  function firstIn(root) { return Array.prototype.find.call(root.querySelectorAll("textarea[data-msg]"), function (t) { return t.offsetParent !== null; }); }
+  var current = firstIn(document) || document.querySelector("textarea[data-msg]");
   var user = box.dataset.user || "", guild = box.dataset.guild || "", members = box.dataset.members || "0";
   var bot = box.dataset.bot || "AxBot";
   var ctx = { en: en, user: user };
@@ -643,7 +646,49 @@
     });
   });
   document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
+  // Sekme değişince o sekmenin mesajı gösterilir.
+  document.addEventListener("ax:sekme", function (e) {
+    var ta = !e.target.contains(current) && firstIn(e.target);
+    if (ta) { current = ta; render(); }
+  });
   render();
+})();
+
+/* Sunucuda çizilen önizlemeler (kartlar, rozetler): `data-canli` alanlarının kaydedilmemiş değerleri adrese eklenir.
+   Aynı anda tek istek gider; o sürerken yazılanların yalnız sonuncusu çizilir. Çizilemezse eldeki resim kalır. */
+(function () {
+  document.querySelectorAll("img[data-canli]").forEach(function (img) {
+    var form = img.closest("form");
+    if (!form) return;
+    var base = img.getAttribute("src"), names = img.dataset.canli.split(" "), busy = false, timer;
+    function wanted() {
+      var query = new URLSearchParams();
+      for (var i = 0; i < names.length; i++) {
+        var field = form.elements[names[i]];
+        if (!field) continue;
+        // Yarım yazılmış adres indirilmeye çalışılmaz.
+        if (/(_url|_background)$|^b_image_/.test(names[i]) && field.value && !/^https:\/\/[^\s\/]+\.[^\s\/]+\/\S/.test(field.value)) return null;
+        query.append(names[i], field.value);
+      }
+      return query.toString();
+    }
+    var shown = wanted();
+    function draw() {
+      var query = wanted();
+      if (busy || query === null || query === shown) return;
+      busy = true;
+      var next = new Image();
+      next.onload = next.onerror = function (e) {
+        busy = false;
+        shown = query;
+        if (e.type === "load") { Array.prototype.forEach.call(img.attributes, function (a) { if (a.name !== "src" && a.name !== "loading") next.setAttribute(a.name, a.value); }); img.replaceWith(next); img = next; }
+        draw();
+      };
+      next.src = base + (base.indexOf("?") < 0 ? "?" : "&") + query;
+    }
+    function later() { clearTimeout(timer); timer = setTimeout(draw, 250); }
+    ["input", "change", "reset"].forEach(function (type) { form.addEventListener(type, later); });
+  });
 })();
 
 /* Aramalı kanal / rol seçici: `select[data-pick]` gizlenir (değeri o taşır), yerine yazınca süzen liste gelir.

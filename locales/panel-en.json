@@ -1454,7 +1454,6 @@
  "Öneri kanalı": "Suggestion channel",
  "Önerilen boyut 680×240.": "Recommended size 680×240.",
  "Öneriler": "Suggestions",
- "Önizleme (kayıtlı ayarlarla, senin profilinle):": "Preview (with saved settings and your profile):",
  "Ör. takviyecilere 2 kat. Üye birden çok roldeyse en yüksek çarpan geçerlidir; genel TP oranıyla çarpılır.": "E.g. 2x for boosters. If a member has several roles, the highest multiplier applies; it's multiplied with the general XP rate.",
  "Örn.": "E.g.",
  "Örn. 30 saniyede 3 işlem. Kanal açmada sınır iki katıdır (30 saniyede 6 kanal).": "E.g. 3 actions in 30 seconds. For channel creation the limit is doubled (6 channels in 30 seconds).",
@@ -2118,6 +2117,8 @@
  "Bekleyen başvurular, yasak itirazları, üye bildirimleri ve otomatik moderasyon yakalamaları panelde tek sayfada; onayla, reddet ya da mesajı oradan sil.": "Pending applications, ban appeals, member reports and auto-moderation catches on one dashboard page; approve, reject or delete the message there.",
  "Panel telefona kurulabilir": "Install the dashboard on your phone",
  "Paneli telefonda aç, tarayıcı menüsünden \"Ana ekrana ekle\"yi seç: panel kendi simgesiyle, tam ekran açılır.": "Open the dashboard on your phone and choose \"Add to Home screen\" in the browser menu: it opens full screen with its own icon.",
+ "Önizlemeler anında": "Instant previews",
+ "Karşılama kartı, rütbe kartı, seviye atlama kartı ve başarım rozetleri kaydetmeden, sen değiştirdikçe yeniden çizilir; sekme değiştirince o sekmenin mesajı önizlenir.": "The welcome card, rank card, level-up card and achievement badges redraw as you change them, without saving; switching tabs previews that tab's message.",
  "Herkese açık durum sayfası": "Public status page",
  "Panel adresinin sonuna /durum yaz: botun çalışıp çalışmadığını ve son 7 günün cevap hızını giriş yapmadan herkes görür.": "Add /durum to the dashboard address: anyone can see whether the bot is up and how fast it answered in the last 7 days, without signing in."
 }

@@ -546,7 +546,8 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
         let key = escape(&definition.key);
         let (shape, colour, label) = achievements::badge_look(&definition, 0);
         let previews: String = (0..=definition.tiers.len())
-            .map(|i| format!("<img class=\"abadge\" src=\"/basarimlar/{guild_id}/rozet/{key}.png?k={i}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">"))
+            .map(|i| format!("<img class=\"abadge\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=rozet&amp;anahtar={key}&amp;k={i}\" \
+                 data-canli=\"b_shape_{key} b_colour_{key} b_label_{key} b_image_{key}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">"))
             .collect();
         let mut shapes = format!("<select name=\"b_shape_{key}\">");
         for (code, name) in achievements::SHAPES {
@@ -742,7 +743,7 @@ fn parse_achievement(input: &Input<'_>, key: String) -> Result<Option<Definition
 }
 
 /// "Rozetler" sekmesi: formda alanı olan her başarımın rozeti. Hazır başarımda değişmemiş rozet kaydedilmez.
-fn apply_badges(input: &Input<'_>, settings: &mut AchievementSettings) -> Result<(), &'static str> {
+pub(super) fn apply_badges(input: &Input<'_>, settings: &mut AchievementSettings) -> Result<(), &'static str> {
     let mut badges = std::collections::HashMap::new();
     for definition in settings.definitions() {
         let key = &definition.key;
