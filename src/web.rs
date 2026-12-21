@@ -44,6 +44,8 @@ pub struct WebState {
     pub tags: Arc<crate::tags::Tags>,
     pub scheduler: Arc<crate::scheduler::Scheduler>,
     pub music: crate::music::Music,
+    /// Yardımcı müzik botu (varsa).
+    pub music_helper: Option<crate::music::Music>,
     pub event_bus: tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
     /// Web doğrulamada istemci IP'si hangi kaynaktan okunur.
     pub trusted_proxy: crate::config::TrustedProxy,
@@ -377,6 +379,7 @@ mod live_tests {
             tags: Arc::new(crate::tags::Tags::default()),
             scheduler: crate::scheduler::Scheduler::new(db.clone()),
             music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
+            music_helper: None,
             event_bus,
             trusted_proxy: crate::config::TrustedProxy::None,
         };
@@ -518,6 +521,7 @@ mod live_tests {
             tags: Arc::new(crate::tags::Tags::default()),
             scheduler: crate::scheduler::Scheduler::new(db.clone()),
             music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
+            music_helper: None,
             event_bus,
             trusted_proxy: crate::config::TrustedProxy::None,
         };

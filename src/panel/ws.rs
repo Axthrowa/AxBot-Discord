@@ -39,6 +39,11 @@ fn id_text<S: Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RealtimeEvent {
+    /// Çalan şarkı, sıra, ses ya da duraklatma değişti (içerik yok: açık müzik sayfası durumu yeniden okur).
+    MusicChange {
+        #[serde(serialize_with = "id_text")]
+        guild_id: u64,
+    },
     TrackChange {
         #[serde(serialize_with = "id_text")]
         guild_id: u64,
@@ -139,7 +144,8 @@ async fn is_authorized_event(state: &WebState, user_id: UserId, event: &Realtime
     let is_owner = state.panel.is_owner(user_id);
     match event {
         RealtimeEvent::SystemHealth { .. } => is_owner,
-        RealtimeEvent::TrackChange { guild_id, .. }
+        RealtimeEvent::MusicChange { guild_id }
+        | RealtimeEvent::TrackChange { guild_id, .. }
         | RealtimeEvent::Moderation { guild_id, .. }
         | RealtimeEvent::Ticket { guild_id, .. }
         | RealtimeEvent::MemberFlow { guild_id, .. }

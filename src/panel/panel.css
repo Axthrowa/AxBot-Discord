@@ -580,3 +580,16 @@ tr.over td { color: var(--err); }
 .feed { list-style: none; padding: 0; margin: 0 0 1rem; max-height: 14rem; overflow: auto; }
 .feed li { padding: .25rem 0; border-bottom: 1px solid var(--line); font-size: .9em; }
 .feed time { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Canlı müzik kumandası */
+.calar { margin-bottom: 1.2rem; }
+.calar-ad { overflow-wrap: anywhere; }
+.calar > .note { display: block; }
+.calar-dugme { display: flex; align-items: center; gap: .5rem; margin: .6rem 0; }
+.calar-dugme button, .calar-sira button { width: auto; min-width: 2.5rem; margin: 0; padding: .4rem .6rem; flex: none; }
+.calar-dugme progress, .calar-dugme input { flex: 1; min-width: 0; margin: 0; }
+.calar-sure { flex: none; font-variant-numeric: tabular-nums; }
+.calar-sira { list-style: none; padding: 0; margin: 0; max-height: 26rem; overflow: auto; }
+.calar-sira li { display: flex; align-items: center; gap: .5rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
+.calar-sira .calar-ad { flex: 1; min-width: 0; }
+.calar-hata { color: var(--err); margin: 0; }

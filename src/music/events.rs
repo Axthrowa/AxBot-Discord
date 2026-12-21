@@ -103,6 +103,7 @@ impl EventHandler for TrackNotifier {
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         Shared::clear_status_if_idle(&music, info.guild_id);
                         music.position_offsets.remove(&info.guild_id);
+                        super::announce_change(info.guild_id);
                         if !forget {
                             music.remember_played(info.clone());
                         }
@@ -120,6 +121,7 @@ impl EventHandler for TrackNotifier {
                     music.forget_end.remove(&id);
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         music.position_offsets.remove(&info.guild_id);
+                        super::announce_change(info.guild_id);
                         let err_detail = handle.get_info().await.map(|st| format!("{:?}", st.playing)).unwrap_or_default();
                         warn!(title = %info.title, error = %err_detail, "Parça çalınamadı");
                         let text = format!("⚠️ **{}** çalınamadı, sıradakine geçiliyor.", info.title);

@@ -1560,6 +1560,7 @@
  "Şu an": "Now",
  "Şu an müzik çalmıyor. Bir ses kanalına girip Discord'da": "No music is playing right now. Join a voice channel and in Discord use",
  "Şu an çalan": "Now playing",
+ "Yükleniyor…": "Loading…",
  "Şu an özelden haber alan üye:": "Members getting news by DM right now:",
  "Şu anki zaman damgasını ekle (Timestamp)": "Add the current timestamp",
  "— \"Mesaj gönderildiğinde\" + kanal + \"Alt başlık aç\".": "— \"When a message is sent\" + channel + \"Open a thread\".",

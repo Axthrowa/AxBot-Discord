@@ -342,6 +342,13 @@ async fn run() -> anyhow::Result<()> {
             post_command: |ctx| {
                 Box::pin(async move {
                     timings::finish(ctx.id());
+                    // Panelde açık müzik sayfası komutla yapılan değişikliği hemen görsün.
+                    let command = ctx.command();
+                    if ctx.parent_commands().iter().copied().chain([command]).any(|c| c.category.as_deref() == Some("Müzik")) {
+                        if let Some(guild_id) = ctx.guild_id() {
+                            music::announce_change(guild_id);
+                        }
+                    }
                     let Some(started) = ctx.invocation_data::<std::time::Instant>().await.map(|s| *s) else {
                         return;
                     };
@@ -575,6 +582,7 @@ async fn run() -> anyhow::Result<()> {
                         tags: Arc::clone(&tags),
                         scheduler: Arc::clone(&scheduler),
                         music: music.clone(),
+                        music_helper: music_helper.clone(),
                         event_bus: event_bus.clone(),
                         trusted_proxy: web_config.trusted_proxy,
                     },

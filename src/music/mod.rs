@@ -209,6 +209,11 @@ pub struct Shared {
     seeds: DashMap<GuildId, String>,
 }
 
+/// Açık panel sayfalarına müziğin değiştiğini bildirir (bkz. `panel/player.rs`).
+pub fn announce_change(guild_id: GuildId) {
+    crate::panel::publish(crate::panel::RealtimeEvent::MusicChange { guild_id: guild_id.get() });
+}
+
 /// Müzik sistemi; ucuzca klonlanır, alanlarına `Deref` ile erişilir.
 #[derive(Clone)]
 pub struct Music(Arc<Shared>);
@@ -651,6 +656,9 @@ impl Music {
             let _ = track.stop();
             self.tracks.remove(&track.uuid());
         }
+        if !removed.is_empty() {
+            announce_change(guild_id);
+        }
         let playing_blocked = queue.current().is_some_and(|t| self.tracks.get(&t.uuid()).is_some_and(|info| self.blocked(&info).is_some()));
         if playing_blocked && queue.skip().is_ok() {
             return removed.len() + 1;
@@ -758,6 +766,26 @@ impl Music {
         let removed = call.lock().await.queue().dequeue(index)?;
         let _ = removed.stop();
         self.tracks.remove(&removed.uuid()).map(|(_, info)| info)
+    }
+
+    /// Çalan şarkı ve sıradakiler, parça kimlikleriyle.
+    pub async fn queued(&self, guild_id: GuildId) -> Vec<(Uuid, TrackInfo)> {
+        let Some(call) = self.songbird.get(guild_id) else {
+            return Vec::new();
+        };
+        let queue = call.lock().await.queue().current_queue();
+        queue.iter().filter_map(|h| Some((h.uuid(), self.track_info(h.uuid())?))).collect()
+    }
+
+    /// Sırada bekleyen şarkıyı parça kimliğiyle çıkarır (çalan şarkıya dokunmaz).
+    pub async fn remove_upcoming(&self, guild_id: GuildId, id: Uuid) -> Option<TrackInfo> {
+        let call = self.songbird.get(guild_id)?;
+        let removed = call.lock().await.queue().modify_queue(|q| {
+            let index = q.iter().position(|t| t.uuid() == id).filter(|i| *i > 0)?;
+            q.remove(index)
+        })?;
+        let _ = removed.stop();
+        self.tracks.remove(&id).map(|(_, info)| info)
     }
 
     /// Sıradaki bir şarkının yerini değiştirir (1 = sıradaki). Başarılıysa taşınanın adı.
@@ -1619,6 +1647,7 @@ impl Music {
         }
         self.restore_bitrate_later(guild_id);
         self.tracks.retain(|_, t| t.guild_id != guild_id);
+        announce_change(guild_id);
         let _ = cache::prune_cache();
     }
 
@@ -1951,6 +1980,7 @@ impl Shared {
 
     /// Kartı hemen yeniden çizer (buton/ses değişikliğinden sonra).
     pub(crate) async fn refresh_card_now(&self, http: &Http, guild_id: GuildId) {
+        announce_change(guild_id);
         let Some((channel, message)) = self.cards.get(&guild_id).map(|c| *c) else {
             return;
         };
@@ -2106,6 +2136,7 @@ impl Shared {
                 }
             }
         }
+        announce_change(guild_id);
         added
     }
 
@@ -2491,6 +2522,22 @@ mod tests {
 
 /// Gerçek YouTube araması + ses çözme testi (Discord'a bağlanmaz). Elle:
 /// `cargo test live_resolves_and_decodes_youtube -- --ignored --nocapture`
+#[cfg(test)]
+impl Music {
+    /// Ses kanalına bağlanmadan dolu bir sıra (songbird bağlantısızken çalmaz; yalnızca sıra işlemleri denenebilir).
+    pub async fn test_queue(guild_id: GuildId, titles: &[&str]) -> anyhow::Result<Self> {
+        let music = Self::new(Songbird::serenity(), reqwest::Client::new());
+        music.songbird.initialise_client_data(1, UserId::new(1));
+        let call = music.songbird.get_or_insert(guild_id);
+        let items = titles
+            .iter()
+            .map(|title| music.lazy_track("https://youtu.be/dQw4w9WgXcQ".to_owned(), (*title).to_owned(), None, None, UserId::new(1), guild_id))
+            .collect();
+        Shared::push(&music.0, &mut *call.lock().await, &Arc::new(Http::new("")), items);
+        Ok(music)
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;

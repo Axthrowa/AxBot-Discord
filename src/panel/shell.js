@@ -1178,11 +1178,124 @@
     badge.textContent = live ? (en ? "● Live" : "● Canlı") : (en ? "○ Connecting" : "○ Bağlanıyor");
     badge.style.color = live ? "var(--ok)" : "var(--warn)";
   }
+  function tell(ev) { document.dispatchEvent(new CustomEvent("ax:canli", { detail: ev })); }
   function connect() {
     var ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/panel/ws");
-    ws.onopen = function () { status(true); };
-    ws.onmessage = function (e) { try { add(JSON.parse(e.data)); } catch (err) {} };
+    // Bağlantı kopukken olanlar kaçmış olabilir: dinleyen sayfa parçaları durumu yeniden okur.
+    ws.onopen = function () { status(true); tell({ type: "baglandi" }); };
+    ws.onmessage = function (e) { try { var ev = JSON.parse(e.data); add(ev); tell(ev); } catch (err) {} };
     ws.onclose = function () { status(false); setTimeout(connect, 3000); };
   }
   connect();
+})();
+
+// ---- Canlı müzik kumandası (müzik modülü, "Şu an çalan"): bkz. player.rs.
+(function () {
+  var root = document.getElementById("calan");
+  if (!root) return;
+  var en = document.documentElement.lang === "en", guild = root.getAttribute("data-guild");
+  var url = "/panel/sunucu/" + guild + "/calan", csrf = root.closest("form").querySelector("input[name=csrf]").value;
+  var boxes = {}, timer = 0, reading = 0, lost = false, shown = null;
+  function T(tr, e) { return en ? e : tr; }
+  function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; }
+  function clock(s) {
+    s = Math.max(0, Math.floor(s));
+    var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = ("0" + s % 60).slice(-2);
+    return h ? h + ":" + ("0" + m).slice(-2) + ":" + sec : m + ":" + sec;
+  }
+  function button(text, label, run) {
+    var b = el("button", "ghost", text);
+    b.type = "button"; b.title = label; b.setAttribute("aria-label", label);
+    b.onclick = run;
+    return b;
+  }
+  function title(node, t) {
+    node.replaceChildren();
+    if (/^https?:\/\//.test(t.adres || "")) {
+      var a = el("a", "", t.ad); a.href = t.adres; a.target = "_blank"; a.rel = "noopener noreferrer"; node.append(a);
+    } else node.append(t.ad);
+  }
+  // Durumu okur; arka arkaya gelen olaylarda yalnız son cevap yazılır.
+  function read(body) {
+    var no = ++reading;
+    return fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF": csrf }, body: JSON.stringify(body) } : {})
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d.hata) throw d.hata; if (lost) { lost = false; note(""); } if (no === reading) draw(d.calarlar); })
+      .catch(function (e) { note(typeof e === "string" ? e : T("Bota ulaşılamadı.", "Could not reach the bot.")); lost = !body; soon(body ? 150 : 5000); });
+  }
+  function soon(ms) { clearTimeout(timer); timer = setTimeout(read, ms || 150); }
+  function note(text) { message.textContent = text ? "❌ " + text : ""; }
+  function box(no) {
+    var b = { el: el("div", "calar") }, p;
+    function send(action, id, value) { note(""); read({ no: no, id: id || p.calan.id, eylem: action, deger: value }); }
+    b.name = el("b", "calar-ad"); b.info = el("span", "note");
+    b.bar = el("progress"); b.time = el("span", "note calar-sure");
+    b.pause = button("⏸", "", function () { send(p.durdu ? "devam" : "duraklat"); });
+    b.volume = el("input"); b.volume.type = "range"; b.volume.max = 150; b.volume.step = 5;
+    b.volume.setAttribute("aria-label", T("Ses seviyesi", "Volume"));
+    b.level = el("span", "note calar-sure");
+    b.volume.oninput = function () { b.dragging = true; b.level.textContent = "%" + b.volume.value; };
+    b.volume.onchange = function () { b.dragging = false; send("ses", null, Number(b.volume.value)); };
+    b.list = el("ol", "calar-sira"); b.count = el("h4");
+    var stop = button("⏹", T("Durdur ve kanaldan ayrıl", "Stop and leave"), function () {
+      if (confirm(T("Müzik durdurulsun ve sıra silinsin mi?", "Stop the music and clear the queue?"))) send("durdur");
+    });
+    var row = el("div", "calar-dugme"), line = el("div", "calar-dugme");
+    row.append(b.pause, button("⏭", T("Geç", "Skip"), function () { send("gec"); }), stop, "🔊", b.volume, b.level);
+    line.append(b.bar, b.time);
+    b.el.append(b.name, b.info, line, row, b.count, b.list);
+    b.tick = function () {
+      var pos = p.konum + (p.durdu ? 0 : (Date.now() - b.at) / 1000 * p.hiz), total = p.calan.sure;
+      if (total) pos = Math.min(pos, total);
+      b.bar.hidden = !total; b.bar.max = total || 1; b.bar.value = pos;
+      b.time.textContent = clock(pos) + (total ? " / " + clock(total) : "");
+    };
+    b.update = function (next) {
+      p = next; b.at = Date.now();
+      title(b.name, p.calan);
+      b.info.textContent = [no ? T("Yardımcı bot", "Helper bot") : "", p.kanal && "🔈 " + p.kanal, p.calan.isteyen && T("isteyen: ", "requested by ") + p.calan.isteyen, p.durdu && T("duraklatıldı", "paused")].filter(Boolean).join(" · ");
+      b.pause.textContent = p.durdu ? "▶" : "⏸";
+      b.pause.title = p.durdu ? T("Devam et", "Resume") : T("Duraklat", "Pause");
+      b.pause.setAttribute("aria-label", b.pause.title);
+      if (!b.dragging) { b.volume.value = p.ses; b.level.textContent = "%" + p.ses; }
+      var key = JSON.stringify(p.sira);
+      if (key !== b.key) {
+        b.key = key;
+        b.list.replaceChildren.apply(b.list, p.sira.map(function (t) {
+          var li = el("li"), name = el("span", "calar-ad");
+          title(name, t);
+          li.append(name, el("span", "note", [t.sure && clock(t.sure), t.isteyen].filter(Boolean).join(" · ")),
+            button("▶", T("Şimdi çal: ", "Play now: ") + t.ad, function () { send("cal", t.id); }),
+            button("✕", T("Sıradan çıkar: ", "Remove: ") + t.ad, function () { send("cikar", t.id); }));
+          return li;
+        }));
+      }
+      b.count.textContent = p.toplam ? T("Sırada ", "Up next: ") + p.toplam + T(" şarkı", "") + (p.toplam > p.sira.length ? T(" (ilk ", " (first ") + p.sira.length + ")" : "") : T("Sırada şarkı yok", "Queue is empty");
+      b.tick();
+    };
+    return b;
+  }
+  function draw(players) {
+    var keep = players.map(function (p) {
+      var b = boxes[p.no] || box(p.no);
+      b.update(p);
+      return [p.no, b];
+    });
+    boxes = {};
+    keep.forEach(function (k) { boxes[k[0]] = k[1]; });
+    // Yerleşim yalnız çalar gelince/gidince yeniden kurulur (odak kaybolmasın).
+    if (shown !== Object.keys(boxes).join()) {
+      shown = Object.keys(boxes).join();
+      root.replaceChildren.apply(root, keep.map(function (k) { return k[1].el; }).concat(keep.length ? [] : [empty], [message]));
+    }
+  }
+  var message = el("p", "calar-hata"), empty = el("p", "note", T("Şu an müzik çalmıyor. Bir ses kanalına girip Discord'da /çal yaz.", "No music is playing. Join a voice channel and use /çal in Discord."));
+  message.setAttribute("role", "status");
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type === "baglandi" || (ev.type === "music_change" && ev.data.guild_id === guild)) soon();
+  });
+  setInterval(function () { if (!document.hidden) Object.keys(boxes).forEach(function (no) { boxes[no].tick(); }); }, 1000);
+  root.replaceChildren(message);
+  read();
 })();
