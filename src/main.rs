@@ -69,6 +69,8 @@ mod panel;
 mod presence;
 mod quarantine;
 mod profile;
+#[cfg(windows)]
+mod program_pages;
 mod rand_util;
 mod rankcard;
 mod reaction_roles;
@@ -136,6 +138,9 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    #[cfg(windows)]
+    program_pages::keep_in_memory();
 
     match dotenv_result {
         Ok(path) => info!(path = %path.display(), ".env yüklendi"),

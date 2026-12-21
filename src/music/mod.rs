@@ -1607,10 +1607,14 @@ impl Music {
             warn!(guild = %guild_id, error = ?e, "Şarkı eklenemedi");
             "❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.".to_owned()
         })?;
-        match done.blocked.into_iter().next() {
-            Some(reason) => Err(reason),
-            None => Ok((title, done.position)),
+        if let Some(reason) = done.blocked.into_iter().next() {
+            return Err(reason);
         }
+        // Boş sırada başlayan ilk şarkı kendiliğinden duyurulmaz (`/çal` kartını kendi gönderir).
+        if done.position == 0 {
+            tokio::spawn(Shared::post_card(Arc::clone(&self.0), Arc::clone(http), guild_id));
+        }
+        Ok((title, done.position))
     }
 
     /// Gerekirse ses kanalına katılır ve parçayı kuyruğa ekler.
