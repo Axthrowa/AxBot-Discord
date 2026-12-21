@@ -30,6 +30,8 @@ const MAX_ATTEMPTS: i32 = 5;
 const RETRY_AFTER_SECS: i64 = 60;
 /// Çalıştırılmak üzere alınan görev bu kadar ileri ertelenir (yarıda kalırsa o zaman tekrar çalışır).
 const CLAIM_SECS: i64 = 5 * 60;
+/// Tutulan bahis en geç bu kadar sonra iade edilir (en uzun oyundan uzun olmalı).
+const BET_HOLD_SECS: i64 = 30 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -76,6 +78,12 @@ pub enum Task {
         user_id: u64,
         role_ids: Vec<u64>,
     },
+    /// Süren oyunun bahsi: oyun bitince görev silinir, bot oyun ortasında kapanırsa para geri verilir.
+    BetRefund {
+        guild_id: u64,
+        user_id: u64,
+        amount: i64,
+    },
     /// Eylemleri bekletilen otomasyon.
     Automation(Box<crate::automations::Delayed>),
 }
@@ -118,6 +126,30 @@ impl Scheduler {
         // Çalıştırıcı daha geç bir zamana kadar uyuyor olabilir.
         self.wake.notify_one();
         Ok(id)
+    }
+
+    /// Cüzdandan alınmış bahsi oyun bitene kadar güvenceye alır; dönen kimlikler oyun sonunda `release_bets`e verilir.
+    pub async fn hold_bet(&self, guild: GuildId, user: UserId, amount: i64) -> Option<i64> {
+        let task = Task::BetRefund { guild_id: guild.get(), user_id: user.get(), amount };
+        match self.schedule(Utc::now().timestamp() + BET_HOLD_SECS, &task).await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                warn!(guild = %guild, error = ?e, "Bahis güvenceye alınamadı; bot oyun ortasında kapanırsa iade edilmez");
+                None
+            }
+        }
+    }
+
+    /// Oyun bitti: ödemeden önce çağrılır, iade görevleri silinir.
+    pub async fn release_bets(&self, holds: &[i64]) -> anyhow::Result<u64> {
+        let done = sqlx::query("DELETE FROM scheduled_tasks WHERE id = ANY($1)").bind(holds).execute(&self.db).await?;
+        Ok(done.rows_affected())
+    }
+
+    /// Açılışta: bekleyen iadelerin oyunları önceki süreçle birlikte bitti, hemen ödenir.
+    async fn refund_lost_games(&self) -> anyhow::Result<u64> {
+        let done = sqlx::query("UPDATE scheduled_tasks SET run_at = now() WHERE payload->>'kind' = 'bet_refund'").execute(&self.db).await?;
+        Ok(done.rows_affected())
     }
 
     /// Kullanıcının bekleyen hatırlatma sayısı (kötüye kullanım sınırı için).
@@ -178,6 +210,11 @@ impl Scheduler {
         let scheduler = Arc::clone(self);
         tokio::spawn(async move {
             info!("Zamanlayıcı başladı");
+            match scheduler.refund_lost_games().await {
+                Ok(0) => {}
+                Ok(count) => info!(count, "Yarım kalan oyunların bahisleri iade ediliyor"),
+                Err(e) => warn!(error = ?e, "Yarım kalan oyunların bahisleri okunamadı"),
+            }
             loop {
                 crate::supervise::round("zamanlayıcı", Duration::from_secs(300), async {
                     if let Err(e) = scheduler.run_due(&executor).await {
@@ -214,7 +251,7 @@ impl Scheduler {
         loop {
             // Zamanı gelenler silinmez, ileri ertelenerek "ayrılır": bot görevi çalıştırırken kapanırsa görev
             // kaybolmaz, CLAIM_SECS sonra yeniden çalışır (görevler iki kez çalışsa da zarar vermez).
-            let due: Vec<(i64, Json<Task>, i32)> = sqlx::query_as(
+            let due: Vec<(i64, Json<serde_json::Value>, i32)> = sqlx::query_as(
                 "UPDATE scheduled_tasks SET run_at = now() + make_interval(secs => $2) WHERE id IN (
                      SELECT id FROM scheduled_tasks WHERE run_at <= now()
                      ORDER BY run_at LIMIT $1 FOR UPDATE SKIP LOCKED)
@@ -228,9 +265,15 @@ impl Scheduler {
                 return Ok(());
             }
 
-            for (id, Json(task), attempts) in due {
-                debug!(id, ?task, "Zamanlanmış görev çalışıyor");
-                let done = match execute(&self.db, executor, &task).await {
+            for (id, Json(payload), attempts) in due {
+                debug!(id, kind = %payload["kind"], "Zamanlanmış görev çalışıyor");
+                // Okunamayan görev (başka sürümün yazdığı) yalnız kendini etkiler, birlikte alınan öbür görevleri değil.
+                let task = serde_json::from_value::<Task>(payload);
+                let result = match &task {
+                    Ok(task) => execute(&self.db, executor, task).await,
+                    Err(e) => Err(anyhow!("görev okunamadı: {e}")),
+                };
+                let done = match result {
                     Ok(()) => true,
                     Err(e) if attempts + 1 >= MAX_ATTEMPTS => {
                         warn!(id, ?task, error = ?e, "Görev {MAX_ATTEMPTS} denemede başarısız, vazgeçildi");
@@ -294,6 +337,10 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             Ok(())
         }
         Task::BumpReminder { channel_id, role_id, .. } => crate::engage::remind_bump(&ex.http, *channel_id, *role_id).await,
+        Task::BetRefund { guild_id, user_id, amount } => {
+            crate::economy::add(db, GuildId::new(nonzero(*guild_id)?), UserId::new(nonzero(*user_id)?), *amount).await?;
+            Ok(())
+        }
         Task::JoinRoles { guild_id, user_id, role_ids } => {
             let guild = GuildId::new(nonzero(*guild_id)?);
             let user = UserId::new(nonzero(*user_id)?);
@@ -380,6 +427,30 @@ mod tests {
         assert_eq!(json, r#"{"kind":"unban","guild_id":1,"user_id":2}"#);
         let back: Task = serde_json::from_str(&json)?;
         assert!(matches!(back, Task::Unban { guild_id: 1, user_id: 2 }));
+        Ok(())
+    }
+
+    /// `cargo test live_bets_are_held_until_the_game_ends -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_bets_are_held_until_the_game_ends() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let url = std::env::var("DATABASE_URL")?;
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url, max_connections: 2 }).await?;
+        let scheduler = Scheduler::new(db.clone());
+        let hold = |amount| scheduler.hold_bet(GuildId::new(1), UserId::new(11), amount);
+        let (Some(finished), Some(lost)) = (hold(100).await, hold(250).await) else { anyhow::bail!("bahis tutulamadı") };
+        let due = |id: i64| sqlx::query_scalar::<_, bool>("SELECT run_at <= now() FROM scheduled_tasks WHERE id = $1").bind(id).fetch_optional(&db);
+
+        assert_eq!(due(finished).await?, Some(false), "süren oyunun bahsi iade edilmez");
+        assert_eq!(scheduler.release_bets(&[finished]).await?, 1);
+        assert_eq!(scheduler.release_bets(&[finished]).await?, 0);
+        assert_eq!(due(finished).await?, None);
+
+        assert!(scheduler.refund_lost_games().await? >= 1);
+        assert_eq!(due(lost).await?, Some(true), "yarım kalan oyunun bahsi açılışta ödenir");
+        let Json(payload): Json<serde_json::Value> = sqlx::query_scalar("DELETE FROM scheduled_tasks WHERE id = $1 RETURNING payload").bind(lost).fetch_one(&db).await?;
+        assert!(matches!(serde_json::from_value(payload)?, Task::BetRefund { guild_id: 1, user_id: 11, amount: 250 }));
         Ok(())
     }
 }

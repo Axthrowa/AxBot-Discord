@@ -134,7 +134,7 @@ async fn handle_inner(
                 crate::engage::on_thanks(ctx, data, guild_id, msg).await;
                 // Ekonomi sohbet sandığı (ayar önbellekte; kapalıysa hemen döner).
                 if let Ok(eco) = crate::economy::load_settings(&data.settings, &data.db, guild_id).await {
-                    crate::economy::progress::on_message(ctx, guild_id, msg.channel_id, &eco).await;
+                    crate::economy::progress::on_message(ctx, &data.redis, guild_id, msg.channel_id, &eco).await;
                 }
                 // Rol yapma karakteri olarak yazıldıysa mesaj webhook ile yeniden gönderildi, asıl mesaj silindi.
                 if crate::proxy::handle(ctx, data, guild_id, msg).await {
@@ -289,7 +289,7 @@ async fn handle_inner(
             } else if id.starts_with(crate::teamup::PREFIX) {
                 crate::teamup::handle_button(ctx, &data.redis, component).await?;
             } else if id.starts_with(crate::economy::progress::CRATE_PREFIX) {
-                crate::economy::progress::on_button(ctx, &data.db, component).await?;
+                crate::economy::progress::on_button(ctx, &data.db, &data.redis, component).await?;
             } else if id.starts_with(crate::games::animals::PREFIX) {
                 data.animals.handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::music::card::PREFIX) {
@@ -315,6 +315,12 @@ async fn handle_inner(
                 crate::commands::handle_recommend(ctx, data, component).await?;
             } else if id.starts_with(crate::commands::TOD_PREFIX) {
                 crate::commands::handle_tod(ctx, component).await?;
+            } else if component.message.id.created_at().unix_timestamp() < started_unix(data) {
+                // Oyun ve seçim düğmelerini bekleyen komut önceki süreçle bitti; Discord "Bu etkileşim başarısız oldu" derdi.
+                let reply = serenity::CreateInteractionResponseMessage::new()
+                    .content("⌛ Bot yeniden başladığı için bu düğme artık çalışmıyor. Komutu yeniden kullanabilirsin.")
+                    .ephemeral(true);
+                component.create_response(&ctx.http, serenity::CreateInteractionResponse::Message(reply)).await?;
             }
         }
         // Form pencereleri (doğrulama sorusu, başvuru, itiraz).
@@ -585,6 +591,11 @@ async fn handle_inner(
     }
 
     Ok(())
+}
+
+/// Bu sürecin başladığı an (unix sn).
+fn started_unix(data: &Data) -> i64 {
+    serenity::Timestamp::now().unix_timestamp() - i64::try_from(data.started_at.elapsed().as_secs()).unwrap_or(0)
 }
 
 /// Alt başlık otomasyonları: koşullar ana kanala göre denetlenir, mesaj alt başlığa gönderilir.

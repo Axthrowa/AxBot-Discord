@@ -85,6 +85,7 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
         }
     };
 
+    let mut holds: Vec<i64> = data.scheduler.hold_bet(guild_id, ctx.author().id, STAKE).await.into_iter().collect();
     let deadline = Instant::now() + LOBBY;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -105,9 +106,11 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
             continue;
         }
         crew.push(press.user.id);
+        holds.extend(data.scheduler.hold_bet(guild_id, press.user.id, STAKE).await);
         let _ = press.create_response(ctx, CreateInteractionResponse::UpdateMessage(CreateInteractionResponseMessage::new().embed(lobby(&crew)).components(button(false)))).await;
     }
 
+    data.scheduler.release_bets(&holds).await?;
     let succeeded = crate::rand_util::below(100) < success_chance(crew.len());
     let names = crew.iter().map(|u| format!("<@{u}>")).collect::<Vec<_>>().join(" ");
     let result = if succeeded {

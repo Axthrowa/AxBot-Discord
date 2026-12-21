@@ -128,16 +128,30 @@ struct CrateCounter {
     last: Option<Instant>,
 }
 
-/// Kanal sayaçları ve açılmayı bekleyen sandıklar (bellekte; mesaj başına ağ yok).
+/// Açılmayan sandık bu kadar sonra boşalır.
+const CRATE_KEEP_SECS: u64 = 7 * 86_400;
+
+/// Kanal sayaçları (bellekte; mesaj başına ağ yok).
 static CRATE_COUNTERS: std::sync::LazyLock<DashMap<ChannelId, CrateCounter>> = std::sync::LazyLock::new(DashMap::new);
-static CRATES: std::sync::LazyLock<DashMap<u64, (GuildId, i64)>> = std::sync::LazyLock::new(DashMap::new);
+
+/// Açılmayı bekleyen sandığın parası (Redis: bot yeniden başlasa da sandık açılır).
+fn crate_key(guild_id: GuildId, id: u64) -> String {
+    format!("eko:sandik:{guild_id}:{id}")
+}
+
+/// Sandığı alır; yalnız ilk çağıran parayı görür.
+async fn take_crate(redis: &redis::aio::ConnectionManager, guild_id: GuildId, id: u64) -> redis::RedisResult<Option<i64>> {
+    let key = crate_key(guild_id, id);
+    let (amount,): (Option<i64>,) = redis::pipe().atomic().cmd("GET").arg(&key).cmd("DEL").arg(&key).ignore().query_async(&mut redis.clone()).await?;
+    Ok(amount)
+}
 
 fn crate_target() -> u64 {
     CRATE_MIN_MESSAGES + rand_util::below(CRATE_MAX_MESSAGES - CRATE_MIN_MESSAGES + 1)
 }
 
 /// Sandık kanallarındaki her insan mesajında çağrılır; sırası gelince sandık bırakır.
-pub async fn on_message(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId, settings: &EconomySettings) {
+pub async fn on_message(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, guild_id: GuildId, channel: ChannelId, settings: &EconomySettings) {
     if settings.crate_reward <= 0 || !settings.crate_channels.contains(&channel.get()) {
         return;
     }
@@ -164,18 +178,23 @@ pub async fn on_message(ctx: &serenity::Context, guild_id: GuildId, channel: Cha
         .description(format!("İçinde **{}** var. İlk basan kapar!", super::cash(guild_id, amount)))
         .colour(serenity::Colour::from_rgb(241, 196, 15));
     let button = CreateButton::new(format!("{CRATE_PREFIX}{id}")).label("Kap!").emoji('🫳').style(ButtonStyle::Success);
-    CRATES.insert(id, (guild_id, amount));
+    let saved: redis::RedisResult<()> = redis::cmd("SET").arg(crate_key(guild_id, id)).arg(amount).arg("EX").arg(CRATE_KEEP_SECS).query_async(&mut redis.clone()).await;
+    if let Err(e) = saved {
+        warn!(channel = %channel, error = %e, "Sandık saklanamadı, bırakılmadı");
+        return;
+    }
     if let Err(e) = channel.send_message(ctx, CreateMessage::new().embed(embed).components(vec![CreateActionRow::Buttons(vec![button])])).await {
-        CRATES.remove(&id);
+        let _ = take_crate(redis, guild_id, id).await;
         warn!(channel = %channel, error = %e, "Sandık gönderilemedi");
     }
 }
 
-/// "Kap!" düğmesi: ilk basan alır (DashMap'ten tek seferlik çıkarma).
-pub async fn on_button(ctx: &serenity::Context, db: &PgPool, interaction: &ComponentInteraction) -> anyhow::Result<()> {
+/// "Kap!" düğmesi: ilk basan alır.
+pub async fn on_button(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, interaction: &ComponentInteraction) -> anyhow::Result<()> {
     let id: u64 = interaction.data.custom_id.trim_start_matches(CRATE_PREFIX).parse().unwrap_or(0);
-    let Some((_, (guild_id, amount))) = CRATES.remove(&id) else {
-        let reply = CreateInteractionResponseMessage::new().content("😅 Geç kaldın, sandığı biri kaptı.").ephemeral(true);
+    let Some(guild_id) = interaction.guild_id else { return Ok(()) };
+    let Some(amount) = take_crate(redis, guild_id, id).await? else {
+        let reply = CreateInteractionResponseMessage::new().content("😅 Geç kaldın, sandık açılmış ya da süresi dolmuş.").ephemeral(true);
         interaction.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
         return Ok(());
     };
@@ -436,6 +455,20 @@ pub async fn upgrade(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_crate_opens_once -- --ignored` (`REDIS_URL` gerekir; yalnız kendi deneme anahtarını kullanır).
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerekir"]
+    async fn live_crate_opens_once() -> anyhow::Result<()> {
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, id) = (GuildId::new(1), rand_util::random_u64());
+        let _: () = redis::cmd("SET").arg(crate_key(guild, id)).arg(500).arg("EX").arg(60).query_async(&mut redis.clone()).await?;
+        let (a, b) = tokio::join!(take_crate(&redis, guild, id), take_crate(&redis, guild, id));
+        let mut taken = [a?, b?];
+        taken.sort();
+        assert_eq!(taken, [None, Some(500)], "sandığı tek kişi açar");
+        Ok(())
+    }
 
     #[test]
     fn weighted_pick() {

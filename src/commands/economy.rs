@@ -434,6 +434,7 @@ pub async fn blackjack(
     };
 
     let author = ctx.author().id;
+    let hold = ctx.data().scheduler.hold_bet(guild, author, bet).await;
     let mut last_press = None;
     loop {
         let press = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -471,6 +472,7 @@ pub async fn blackjack(
         games::dealer_play(&mut dealer, &mut deck);
     }
     let outcome = games::settle(&player, &dealer);
+    ctx.data().scheduler.release_bets(hold.as_slice()).await?;
     let wallet = pay(ctx, guild, outcome, bet).await?;
     let finished = CreateInteractionResponseMessage::new()
         .embed(bj_embed(guild, &player, &dealer, false, Some((outcome, bet, wallet))))
