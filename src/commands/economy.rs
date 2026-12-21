@@ -30,8 +30,8 @@ async fn send(ctx: Context<'_>, embed: CreateEmbed) -> Result<(), Error> {
     Ok(())
 }
 
-/// Bahsi okur, sınırları kontrol eder ve cüzdandan düşer. Olmadıysa kullanıcıya söyler.
-async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Option<i64>, Error> {
+/// Bahsi okur, sınırları kontrol eder ve cüzdandan alır: (bahis, `settle` için güvence). Olmadıysa kullanıcıya söyler.
+async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Option<(i64, i64)>, Error> {
     let db = &ctx.data().db;
     let settings = economy::load_settings(&ctx.data().settings, db, guild).await?;
     if !settings.game_channels.is_empty() && !settings.game_channels.contains(&ctx.channel_id().get()) {
@@ -53,14 +53,20 @@ async fn take_bet(ctx: Context<'_>, guild: GuildId, input: &str) -> Result<Optio
         reply_private(ctx, format!("❌ Bahis {} ile {} arasında olmalı.", cash(guild, MIN_BET as i64), cash(guild, i64::try_from(max_bet)?))).await?;
         return Ok(None);
     }
-    if economy::spend(db, guild, ctx.author().id, bet).await?.is_none() {
+    let Some(hold) = ctx.data().scheduler.place_bet(guild, ctx.author().id, bet).await? else {
         reply_private(ctx, format!("❌ Cüzdanında yeterli para yok (cüzdan: {}).", cash(guild, wallet))).await?;
         return Ok(None);
-    }
+    };
     if let Some(done) = quest(ctx, guild, Quest::Gamble).await {
-        reply_private(ctx, done.trim_start().to_owned()).await?;
+        // Görev mesajı gitmese de oyun oynanır.
+        let _ = reply_private(ctx, done.trim_start().to_owned()).await;
     }
-    Ok(Some(bet))
+    Ok(Some((bet, hold)))
+}
+
+/// Oyun bitti: `payout` (kaybettiyse 0) cüzdana eklenir. Güncel cüzdanı döner.
+async fn settle(ctx: Context<'_>, guild: GuildId, hold: i64, payout: i64) -> Result<i64, Error> {
+    ctx.data().scheduler.settle_bets(&[hold], guild, &[ctx.author().id], payout).await
 }
 
 /// Görev ilerlemesi; tamamlandıysa mesaja eklenecek satır.
@@ -69,16 +75,15 @@ async fn quest(ctx: Context<'_>, guild: GuildId, quest: Quest) -> Option<String>
     progress::quest_step(&data.db, &data.redis, guild, ctx.author().id, quest).await
 }
 
-/// Kayıp artışı varsa kaybın bir kısmını geri verir: (yeni cüzdan, açıklama).
-async fn refund_loss(ctx: Context<'_>, guild: GuildId, lost: i64) -> Result<Option<(i64, String)>, Error> {
+/// Kayıp artışı varsa kayıptan geri verilecek tutar ve açıklaması.
+async fn loss_back(ctx: Context<'_>, guild: GuildId, lost: i64) -> Result<(i64, String), Error> {
     let data = ctx.data();
     let settings = economy::load_settings(&data.settings, &data.db, guild).await?;
     let back = perks::loss_refund(&settings, lost);
     if back == 0 {
-        return Ok(None);
+        return Ok((0, String::new()));
     }
-    let wallet = economy::add(&data.db, guild, ctx.author().id, back).await?;
-    Ok(Some((wallet, format!("\n🍀 Şans saati: **{}** geri verildi.", cash(guild, back)))))
+    Ok((back, format!("\n🍀 Şans saati: **{}** geri verildi.", cash(guild, back))))
 }
 
 /// Kazanç artışı varsa farkı ekler: (toplam kazanç, yeni cüzdan, açıklama).
@@ -330,20 +335,18 @@ pub async fn yazi_tura(
     bet: String,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
-    let Some(bet) = take_bet(ctx, guild, &bet).await? else {
+    let Some((bet, hold)) = take_bet(ctx, guild, &bet).await? else {
         return Ok(());
     };
     let heads = crate::rand_util::below(2) == 0;
     let result = if heads { "Tura" } else { "Yazı" };
     let won = matches!((side, heads), (CoinSide::Heads, true) | (CoinSide::Tails, false));
-    let db = &ctx.data().db;
+    let (payout, lucky) = if won { (bet * 2, String::new()) } else { loss_back(ctx, guild, bet).await? };
+    let wallet = settle(ctx, guild, hold, payout).await?;
     record_gamble(ctx, guild, "yazı-tura", if won { bet } else { -bet }).await;
     let text = if won {
-        let wallet = economy::add(db, guild, ctx.author().id, bet * 2).await?;
         format!("🪙 Para havada döndü… **{result}!**\n🎉 Kazandın: **+{}**\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
     } else {
-        let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
-        let (wallet, lucky) = refund_loss(ctx, guild, bet).await?.unwrap_or((wallet, String::new()));
         format!("🪙 Para havada döndü… **{result}!**\n😢 Kaybettin: **-{}**{lucky}\nCüzdan: {}", cash(guild, bet), cash(guild, wallet))
     };
     send(ctx, embed("🪙 Yazı-Tura", text)).await
@@ -358,18 +361,13 @@ pub async fn slot(
     bet: String,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
-    let Some(bet) = take_bet(ctx, guild, &bet).await? else {
+    let Some((bet, hold)) = take_bet(ctx, guild, &bet).await? else {
         return Ok(());
     };
     let reels = games::spin();
     let payout = i64::try_from(games::slot_payout(reels, u64::try_from(bet)?))?;
-    let db = &ctx.data().db;
-    let (wallet, lucky) = if payout > 0 {
-        (economy::add(db, guild, ctx.author().id, payout).await?, String::new())
-    } else {
-        let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
-        refund_loss(ctx, guild, bet).await?.unwrap_or((wallet, String::new()))
-    };
+    let (paid, lucky) = if payout > 0 { (payout, String::new()) } else { loss_back(ctx, guild, bet).await? };
+    let wallet = settle(ctx, guild, hold, paid).await?;
     record_gamble(ctx, guild, "slot", payout - bet).await;
     let line = reels.map(games::slot_symbol).join(" | ");
     let result = match payout {
@@ -392,7 +390,7 @@ pub async fn blackjack(
     bet: String,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
-    let Some(bet) = take_bet(ctx, guild, &bet).await? else {
+    let Some((bet, hold)) = take_bet(ctx, guild, &bet).await? else {
         return Ok(());
     };
     let mut deck = games::shuffled_deck();
@@ -403,7 +401,7 @@ pub async fn blackjack(
     // Doğal blackjack varsa hemen biter.
     if games::is_blackjack(&player) || games::is_blackjack(&dealer) {
         let outcome = games::settle(&player, &dealer);
-        let wallet = pay(ctx, guild, outcome, bet).await?;
+        let wallet = pay(ctx, guild, outcome, bet, hold).await?;
         ctx.send(CreateReply::default().embed(bj_embed(guild, &player, &dealer, false, Some((outcome, bet, wallet)))))
             .await?;
         return Ok(());
@@ -428,13 +426,12 @@ pub async fn blackjack(
     let (reply, message_id) = match sent {
         Ok(sent) => sent,
         Err(e) => {
-            economy::add(&ctx.data().db, guild, ctx.author().id, bet).await?;
+            settle(ctx, guild, hold, bet).await?;
             return Err(e.into());
         }
     };
 
     let author = ctx.author().id;
-    let hold = ctx.data().scheduler.hold_bet(guild, author, bet).await;
     let mut last_press = None;
     loop {
         let press = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -472,8 +469,7 @@ pub async fn blackjack(
         games::dealer_play(&mut dealer, &mut deck);
     }
     let outcome = games::settle(&player, &dealer);
-    ctx.data().scheduler.release_bets(hold.as_slice()).await?;
-    let wallet = pay(ctx, guild, outcome, bet).await?;
+    let wallet = pay(ctx, guild, outcome, bet, hold).await?;
     let finished = CreateInteractionResponseMessage::new()
         .embed(bj_embed(guild, &player, &dealer, false, Some((outcome, bet, wallet))))
         .components(buttons(true));
@@ -494,17 +490,13 @@ pub async fn blackjack(
 }
 
 /// Oyun sonucunu öder; güncel cüzdanı döner.
-async fn pay(ctx: Context<'_>, guild: GuildId, outcome: Outcome, bet: i64) -> Result<i64, Error> {
-    let db = &ctx.data().db;
+async fn pay(ctx: Context<'_>, guild: GuildId, outcome: Outcome, bet: i64, hold: i64) -> Result<i64, Error> {
     let payout = i64::try_from(outcome.payout(u64::try_from(bet)?))?;
+    // Kayıp artışı varsa iade cüzdana eklenir (blackjack sonucunda ayrıca yazılmaz).
+    let paid = if payout > 0 { payout } else { loss_back(ctx, guild, bet).await?.0 };
+    let wallet = settle(ctx, guild, hold, paid).await?;
     record_gamble(ctx, guild, "blackjack", payout - bet).await;
-    if payout > 0 {
-        Ok(economy::add(db, guild, ctx.author().id, payout).await?)
-    } else {
-        // Kayıp artışı varsa iade cüzdana eklenir (blackjack sonucunda ayrıca yazılmaz).
-        let wallet = economy::account(db, guild, ctx.author().id).await?.wallet;
-        Ok(refund_loss(ctx, guild, bet).await?.map_or(wallet, |(w, _)| w))
-    }
+    Ok(wallet)
 }
 
 /// Kumar istatistiği (oyun başına oynanan, kazanılan, net). Yazılamazsa oyun etkilenmez.
@@ -720,28 +712,28 @@ pub async fn satin_al(
 async fn use_item(ctx: Context<'_>, guild: GuildId, item: &economy::ShopItem) -> Result<(), Error> {
     let db = &ctx.data().db;
     let user = ctx.author().id;
-    if item.consume {
-        if economy::take_items(db, guild, user, item.id, 1).await?.is_none() {
-            return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
-        }
-    } else if economy::owned(db, guild, user, item.id).await? == 0 {
+    if economy::owned(db, guild, user, item.id).await? == 0 {
         return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
     }
     if let Some(role) = item.role() {
         if let Err(e) = ctx.http().add_member_role(guild, user, role, Some("Mağaza ürünü kullanıldı")).await {
-            if item.consume {
-                economy::give_items(db, guild, user, item.id, 1).await?;
-            }
             tracing::warn!(guild = %guild, role = %role, error = %e, "Ürün rolü verilemedi");
-            return reply_private(ctx, "❌ Rol verilemedi, ürün envanterine geri kondu. (Botun rolü bu rolün üstünde olmalı.)").await;
+            return reply_private(ctx, "❌ Rol verilemedi, ürün envanterinde duruyor. (Botun rolü bu rolün üstünde olmalı.)").await;
         }
     }
+    // Ürün ve içinden çıkan ödül tek işlem: ödül verilemezse ürün envanterde kalır.
+    let mut tx = db.begin().await?;
+    if item.consume && economy::take_items(&mut tx, guild, user, item.id, 1).await?.is_none() {
+        return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
+    }
+    let applied = items::apply(&mut tx, &ctx.data().redis, guild, user, item).await?;
+    tx.commit().await?;
     let mut text = item
         .use_message
         .as_deref()
         .filter(|m| !m.trim().is_empty())
         .map_or_else(|| format!("{} **{}** kullandı! ✨", user.mention(), item.name), |m| economy::item_message(m, user, &item.name, 1));
-    match items::apply(db, &ctx.data().redis, guild, user, item).await? {
+    match applied {
         Some(Applied::Potion { percent, hours }) => text.push_str(&format!("\n🧪 {hours} saat boyunca **%{percent}** ek XP.")),
         Some(Applied::Padlock { hours }) => text.push_str(&format!("\n🔒 {hours} saat boyunca cüzdanın soyguna karşı kilitli (ilk denemede kırılır).")),
         Some(Applied::Money(amount)) => text.push_str(&format!("\n💰 İçinden **{}** çıktı!", cash(guild, amount))),
@@ -1233,7 +1225,7 @@ async fn eko_urun_al(
         return reply_private(ctx, format!("❌ **{name}** adında ürün yok.")).await;
     };
     let n = quantity.unwrap_or(1);
-    let text = match economy::take_items(db, guild, user.id, item.id, n).await? {
+    let text = match economy::take_items(&mut *db.acquire().await?, guild, user.id, item.id, n).await? {
         Some(left) => format!("✅ {} adlı üyeden **{}** ×{n} alındı (kalan {left}).", user.id.mention(), item.name),
         None => format!("❌ {} adlı üyede {n} tane **{}** yok.", user.id.mention(), item.name),
     };

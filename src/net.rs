@@ -180,12 +180,12 @@ pub fn discord_http(token: &str, client: reqwest::Client) -> serenity::Http {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{dm_closed, refused, serenity};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    /// Verilen cevabı dönen sahte Discord'a DM kanalı açtırır, hatayı döner.
-    async fn error_for(status: Option<&str>) -> anyhow::Result<serenity::Error> {
+    /// Her isteğe verilen durumla cevap veren sahte Discord (`None`: bağlantı kurulamıyor).
+    pub(crate) async fn fake_discord(status: Option<&str>) -> anyhow::Result<serenity::Http> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         if let Some(status) = status.map(str::to_owned) {
@@ -200,7 +200,11 @@ mod tests {
         } else {
             drop(listener);
         }
-        let http = serenity::HttpBuilder::new("MQ.sahte.deneme").proxy(format!("http://{address}")).ratelimiter_disabled(true).build();
+        Ok(serenity::HttpBuilder::new("MQ.sahte.deneme").proxy(format!("http://{address}")).ratelimiter_disabled(true).build())
+    }
+
+    async fn error_for(status: Option<&str>) -> anyhow::Result<serenity::Error> {
+        let http = fake_discord(status).await?;
         match serenity::UserId::new(1).create_dm_channel(&http).await {
             Ok(_) => anyhow::bail!("hata bekleniyordu"),
             Err(e) => Ok(e),

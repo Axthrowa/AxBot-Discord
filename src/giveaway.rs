@@ -10,7 +10,7 @@ use poise::serenity_prelude::{
     GuildId, Http, Mentionable, MessageId, RoleId, UserId,
 };
 use sqlx::PgPool;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::data::Data;
 use crate::db::snowflake;
@@ -267,59 +267,85 @@ struct Row {
     ends_unix: i64,
     money_prize: i64,
     xp_prize: i64,
+    ended: bool,
+    winners: Vec<i64>,
+    entry_count: i64,
+}
+
+/// "Kazananlar seçildi ama duyurulamadı" işareti: sonraki deneme yalnız duyurur.
+fn unannounced_key(id: i64) -> String {
+    format!("cekilis:duyurulmadi:{id}")
 }
 
 /// Çekilişi bitirir (zamanlayıcıdan veya `/çekiliş bitir` ile). Zaten bittiyse bir şey yapmaz.
+/// Kazananlar ve para ödülü tek işlemde yazılır; duyuru ağ hatasıyla gidemezse hata döner ve
+/// yeniden çağrıldığında aynı kazananlar duyurulur.
 pub async fn end(http: &Http, db: &PgPool, payout: &Payout<'_>, id: i64) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
     let row: Option<Row> = sqlx::query_as(
-        "UPDATE giveaways SET ended = TRUE WHERE id = $1 AND NOT ended
-         RETURNING guild_id, channel_id, message_id, host_id, prize, winner_count,
-                   EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix, money_prize, xp_prize",
+        "SELECT guild_id, channel_id, message_id, host_id, prize, winner_count,
+                EXTRACT(EPOCH FROM ends_at)::BIGINT AS ends_unix, money_prize, xp_prize, ended, winners,
+                (SELECT COUNT(*) FROM giveaway_entries WHERE giveaway_id = $1) AS entry_count
+         FROM giveaways WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
         return Ok(());
     };
-
-    let winners = draw(db, id, usize::try_from(row.winner_count).unwrap_or(1), &[]).await?;
-    let winner_ids: Vec<i64> = winners.iter().map(|w| snowflake(w.get())).collect::<Result<_, _>>()?;
-    sqlx::query("UPDATE giveaways SET winners = $1 WHERE id = $2")
-        .bind(&winner_ids)
-        .bind(id)
-        .execute(db)
-        .await?;
-
-    let entry_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM giveaway_entries WHERE giveaway_id = $1")
-        .bind(id)
-        .fetch_one(db)
-        .await?;
     let channel = ChannelId::new(to_id(Some(row.channel_id)).ok_or_else(|| anyhow!("geçersiz kanal"))?);
     let host = UserId::new(to_id(Some(row.host_id)).ok_or_else(|| anyhow!("geçersiz yetkili"))?);
+    let guild_id = GuildId::new(to_id(Some(row.guild_id)).ok_or_else(|| anyhow!("geçersiz sunucu"))?);
+
+    let winners = if row.ended {
+        tx.rollback().await?;
+        let waiting: i64 = redis::cmd("DEL").arg(unannounced_key(id)).query_async(&mut payout.redis.clone()).await?;
+        if waiting == 0 {
+            return Ok(());
+        }
+        row.winners.iter().filter_map(|w| to_id(Some(*w))).map(UserId::new).collect()
+    } else {
+        let winners = draw(&mut *tx, id, usize::try_from(row.winner_count).unwrap_or(1), &[]).await?;
+        crown(&mut tx, guild_id, id, &[], &winners, row.money_prize).await?;
+        tx.commit().await?;
+        give_xp(db, payout, guild_id, &winners, row.xp_prize).await;
+        winners
+    };
 
     if let Some(message_id) = to_id(row.message_id).map(MessageId::new) {
         let edit = EditMessage::new()
-            .embed(ended_embed(id, &row.prize, host, &winners, entry_count, row.ends_unix))
+            .embed(ended_embed(id, &row.prize, host, &winners, row.entry_count, row.ends_unix))
             .components(vec![button(id, true)]);
         // Mesaj silinmiş olabilir; sonuç yine duyurulur.
         let _ = channel.edit_message(http, message_id, edit).await;
     }
-    announce(http, channel, id, &row.prize, &winners, false).await?;
-    let guild_id = GuildId::new(to_id(Some(row.guild_id)).ok_or_else(|| anyhow!("geçersiz sunucu"))?);
-    pay(http, db, payout, guild_id, channel, &winners, (row.money_prize, row.xp_prize)).await?;
+    if let Err(e) = announce(http, channel, id, &row.prize, &winners, false).await {
+        if !crate::net::refused(&e) {
+            let kept: redis::RedisResult<()> = redis::cmd("SET").arg(unannounced_key(id)).arg(1).arg("EX").arg(7 * 86_400).query_async(&mut payout.redis.clone()).await;
+            if let Err(e) = kept {
+                warn!(giveaway = id, error = %e, "Çekiliş duyurusu yeniden denenmeyecek");
+            }
+            return Err(e.into());
+        }
+        // Kanal silinmiş ya da yetki yok: ödüller verildi, duyuru yapılamaz.
+        warn!(guild = row.guild_id, giveaway = id, error = %e, "Çekiliş duyurulamadı");
+        return Ok(());
+    }
+    say_prizes(http, guild_id, channel, &winners, (row.money_prize, row.xp_prize)).await;
     info!(guild = row.guild_id, giveaway = id, winners = winners.len(), "Çekiliş bitti");
     Ok(())
 }
 
 /// Bitmiş çekiliş için yeni kazanan(lar) seçer; önceki kazananlar hariç tutulur.
 pub async fn reroll(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, id: i64, count: u32) -> anyhow::Result<Vec<UserId>> {
+    let mut tx = db.begin().await?;
     let row: Option<(i64, String, bool, Vec<i64>, i64, i64)> = sqlx::query_as(
-        "SELECT channel_id, prize, ended, winners, money_prize, xp_prize FROM giveaways WHERE id = $1 AND guild_id = $2",
+        "SELECT channel_id, prize, ended, winners, money_prize, xp_prize FROM giveaways WHERE id = $1 AND guild_id = $2 FOR UPDATE",
     )
     .bind(id)
     .bind(snowflake(guild_id.get())?)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some((channel, prize, ended, previous, money, xp)) = row else {
         bail!("çekiliş bulunamadı");
@@ -329,28 +355,49 @@ pub async fn reroll(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: Gui
     }
 
     let previous: Vec<UserId> = previous.into_iter().filter_map(|w| to_id(Some(w))).map(UserId::new).collect();
-    let winners = draw(db, id, usize::try_from(count).unwrap_or(1), &previous).await?;
     let channel = ChannelId::new(to_id(Some(channel)).ok_or_else(|| anyhow!("geçersiz kanal"))?);
-    announce(http, channel, id, &prize, &winners, true).await?;
+    let winners = draw(&mut *tx, id, usize::try_from(count).unwrap_or(1), &previous).await?;
     // Yeni kazananlar da ödülü alır; sonraki yeniden çekmede tekrar seçilmesinler diye listeye eklenir.
-    let all: Vec<i64> = previous.iter().chain(&winners).map(|w| snowflake(w.get())).collect::<Result<_, _>>()?;
-    sqlx::query("UPDATE giveaways SET winners = $1 WHERE id = $2").bind(&all).bind(id).execute(db).await?;
-    pay(http, db, payout, guild_id, channel, &winners, (money, xp)).await?;
+    crown(&mut tx, guild_id, id, &previous, &winners, money).await?;
+    tx.commit().await?;
+    give_xp(db, payout, guild_id, &winners, xp).await;
+    if let Err(e) = announce(http, channel, id, &prize, &winners, true).await {
+        warn!(guild = %guild_id, giveaway = id, error = %e, "Yeni kazanan duyurulamadı");
+        let names = winners.iter().map(|w| w.mention().to_string()).collect::<Vec<_>>().join(", ");
+        bail!("yeni kazanan seçildi ama kanalda duyurulamadı: {names}");
+    }
+    say_prizes(http, guild_id, channel, &winners, (money, xp)).await;
     Ok(winners)
 }
 
-/// Kazananlara para ve XP ödülünü verir, kanala tek satır yazar.
-async fn pay(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, channel: ChannelId, winners: &[UserId], (money, xp): (i64, i64)) -> anyhow::Result<()> {
-    if winners.is_empty() || (money <= 0 && xp <= 0) {
-        return Ok(());
+/// Kazananları kaydeder ve para ödüllerini cüzdanlara ekler.
+async fn crown(db: &mut sqlx::PgConnection, guild_id: GuildId, id: i64, previous: &[UserId], winners: &[UserId], money: i64) -> anyhow::Result<()> {
+    let all: Vec<i64> = previous.iter().chain(winners).map(|w| snowflake(w.get())).collect::<Result<_, _>>()?;
+    sqlx::query("UPDATE giveaways SET ended = TRUE, winners = $1 WHERE id = $2").bind(&all).bind(id).execute(&mut *db).await?;
+    if money > 0 {
+        for winner in winners {
+            crate::economy::add(&mut *db, guild_id, *winner, money).await?;
+        }
+    }
+    Ok(())
+}
+
+/// XP Redis'te tutulduğu için para ile aynı işlemde verilemez; biri verilemezse öbürleri etkilenmez.
+async fn give_xp(db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, winners: &[UserId], xp: i64) {
+    if xp <= 0 {
+        return;
     }
     for winner in winners {
-        if money > 0 {
-            crate::economy::add(db, guild_id, *winner, money).await?;
+        if let Err(e) = payout.leveling.add_xp(db, payout.redis, guild_id, *winner, xp).await {
+            warn!(guild = %guild_id, user = %winner, xp, error = ?e, "Çekiliş XP ödülü verilemedi");
         }
-        if xp > 0 {
-            payout.leveling.add_xp(db, payout.redis, guild_id, *winner, xp).await?;
-        }
+    }
+}
+
+/// Verilen ödülleri kanala tek satır yazar.
+async fn say_prizes(http: &Http, guild_id: GuildId, channel: ChannelId, winners: &[UserId], (money, xp): (i64, i64)) {
+    if winners.is_empty() || (money <= 0 && xp <= 0) {
+        return;
     }
     let mut parts = Vec::new();
     if money > 0 {
@@ -360,7 +407,6 @@ async fn pay(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, c
         parts.push(format!("✨ **{xp} XP**"));
     }
     let _ = channel.say(http, format!("Kazananlara verildi: {}", parts.join(" + "))).await;
-    Ok(())
 }
 
 /// Bu sunucudaki bitmemiş çekilişin numarası geçerli mi?
@@ -373,7 +419,7 @@ pub async fn is_active(db: &PgPool, guild_id: GuildId, id: i64) -> anyhow::Resul
     Ok(active.unwrap_or(false))
 }
 
-async fn draw(db: &PgPool, id: i64, count: usize, exclude: &[UserId]) -> anyhow::Result<Vec<UserId>> {
+async fn draw(db: impl sqlx::PgExecutor<'_>, id: i64, count: usize, exclude: &[UserId]) -> anyhow::Result<Vec<UserId>> {
     let entries: Vec<(i64, i32)> = sqlx::query_as("SELECT user_id, weight FROM giveaway_entries WHERE giveaway_id = $1")
         .bind(id)
         .fetch_all(db)
@@ -408,6 +454,7 @@ fn weighted_pick(mut pool: Vec<(UserId, u64)>, count: usize, below: impl Fn(u64)
     picked
 }
 
+#[allow(clippy::result_large_err)] // `net::refused` hatanın kendisine bakar
 async fn announce(
     http: &Http,
     channel: ChannelId,
@@ -415,7 +462,7 @@ async fn announce(
     prize: &str,
     winners: &[UserId],
     reroll: bool,
-) -> anyhow::Result<()> {
+) -> serenity::Result<()> {
     let prefix = if reroll { "🔄 Yeniden çekildi! " } else { "" };
     let content = if winners.is_empty() {
         format!("{prefix}😔 **{prize}** çekilişinde (#{id}) seçilebilecek katılımcı yok.")
@@ -514,5 +561,60 @@ mod tests {
         assert!(unmet(&req, &[role], 5, 29).is_some_and(|r| r.contains("günlük")));
         assert_eq!(unmet(&req, &[role], 5, 30), None);
         assert_eq!(unmet(&Requirements::default(), &[], 0, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// `cargo test live_giveaway_survives_an_outage -- --ignored` (`DATABASE_URL` ve `REDIS_URL`; önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_giveaway_survives_an_outage() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let leveling = crate::leveling::Leveling::new();
+        let payout = Payout { leveling: &leveling, redis: &redis };
+        let (guild, winner) = (GuildId::new(1), UserId::new(31));
+        let new = || async {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO giveaways (guild_id, channel_id, host_id, prize, winner_count, ends_at, money_prize) VALUES (1, 5, 6, 'deneme', 1, now(), 700) RETURNING id",
+            )
+            .fetch_one(&db)
+            .await?;
+            sqlx::query("INSERT INTO giveaway_entries (giveaway_id, user_id) VALUES ($1, 31)").bind(id).execute(&db).await?;
+            anyhow::Ok(id)
+        };
+        let wallet = || async { anyhow::Ok(crate::economy::account(&db, guild, winner).await?.wallet) };
+        let waiting = |id: i64| {
+            let mut conn = redis.clone();
+            async move { redis::cmd("EXISTS").arg(unannounced_key(id)).query_async::<bool>(&mut conn).await }
+        };
+        let start = wallet().await?;
+        let down = crate::net::tests::fake_discord(None).await?;
+        let forbidden = crate::net::tests::fake_discord(Some("403 Forbidden")).await?;
+
+        // Discord'a ulaşılamıyor: ödül bir kez verilir, duyuru bekler.
+        let id = new().await?;
+        for _ in 0..2 {
+            assert!(end(&down, &db, &payout, id).await.is_err());
+            assert_eq!(wallet().await?, start + 700);
+            assert!(waiting(id).await?);
+        }
+        // Kanala yazma yetkisi yok: ısrar edilmez.
+        end(&forbidden, &db, &payout, id).await?;
+        assert!(!waiting(id).await?);
+        end(&down, &db, &payout, id).await?;
+        assert_eq!(wallet().await?, start + 700);
+
+        // Yetki baştan yoksa da ödül verilir.
+        let second = new().await?;
+        end(&forbidden, &db, &payout, second).await?;
+        assert_eq!(wallet().await?, start + 1400);
+
+        sqlx::query("DELETE FROM giveaways WHERE id = ANY($1)").bind([id, second]).execute(&db).await?;
+        sqlx::query("DELETE FROM economy_accounts WHERE guild_id = 1 AND user_id = 31").execute(&db).await?;
+        Ok(())
     }
 }

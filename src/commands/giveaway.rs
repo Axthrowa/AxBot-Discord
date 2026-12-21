@@ -122,7 +122,12 @@ async fn bitir(
         return reply_private(ctx, format!("#{numara} numaralı aktif bir çekiliş yok.")).await;
     }
     let payout = giveaway::Payout { leveling: &data.leveling, redis: &data.redis };
-    giveaway::end(ctx.http(), &data.db, &payout, numara).await?;
+    if let Err(e) = giveaway::end(ctx.http(), &data.db, &payout, numara).await {
+        tracing::warn!(guild = %guild_id, giveaway = numara, error = ?e, "Çekiliş tamamlanamadı, 1 dk sonra yeniden denenecek");
+        let retry_at = serenity::Timestamp::now().unix_timestamp() + 60;
+        data.scheduler.schedule(retry_at, &crate::scheduler::Task::GiveawayEnd { giveaway_id: numara }).await?;
+        return reply_private(ctx, format!("⚠️ Çekiliş #{numara} şu an tamamlanamadı; 1 dakika sonra kendiliğinden yeniden denenecek.")).await;
+    }
     reply_private(ctx, format!("✅ Çekiliş #{numara} bitirildi.")).await
 }
 

@@ -119,8 +119,8 @@ pub enum Applied {
     Item(String),
 }
 
-/// Etkiyi uygular. Para ödülü cüzdana eklenir.
-pub async fn apply(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id: GuildId, user: UserId, item: &ShopItem) -> anyhow::Result<Option<Applied>> {
+/// Etkiyi uygular. Para ödülü cüzdana eklenir. Ürünü envanterden düşen işlemin içinde çağrılır.
+pub async fn apply(db: &mut sqlx::PgConnection, redis: &redis::aio::ConnectionManager, guild_id: GuildId, user: UserId, item: &ShopItem) -> anyhow::Result<Option<Applied>> {
     let Some(effect) = item.effect.as_deref().and_then(Effect::from_key) else {
         return Ok(None);
     };
@@ -144,22 +144,22 @@ pub async fn apply(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id:
         }
         Effect::Money => {
             let amount = item.effect_value.max(0);
-            super::add(db, guild_id, user, amount).await?;
+            super::add(&mut *db, guild_id, user, amount).await?;
             Applied::Money(amount)
         }
         Effect::Lootbox => {
             // %30 ihtimalle (varsa) mağazadan rastgele kullanılabilir ürün, yoksa değerin yarısı ile iki katı arası para.
-            let prizes: Vec<ShopItem> = super::shop(db, guild_id).await?.into_iter().filter(|i| i.usable && i.id != item.id && i.effect.as_deref() != Some("lootbox")).collect();
+            let prizes: Vec<ShopItem> = super::shop(&mut *db, guild_id).await?.into_iter().filter(|i| i.usable && i.id != item.id && i.effect.as_deref() != Some("lootbox")).collect();
             let pick = usize::try_from(rand_util::below(prizes.len() as u64)).unwrap_or(0);
             match prizes.get(pick).filter(|_| rand_util::below(100) < 30) {
                 Some(prize) => {
-                    super::give_items(db, guild_id, user, prize.id, 1).await?;
+                    super::give_items(&mut *db, guild_id, user, prize.id, 1).await?;
                     Applied::Item(prize.name.clone())
                 }
                 None => {
                     let base = item.effect_value.max(2);
                     let amount = base / 2 + i64::try_from(rand_util::below(u64::try_from(base * 2 - base / 2 + 1)?))?;
-                    super::add(db, guild_id, user, amount).await?;
+                    super::add(&mut *db, guild_id, user, amount).await?;
                     Applied::Money(amount)
                 }
             }
@@ -287,12 +287,12 @@ pub async fn craft(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64) -
 mod tests {
     use super::*;
 
-    /// `cargo test live_potion_survives_a_restart -- --ignored` (`REDIS_URL` gerekir; yalnız kendi deneme anahtarını yazar ve siler).
+    /// `cargo test live_potion_survives_a_restart -- --ignored` (`REDIS_URL` ve `DATABASE_URL` gerekir; yalnız kendi deneme anahtarını yazar ve siler).
     #[tokio::test]
     #[ignore = "gerçek Redis gerekir"]
     async fn live_potion_survives_a_restart() -> anyhow::Result<()> {
         let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
-        let db = PgPool::connect_lazy("postgres://yok@127.0.0.1:1/yok")?;
+        let db = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
         let (guild, user) = (GuildId::new(1), UserId::new(1));
         let item = ShopItem {
             id: 1,
@@ -311,7 +311,7 @@ mod tests {
             effect_value: 50,
             effect_hours: 2,
         };
-        apply(&db, &redis, guild, user, &item).await?;
+        apply(&mut *db.acquire().await?, &redis, guild, user, &item).await?;
         assert_eq!(xp_percent(guild, user), 150);
         POTIONS.clear();
         assert_eq!(xp_percent(guild, user), 100);

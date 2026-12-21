@@ -128,22 +128,36 @@ impl Scheduler {
         Ok(id)
     }
 
-    /// Cüzdandan alınmış bahsi oyun bitene kadar güvenceye alır; dönen kimlikler oyun sonunda `release_bets`e verilir.
-    pub async fn hold_bet(&self, guild: GuildId, user: UserId, amount: i64) -> Option<i64> {
+    /// Bahsi cüzdandan alır ve aynı işlemde güvenceye yazar: oyun yarıda kalırsa para geri döner.
+    /// Dönen kimlik oyun sonunda `settle_bets`e verilir; para yetmiyorsa `None`.
+    pub async fn place_bet(&self, guild: GuildId, user: UserId, amount: i64) -> anyhow::Result<Option<i64>> {
         let task = Task::BetRefund { guild_id: guild.get(), user_id: user.get(), amount };
-        match self.schedule(Utc::now().timestamp() + BET_HOLD_SECS, &task).await {
-            Ok(id) => Some(id),
-            Err(e) => {
-                warn!(guild = %guild, error = ?e, "Bahis güvenceye alınamadı; bot oyun ortasında kapanırsa iade edilmez");
-                None
-            }
+        let mut tx = self.db.begin().await?;
+        if crate::economy::spend(&mut *tx, guild, user, amount).await?.is_none() {
+            return Ok(None);
         }
+        let id: i64 = sqlx::query_scalar("INSERT INTO scheduled_tasks (run_at, payload) VALUES (now() + make_interval(secs => $1), $2) RETURNING id")
+            .bind(BET_HOLD_SECS as f64)
+            .bind(Json(&task))
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(id))
     }
 
-    /// Oyun bitti: ödemeden önce çağrılır, iade görevleri silinir.
-    pub async fn release_bets(&self, holds: &[i64]) -> anyhow::Result<u64> {
-        let done = sqlx::query("DELETE FROM scheduled_tasks WHERE id = ANY($1)").bind(holds).execute(&self.db).await?;
-        Ok(done.rows_affected())
+    /// Oyun bitti: güvenceler silinir ve her oyuncuya `payout` eklenir (tek işlem; kaybedildiyse 0).
+    /// Son oyuncunun cüzdanını döner. Hata olursa bahisler süreleri dolunca iade edilir.
+    pub async fn settle_bets(&self, holds: &[i64], guild: GuildId, users: &[UserId], payout: i64) -> anyhow::Result<i64> {
+        let mut tx = self.db.begin().await?;
+        let held = sqlx::query("DELETE FROM scheduled_tasks WHERE id = ANY($1)").bind(holds).execute(&mut *tx).await?.rows_affected();
+        // İade edilmiş bahis bir de kazanç almasın.
+        anyhow::ensure!(usize::try_from(held)? == holds.len(), "bahis daha önce iade edilmiş");
+        let mut wallet = 0;
+        for user in users {
+            wallet = crate::economy::add(&mut *tx, guild, *user, payout).await?;
+        }
+        tx.commit().await?;
+        Ok(wallet)
     }
 
     /// Açılışta: bekleyen iadelerin oyunları önceki süreçle birlikte bitti, hemen ödenir.
@@ -439,13 +453,21 @@ mod tests {
         let url = std::env::var("DATABASE_URL")?;
         let db = crate::db::connect(&crate::config::DatabaseConfig { url, max_connections: 2 }).await?;
         let scheduler = Scheduler::new(db.clone());
-        let hold = |amount| scheduler.hold_bet(GuildId::new(1), UserId::new(11), amount);
-        let (Some(finished), Some(lost)) = (hold(100).await, hold(250).await) else { anyhow::bail!("bahis tutulamadı") };
+        let (guild, player) = (GuildId::new(1), UserId::new(11));
+        let wallet = || async { anyhow::Ok(crate::economy::account(&db, guild, player).await?.wallet) };
+        crate::economy::add(&db, guild, player, 1000).await?;
+        let start = wallet().await?;
+        assert_eq!(scheduler.place_bet(guild, player, start + 1).await?, None, "para yetmiyorsa bahis alınmaz");
+        let (Some(finished), Some(lost)) = (scheduler.place_bet(guild, player, 100).await?, scheduler.place_bet(guild, player, 250).await?) else {
+            anyhow::bail!("bahis alınamadı")
+        };
+        assert_eq!(wallet().await?, start - 350);
         let due = |id: i64| sqlx::query_scalar::<_, bool>("SELECT run_at <= now() FROM scheduled_tasks WHERE id = $1").bind(id).fetch_optional(&db);
 
         assert_eq!(due(finished).await?, Some(false), "süren oyunun bahsi iade edilmez");
-        assert_eq!(scheduler.release_bets(&[finished]).await?, 1);
-        assert_eq!(scheduler.release_bets(&[finished]).await?, 0);
+        assert_eq!(scheduler.settle_bets(&[finished], guild, &[player], 200).await?, start - 150);
+        assert!(scheduler.settle_bets(&[finished], guild, &[player], 200).await.is_err(), "aynı oyun iki kez ödenmez");
+        assert_eq!(wallet().await?, start - 150);
         assert_eq!(due(finished).await?, None);
 
         assert!(scheduler.refund_lost_games().await? >= 1);

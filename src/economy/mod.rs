@@ -740,7 +740,7 @@ pub async fn give_items(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: 
 }
 
 /// Envanterden `n` adet düşer (yetmezse hiçbir şey yapmaz). Kalan adedi döner.
-pub async fn take_items(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64, n: i32) -> anyhow::Result<Option<i32>> {
+pub async fn take_items(db: &mut sqlx::PgConnection, guild_id: GuildId, user: UserId, item_id: i64, n: i32) -> anyhow::Result<Option<i32>> {
     let (g, u) = ids(guild_id, user)?;
     let left: Option<i32> = sqlx::query_scalar(
         "UPDATE economy_inventory SET quantity = quantity - $4
@@ -750,7 +750,7 @@ pub async fn take_items(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i
     .bind(u)
     .bind(item_id)
     .bind(n)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     if left == Some(0) {
         sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1 AND user_id = $2 AND item_id = $3 AND quantity = 0")
@@ -827,7 +827,7 @@ impl ShopItem {
 
 pub const MAX_SHOP_ITEMS: i64 = 25;
 
-pub async fn shop(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<ShopItem>> {
+pub async fn shop(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId) -> anyhow::Result<Vec<ShopItem>> {
     Ok(sqlx::query_as(item_sql!("WHERE guild_id = $1 ORDER BY price, name"))
         .bind(snowflake(guild_id.get())?)
         .fetch_all(db)
@@ -990,7 +990,7 @@ mod live_tests {
         assert!(matches!(buy(&db, guild, b, &tea, 3).await?, Buy::NoStock { left: 2 }));
         assert!(gift(&db, guild, a, b, tea_id).await?);
         assert_eq!(owned(&db, guild, b, tea_id).await?, 1);
-        assert_eq!(take_items(&db, guild, b, tea_id, 1).await?, Some(0));
+        assert_eq!(take_items(&mut *db.acquire().await?, guild, b, tea_id, 1).await?, Some(0));
         assert_eq!(owned(&db, guild, b, tea_id).await?, 0);
         // Son adet de hediye edilir ve üretimde harcanır.
         assert!(gift(&db, guild, a, b, tea_id).await?);

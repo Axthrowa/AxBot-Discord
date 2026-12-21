@@ -199,7 +199,14 @@ pub async fn on_button(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio:
         return Ok(());
     };
     let user = interaction.user.id;
-    let wallet = super::add(db, guild_id, user, amount).await?;
+    let wallet = match super::add(db, guild_id, user, amount).await {
+        Ok(wallet) => wallet,
+        Err(e) => {
+            // Para verilemedi: sandık yeniden açılabilir kalır.
+            let _: redis::RedisResult<()> = redis::cmd("SET").arg(crate_key(guild_id, id)).arg(amount).arg("EX").arg(CRATE_KEEP_SECS).query_async(&mut redis.clone()).await;
+            return Err(e);
+        }
+    };
     let embed = CreateEmbed::new()
         .title("📦 Sandık açıldı")
         .description(format!("{} kaptı ve **{}** kazandı! Cüzdan: {}", user.mention(), super::cash(guild_id, amount), super::cash(guild_id, wallet)))

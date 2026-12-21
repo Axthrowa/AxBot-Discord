@@ -608,17 +608,33 @@ pub async fn baskin(ctx: Context<'_>) -> Result<(), Error> {
         return Ok(());
     }
     // Son vuruş: herkes hasarı oranında havuzdan pay alır.
-    let all: std::collections::HashMap<String, i64> = redis::cmd("HGETALL").arg(&key).query_async(&mut conn).await.unwrap_or_default();
-    let mut lines = Vec::new();
-    let mut ranked: Vec<(u64, i64)> = all.iter().filter_map(|(k, v)| k.parse::<u64>().ok().map(|u| (u, *v))).collect();
-    ranked.sort_by_key(|(_, d)| std::cmp::Reverse(*d));
-    for (u, dealt) in &ranked {
-        let share = (BOSS_POOL * dealt / now.max(1)).clamp(10, 1_000);
-        let _ = crate::economy::add(&ctx.data().db, guild, UserId::new(*u), share).await;
-        if lines.len() < 10 {
-            lines.push(format!("<@{u}> — {dealt} hasar · +{}", crate::economy::cash(guild, share)));
+    let share = |dealt: i64| (BOSS_POOL * dealt / now.max(1)).clamp(10, 1_000);
+    let paid = async {
+        let all: std::collections::HashMap<String, i64> = redis::cmd("HGETALL").arg(&key).query_async(&mut conn.clone()).await?;
+        let mut ranked: Vec<(u64, i64)> = all.iter().filter_map(|(k, v)| k.parse::<u64>().ok().map(|u| (u, *v))).collect();
+        ranked.sort_by_key(|(_, d)| std::cmp::Reverse(*d));
+        let mut tx = ctx.data().db.begin().await?;
+        for (u, dealt) in &ranked {
+            crate::economy::add(&mut *tx, guild, UserId::new(*u), share(*dealt)).await?;
         }
-    }
+        tx.commit().await?;
+        anyhow::Ok(ranked)
+    };
+    let ranked = match paid.await {
+        Ok(ranked) => ranked,
+        Err(e) => {
+            // Ödül dağıtılamadı: son vuruş geri alınır, boss yeniden devrilebilir.
+            tracing::warn!(guild = %guild, error = ?e, "Baskın ödülleri verilemedi");
+            let _: redis::RedisResult<()> = redis::pipe()
+                .cmd("HINCRBY").arg(&key).arg("toplam").arg(-damage).ignore()
+                .cmd("HINCRBY").arg(&key).arg(user.get()).arg(-damage).ignore()
+                .cmd("DEL").arg(format!("baskin-cd:{guild}:{user}")).ignore()
+                .query_async(&mut conn)
+                .await;
+            return reply_private(ctx, "❌ Ödüller şu an dağıtılamadı, son vuruşun geri alındı. Birazdan yeniden vur.").await;
+        }
+    };
+    let lines: Vec<String> = ranked.iter().take(10).map(|(u, dealt)| format!("<@{u}> — {dealt} hasar · +{}", crate::economy::cash(guild, share(*dealt)))).collect();
     let text = format!("{hit}\n\n🏆 **{name} yenildi!** {} kahraman katıldı.\n{}", ranked.len(), lines.join("\n"));
     ctx.send(CreateReply::default().embed(game_embed(&format!("{emoji} {name}"), text)).allowed_mentions(serenity::CreateAllowedMentions::new())).await?;
     Ok(())

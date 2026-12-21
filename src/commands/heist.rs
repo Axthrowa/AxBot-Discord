@@ -48,10 +48,10 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
         return reply_private(ctx, format!("🚓 Banka alarmda; **{}** sonra yeni bir soygun planlanabilir.", economy::format_wait(Duration::from_secs(u64::try_from(left).unwrap_or(0))))).await;
     }
     // Başlatan ilk üyedir; payını yatıramıyorsa soygun başlamaz ve bekleme geri alınır.
-    if economy::spend(&data.db, guild_id, ctx.author().id, STAKE).await?.is_none() {
+    let Some(hold) = data.scheduler.place_bet(guild_id, ctx.author().id, STAKE).await? else {
         let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
         return reply_private(ctx, format!("Soygun için cüzdanında en az {} olmalı (giriş payı).", cash(guild_id, STAKE))).await;
-    }
+    };
 
     let id = ctx.id();
     let button = |disabled: bool| vec![CreateActionRow::Buttons(vec![CreateButton::new(format!("soygun:{id}")).label("Ekibe katıl").emoji('🦹').style(ButtonStyle::Danger).disabled(disabled)])];
@@ -79,13 +79,13 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
     let (reply, message) = match sent {
         Ok(sent) => sent,
         Err(e) => {
-            economy::add(&data.db, guild_id, ctx.author().id, STAKE).await?;
+            data.scheduler.settle_bets(&[hold], guild_id, &[ctx.author().id], STAKE).await?;
             let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
             return Err(e.into());
         }
     };
 
-    let mut holds: Vec<i64> = data.scheduler.hold_bet(guild_id, ctx.author().id, STAKE).await.into_iter().collect();
+    let mut holds = vec![hold];
     let deadline = Instant::now() + LOBBY;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -101,23 +101,21 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
             let _ = press.create_response(ctx, note("Zaten ekiptesin.".to_owned())).await;
             continue;
         }
-        if press.user.bot || economy::spend(&data.db, guild_id, press.user.id, STAKE).await?.is_none() {
+        let hold = if press.user.bot { None } else { data.scheduler.place_bet(guild_id, press.user.id, STAKE).await? };
+        let Some(hold) = hold else {
             let _ = press.create_response(ctx, note(format!("Katılmak için cüzdanında {} olmalı.", cash(guild_id, STAKE)))).await;
             continue;
-        }
+        };
         crew.push(press.user.id);
-        holds.extend(data.scheduler.hold_bet(guild_id, press.user.id, STAKE).await);
+        holds.push(hold);
         let _ = press.create_response(ctx, CreateInteractionResponse::UpdateMessage(CreateInteractionResponseMessage::new().embed(lobby(&crew)).components(button(false)))).await;
     }
 
-    data.scheduler.release_bets(&holds).await?;
     let succeeded = crate::rand_util::below(100) < success_chance(crew.len());
     let names = crew.iter().map(|u| format!("<@{u}>")).collect::<Vec<_>>().join(" ");
+    let each = if succeeded { share(crew.len(), crate::rand_util::below(100)) } else { 0 };
+    data.scheduler.settle_bets(&holds, guild_id, &crew, each).await?;
     let result = if succeeded {
-        let each = share(crew.len(), crate::rand_util::below(100));
-        for user in &crew {
-            economy::add(&data.db, guild_id, *user, each).await?;
-        }
         CreateEmbed::new()
             .title("💰 Soygun başarılı!")
             .description(format!("{names}\n\nKasa boşaltıldı! Herkes **{}** aldı (giriş payı dahil).", cash(guild_id, each)))
