@@ -2108,5 +2108,7 @@
  "Yetkili gelen kutusu": "Staff inbox",
  "Bekleyen başvurular, yasak itirazları, üye bildirimleri ve otomatik moderasyon yakalamaları panelde tek sayfada; onayla, reddet ya da mesajı oradan sil.": "Pending applications, ban appeals, member reports and auto-moderation catches on one dashboard page; approve, reject or delete the message there.",
  "Panel telefona kurulabilir": "Install the dashboard on your phone",
- "Paneli telefonda aç, tarayıcı menüsünden \"Ana ekrana ekle\"yi seç: panel kendi simgesiyle, tam ekran açılır.": "Open the dashboard on your phone and choose \"Add to Home screen\" in the browser menu: it opens full screen with its own icon."
+ "Paneli telefonda aç, tarayıcı menüsünden \"Ana ekrana ekle\"yi seç: panel kendi simgesiyle, tam ekran açılır.": "Open the dashboard on your phone and choose \"Add to Home screen\" in the browser menu: it opens full screen with its own icon.",
+ "Herkese açık durum sayfası": "Public status page",
+ "Panel adresinin sonuna /durum yaz: botun çalışıp çalışmadığını ve son 7 günün cevap hızını giriş yapmadan herkes görür.": "Add /durum to the dashboard address: anyone can see whether the bot is up and how fast it answered in the last 7 days, without signing in."
 }

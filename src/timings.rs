@@ -247,6 +247,19 @@ impl Week {
         Ok(Self(days.into_iter().flatten().collect()))
     }
 
+    /// Türün bütün ölçümleri tek özette; ölçüm yoksa `None`.
+    pub fn total(&self, kind: Kind) -> Option<Summary> {
+        let merged: Vec<(String, u32)> = self
+            .0
+            .iter()
+            .filter_map(|(field, count)| {
+                let (head, index) = field.rsplit_once('|')?;
+                (head.split_once('|')?.0 == kind.key()).then(|| (format!("{}||{index}", kind.key()), *count))
+            })
+            .collect();
+        summarize(kind, merged.iter().map(|(field, count)| (field.as_str(), *count))).pop()
+    }
+
     /// Ada göre özet, yavaştan hızlıya.
     pub fn rows(&self, kind: Kind) -> Vec<Summary> {
         summarize(kind, self.0.iter().map(|(field, count)| (field.as_str(), *count)))
@@ -281,6 +294,14 @@ mod tests {
         );
         assert!(rows.iter().all(|r| r.over(300)));
         assert!(!Summary { name: String::new(), count: 1, p50: Some(300), p95: Some(300) }.over(300));
+    }
+
+    #[test]
+    fn total_joins_every_name_of_one_kind() {
+        let field = |name: &str, ms| format!("ilk|{name}|{}", bucket(ms));
+        let week = Week(vec![(field("çal", 90), 90), (field("düğme music", 700), 10), ("komut|çal|3".to_owned(), 50)]);
+        assert_eq!(week.total(Kind::FirstReply), Some(Summary { name: String::new(), count: 100, p50: Some(100), p95: Some(750) }));
+        assert_eq!(week.total(Kind::Web), None);
     }
 
     #[test]

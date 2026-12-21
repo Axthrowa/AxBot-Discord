@@ -1,9 +1,10 @@
 //! Sağlık kontrolü: sunucunun bütün eklenti ayarlarını tarar; silinmiş kanal / rol, eksik izin
 //! (sunucu düzeyinde ve ayarlı kanalların kendi izin üzerine yazmalarında) ve eksik anahtar gibi
-//! sorunları tek sayfada listeler.
+//! sorunları tek sayfada listeler. Botun kendi durumu: `/saglik` (dış izleyici için) ve herkese açık `/durum` sayfası.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -11,7 +12,7 @@ use axum::response::{Html, IntoResponse, Response};
 use poise::serenity_prelude::{ChannelType, GuildId, Permissions};
 use tracing::warn;
 
-use super::pages::{forbidden, layout, GuildNav, Nav, Page};
+use super::pages::{card, forbidden, human_duration, layout, layout_public, upper_ms, GuildNav, Nav, Page};
 use super::{auth, can_manage};
 use crate::setup_report::{self, State as FeatureState};
 use crate::web::{escape, WebState};
@@ -383,18 +384,84 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     Html(layout(&state, &session, Nav::Home, Some(nav), Page { title: "Sağlık kontrolü", body }).await).into_response()
 }
 
-/// Dışarıdan "bot çalışıyor mu" yoklaması: her şey yolundaysa 200, değilse 503. Gizli bilgi içermez.
-pub async fn probe(State(state): State<WebState>) -> Response {
-    let discord = match state.panel.shards.get() {
+/// Botun bağlantıları şu an çalışıyor mu?
+struct Vitals {
+    discord: bool,
+    database: bool,
+    redis: bool,
+    /// Discord'a gidiş dönüş süresi (bağlandıktan sonraki ilk yoklamaya kadar bilinmez).
+    latency: Option<Duration>,
+}
+
+async fn vitals(state: &WebState) -> Vitals {
+    let (discord, latency) = match state.panel.shards.get() {
         Some(manager) => {
             let runners = manager.runners.lock().await;
-            !runners.is_empty() && runners.values().all(|r| r.stage == poise::serenity_prelude::ConnectionStage::Connected)
+            let connected = !runners.is_empty() && runners.values().all(|r| r.stage == poise::serenity_prelude::ConnectionStage::Connected);
+            (connected, runners.values().filter_map(|r| r.latency).max())
         }
-        None => false,
+        None => (false, None),
     };
     let database = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
     let mut conn = state.redis.clone();
     let redis = redis::cmd("PING").query_async::<String>(&mut conn).await.is_ok();
+    Vitals { discord, database, redis, latency }
+}
+
+/// Herkese açık sayfa bu kadar süre yeniden hesaplanmaz: çok istek veritabanını ve Redis'i yormasın.
+const STATUS_FOR: Duration = Duration::from_secs(20);
+static STATUS: tokio::sync::Mutex<Option<(Instant, String)>> = tokio::sync::Mutex::const_new(None);
+
+/// `GET /durum`: herkese açık durum sayfası. Komut ve sunucu adı içermez (özel komut adları sunucuya aittir).
+pub async fn public_status(State(state): State<WebState>) -> Response {
+    let mut saved = STATUS.lock().await;
+    if let Some((_, page)) = saved.as_ref().filter(|(at, _)| at.elapsed() < STATUS_FOR) {
+        return Html(page.clone()).into_response();
+    }
+    let vitals = vitals(&state).await;
+    let week = crate::timings::Week::load(&state.redis).await.inspect_err(|e| warn!(error = %e, "Durum sayfası: süreler okunamadı")).ok();
+    let page = layout_public("Durum", &status_html(&vitals, state.panel.started_at.elapsed(), week.as_ref()));
+    *saved = Some((Instant::now(), page.clone()));
+    Html(page).into_response()
+}
+
+fn status_html(vitals: &Vitals, uptime: Duration, week: Option<&crate::timings::Week>) -> String {
+    use crate::timings::{Kind, STEP_FIRST_SOUND};
+    let badge = |ok: bool| if ok { "<span class=\"badge b-ok\">ÇALIŞIYOR</span>" } else { "<span class=\"badge b-err\">SORUN VAR</span>" };
+    let latency = vitals.latency.map_or_else(|| "—".to_owned(), |l| format!("{} ms", l.as_millis()));
+    let mut out = format!(
+        "<h1>AxBot durumu</h1><p class=\"sub\">Botun şu anki hâli ve son 7 günün hızı</p><div class=\"cards\">{}{}{}{}</div><h2>Hız</h2>",
+        card("Discord bağlantısı", badge(vitals.discord)),
+        card("Veri kaydı", badge(vitals.database && vitals.redis)),
+        card("Çalışma süresi", &human_duration(uptime)),
+        card("Discord gecikmesi", &latency),
+    );
+    let rows = [
+        ("Komut ve düğmelere ilk cevap", week.and_then(|w| w.total(Kind::FirstReply))),
+        ("/çal komutundan ilk sese", week.and_then(|w| w.rows(Kind::Play).into_iter().find(|r| r.name == STEP_FIRST_SOUND))),
+    ];
+    let rows: String = rows
+        .into_iter()
+        .filter_map(|(title, row)| {
+            let row = row?;
+            Some(format!("<tr><td>{title}</td><td>{}</td><td>{}</td><td>{}</td></tr>", row.count, upper_ms(row.p50), upper_ms(row.p95)))
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str("<div class=\"box\">Son 7 günde ölçüm yok.</div>");
+    } else {
+        let _ = write!(
+            out,
+            "<div class=\"overflow-auto\"><table><tr><th>Ne</th><th>Ölçüm</th><th>Tipik</th><th>En yavaş %5</th></tr>{rows}</table></div>\
+             <p class=\"note\">Gerçek kullanımdan ölçülür; süreler üst sınırdır (≤ 300 ms: 250 ile 300 ms arasında).</p>"
+        );
+    }
+    out
+}
+
+/// Dışarıdan "bot çalışıyor mu" yoklaması: her şey yolundaysa 200, değilse 503. Gizli bilgi içermez.
+pub async fn probe(State(state): State<WebState>) -> Response {
+    let Vitals { discord, database, redis, .. } = vitals(&state).await;
     let ok = discord && database && redis;
     let body = serde_json::json!({ "durum": if ok { "calisiyor" } else { "sorun" }, "discord": discord, "veritabani": database, "redis": redis, "calisma_suresi_sn": state.panel.started_at.elapsed().as_secs() });
     let status = if ok { axum::http::StatusCode::OK } else { axum::http::StatusCode::SERVICE_UNAVAILABLE };
@@ -404,6 +471,15 @@ pub async fn probe(State(state): State<WebState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_page_shows_problems_and_missing_data() {
+        let mut vitals = Vitals { discord: true, database: true, redis: true, latency: Some(Duration::from_millis(42)) };
+        let html = status_html(&vitals, Duration::from_secs(90 * 60), None);
+        assert!(html.contains("42 ms") && html.contains("1 sa 30 dk") && html.contains("ölçüm yok") && !html.contains("SORUN VAR"));
+        vitals.redis = false;
+        assert_eq!(status_html(&vitals, Duration::ZERO, None).matches("SORUN VAR").count(), 1);
+    }
 
     #[test]
     fn finds_only_missing_targets() {

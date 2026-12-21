@@ -254,7 +254,7 @@ pub fn forbidden() -> Response {
         .into_response()
 }
 
-fn human_duration(d: Duration) -> String {
+pub fn human_duration(d: Duration) -> String {
     let s = d.as_secs();
     let (days, hours, mins) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
     match (days, hours) {
@@ -277,7 +277,7 @@ pub fn build_time() -> String {
     turkish_time(env!("AXBOT_BUILD_UNIX").parse().unwrap_or(0))
 }
 
-fn card(key: &str, value: &str) -> String {
+pub fn card(key: &str, value: &str) -> String {
     format!("<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{value}</div></div>", escape(key))
 }
 
@@ -547,6 +547,7 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
          <tr><th>Derleme</th><td>{build}</td></tr>\
          <tr><th>Çalıştığı yer</th><td>{place}</td></tr>\
          <tr><th>Panel adresi</th><td><code>{url}</code></td></tr>\
+         <tr><th>Herkese açık durum sayfası</th><td><a href=\"/durum\">/durum</a></td></tr>\
          <tr><th>Yapay zekâ</th><td>{ai}</td></tr>\
          <tr><th>Üye olayları (intent)</th><td>{intent}</td></tr>\
          <tr><th>Discord ile giriş</th><td>{oauth}</td></tr>\
@@ -624,7 +625,7 @@ async fn timings_tables(redis: &redis::aio::ConnectionManager) -> String {
     out
 }
 
-fn upper_ms(bound: Option<u32>) -> String {
+pub fn upper_ms(bound: Option<u32>) -> String {
     bound.map_or_else(|| "&gt; 10 sn".to_owned(), |ms| format!("≤ {ms} ms"))
 }
 
