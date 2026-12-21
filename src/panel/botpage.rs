@@ -578,7 +578,7 @@ pub async fn presence_form(state: &WebState, csrf: &str, flash: Option<&str>) ->
         _ => "",
     };
     format!(
-        "{message}<form method=\"post\" action=\"/panel/sistem/durum\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{status}{activity}{text}\
+        "{message}<form method=\"post\" data-yerinde action=\"/panel/sistem/durum\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{status}{activity}{text}\
          <div class=\"savebar\"><button>Durumu kaydet</button></div></form>\
          <p class=\"note\">Bütün sunucularda aynı görünür ve bot yeniden başlasa da korunur.</p>",
         csrf = escape(csrf),
@@ -598,7 +598,7 @@ pub async fn presence_save(State(state): State<WebState>, headers: HeaderMap, Fo
     }
     let back = |code: &str| Redirect::to(&format!("/panel/sistem?durum={code}")).into_response();
     let Some(new) = Presence::parse(get("status"), get("activity"), get("text")) else {
-        return back("gecersiz");
+        return back("gecersiz&alan=text");
     };
     if let Err(e) = presence::save(&state.redis, &new).await {
         warn!(error = ?e, "Panel: bot durumu kaydedilemedi");

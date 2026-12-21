@@ -203,8 +203,8 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
         format!("<span class=\"badge\">YAYINDA · {} mesaj</span>", settings.messages.len())
     };
     let form = format!(
-        "<form method=\"post\" action=\"/panel/sunucu/{guild_id}/karsilama-kanali\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{pv}{kanal}{rows}\
-         <div class=\"wzbar\"><button name=\"yayinla\" value=\"0\" class=\"ghost\">Kaydet</button> <button name=\"yayinla\" value=\"1\">Kaydet ve yayınla</button></div></form>",
+        "<form method=\"post\" data-yerinde action=\"/panel/sunucu/{guild_id}/karsilama-kanali\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{pv}{kanal}{rows}\
+         <div class=\"savebar\"><button class=\"ghost\">Kaydet</button> <button name=\"yayinla\" value=\"1\" data-yerinde>Kaydet ve yayınla</button></div></form>",
         csrf = escape(&session.csrf),
         pv = form_preview("karsilama-kanali"),
         kanal = section(
@@ -256,7 +256,7 @@ fn parse(input: &Input<'_>) -> Result<Vec<Item>, &'static str> {
         });
     }
     if items.is_empty() {
-        return Err("bos");
+        return Err(input.at("wc_kind_0", "bos"));
     }
     Ok(items)
 }
@@ -278,7 +278,8 @@ pub async fn save(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     let input = Input::new(&form, &options);
     let code = if input.raw("csrf") == session.csrf { apply(&state, guild_id, &input).await.unwrap_or_else(|e| e) } else { "oturum" };
     info!(guild = %guild_id, user = %session.user, code, "Panel: karşılama kanalı");
-    Redirect::to(&format!("/panel/sunucu/{guild_id}/karsilama-kanali?durum={code}")).into_response()
+    let field = input.culprit(code).map_or_else(String::new, |f| format!("&alan={f}"));
+    Redirect::to(&format!("/panel/sunucu/{guild_id}/karsilama-kanali?durum={code}{field}")).into_response()
 }
 
 async fn apply(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<&'static str, &'static str> {
@@ -305,7 +306,7 @@ async fn apply(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result
             settings.channel = Some(channel.get());
             settings.messages.clear();
         }
-        None if publish => return Err("kanal"),
+        None if publish => return Err(input.at("wc_channel", "kanal")),
         None => {}
     }
     let outcome = if publish { publish_items(state, guild_id, &mut settings).await } else { Ok("kaydedildi") };
@@ -397,6 +398,21 @@ pub fn link(guild_id: GuildId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_name_the_item_that_caused_them() {
+        let options = Options { guild_name: "T".to_owned(), channels: Vec::new(), categories: Vec::new(), roles: Vec::new(), all_roles: Vec::new() };
+        let failed = |pairs: &[(&str, &str)]| {
+            let form: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let input = Input::new(&form, &options);
+            let code = parse(&input).err().unwrap_or("tamam");
+            (code, input.culprit(code))
+        };
+        assert_eq!(failed(&[]), ("bos", Some("wc_kind_0".to_owned())));
+        assert_eq!(failed(&[("wc_kind_0", "kurallar"), ("wc_kind_2", "serbest"), ("wc_image_2", "http://x/a.png")]), ("adres", Some("wc_image_2".to_owned())));
+        assert_eq!(failed(&[("wc_kind_1", "yetkililer")]), ("rol", Some("wc_role_1".to_owned())));
+        assert_eq!(failed(&[("wc_kind_0", "kurallar")]), ("tamam", None));
+    }
 
     #[test]
     fn parses_link_lines() {

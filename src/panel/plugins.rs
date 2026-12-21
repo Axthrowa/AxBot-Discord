@@ -909,7 +909,7 @@ impl<'a> Input<'a> {
     }
 
     /// Hatanın gösterileceği alan.
-    fn culprit(&self, code: &str) -> Option<String> {
+    pub(super) fn culprit(&self, code: &str) -> Option<String> {
         let name = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         // Ad yönlendirme adresine yazılır.
         let safe = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');

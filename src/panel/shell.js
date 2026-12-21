@@ -152,6 +152,7 @@
 // kaydet çubuğunda ve üst çubukta görünür; "Geri al" formu ilk hâline döndürür,
 // kaydetmeden sayfadan çıkarken tarayıcı uyarır. `data-yerinde` formlar arka planda kaydedilir:
 // sunucunun döndürdüğü sayfa ekrandakiyle aynıysa sayfa yenilenmez, liste değiştiyse aynı yerden yenilenir.
+// `data-yerinde="tek"`: ayar değil tek seferlik iş (davet oluşturma); sonuç çubukta gösterilir, form olduğu gibi kalır.
 (function () {
   var en = document.documentElement.lang === "en";
   var badge = document.querySelector("[data-dirty]");
@@ -279,10 +280,12 @@
 
     form.addEventListener("submit", function (e) {
       var by = e.submitter;
-      // Kendi adresi ya da değeri olan düğmeler (doğrulama sihirbazı) olağan yolla gider.
-      if (!form.hasAttribute("data-yerinde") || (by && (by.name || by.hasAttribute("formaction")))) { submitting = true; return; }
+      // Kendi adresi ya da değeri olan düğmeler (doğrulama sihirbazı) olağan yolla gider; `data-yerinde` düğmeler hariç.
+      if (!form.hasAttribute("data-yerinde") || (by && !by.hasAttribute("data-yerinde") && (by.name || by.hasAttribute("formaction")))) { submitting = true; return; }
       e.preventDefault();
       var sent = snapshot(form), body = new URLSearchParams(new FormData(form)), focused = document.activeElement;
+      var once = form.dataset.yerinde === "tek", extra = by && by.name;
+      if (extra) body.append(by.name, by.value);
       form.inert = true; // yanıt gelene kadar ikinci gönderim ve düzenleme olmasın
       say(en ? "Saving…" : "Kaydediliyor…");
       fetch(form.action, { method: "POST", body: body, credentials: "same-origin" })
@@ -293,7 +296,7 @@
           if (!r.res.ok || !fresh || !result) throw r.res.status;
           var ok = result.classList.contains("ok");
           // Hata olsa da bir şey yazılmış olabilir (deneme mesajı gitmedi ama zamanlayıcı eklendi): o zaman da yenile.
-          if (shape(fresh) !== layout || changed(ok ? sent : start, snapshot(fresh))) return leave(r.res.url);
+          if (!once && ((ok && extra) || shape(fresh) !== layout || changed(ok ? sent : start, snapshot(fresh)))) return leave(r.res.url);
           form.inert = false;
           var old = document.querySelector(".flash");
           if (old) old.remove();
@@ -311,6 +314,7 @@
             update();
           }
           say(result.textContent, ok ? "ok" : "err");
+          if (once && ok) info.replaceChildren.apply(info, Array.from(document.importNode(result, true).childNodes)); // bağlantı tıklanabilsin
           var pinned = !ok && pin(form, new URL(r.res.url).searchParams.get("alan"), result.textContent);
           if (focused && !pinned) focused.focus({ preventScroll: true });
         })
