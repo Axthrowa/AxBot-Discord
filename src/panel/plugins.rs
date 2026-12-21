@@ -721,7 +721,7 @@ pub async fn page(
     let active = !crate::commands::modules_of(&state.db, &state.settings, guild_id).await.is_disabled(plugin.slug);
     let switch = command_switch(guild_id, plugin.slug, active, &session.csrf, "");
     let form = format!(
-        "<form method=\"post\" action=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">\
+        "<form method=\"post\" data-yerinde action=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{fields}\
          <div class=\"savebar\"><button>Kaydet</button><a class=\"btn ghost\" href=\"/panel/sunucu/{guild_id}\">Vazgeç</a></div></form>",
         slug = plugin.slug,

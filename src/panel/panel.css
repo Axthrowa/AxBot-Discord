@@ -388,8 +388,10 @@ kbd { margin-left: auto; font: 11px var(--mono); border: 1px solid var(--line); 
 
 /* ---- Kaydedilmemiş değişiklik ---- */
 .savebar.on { border-color: var(--accent-line); box-shadow: var(--shadow); }
+.savebar button, .savebar .btn { flex: none; white-space: nowrap; }
 .sbinfo { margin-left: auto; color: var(--muted); font-size: var(--fs-xs); }
 .savebar.on .sbinfo { color: var(--warn); font-weight: 600; }
+.savebar .sbinfo.ok { color: var(--ok); font-weight: 600; } .savebar .sbinfo.err { color: var(--err); font-weight: 600; }
 .top .dirty { color: var(--warn); font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; }
 @media (max-width: 760px) { .top .dirty { display: none; } }
 

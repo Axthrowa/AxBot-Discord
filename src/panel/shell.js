@@ -150,7 +150,8 @@
 
 // Kaydedilmemiş değişiklikler: `.savebar` içeren her form izlenir. Değişen alan sayısı
 // kaydet çubuğunda ve üst çubukta görünür; "Geri al" formu ilk hâline döndürür,
-// kaydetmeden sayfadan çıkarken tarayıcı uyarır.
+// kaydetmeden sayfadan çıkarken tarayıcı uyarır. `data-yerinde` formlar arka planda kaydedilir:
+// sunucunun döndürdüğü sayfa ekrandakiyle aynıysa sayfa yenilenmez, liste değiştiyse aynı yerden yenilenir.
 (function () {
   var en = document.documentElement.lang === "en";
   var badge = document.querySelector("[data-dirty]");
@@ -165,6 +166,12 @@
       (out[k] = out[k] || []).push(v);
     });
     return out;
+  }
+  // Alanların dizilişi: listeye öğe eklenip silindiyse (işaretsiz "sil" kutusu dahil) değişir.
+  function shape(form) {
+    return Array.prototype.map.call(form.querySelectorAll("[name]"), function (f) {
+      return f.name + (f.type === "checkbox" || f.type === "radio" ? "=" + f.value : "");
+    }).join("\u0000");
   }
   function changed(a, b) {
     var n = 0, seen = {};
@@ -186,10 +193,27 @@
     if (badge) { badge.hidden = !n; badge.textContent = "● " + label(n); }
   }
 
+  var scrollKey = "axbot-kaydirma";
+  function leave(url) {
+    submitting = true;
+    try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (e) {}
+    location.replace(url + location.hash);
+  }
+  // `durum` adresten silinir: yenileyince eski "Kaydedildi" çıkmasın, aynı adrese dönüş gerçekten yüklensin.
+  var here = new URL(location.href);
+  if (here.searchParams.has("durum")) {
+    here.searchParams.delete("durum");
+    history.replaceState(null, "", here.pathname + here.search + here.hash);
+  }
+  var scroll = null;
+  try { scroll = sessionStorage.getItem(scrollKey); sessionStorage.removeItem(scrollKey); } catch (e) {}
+  if (scroll !== null) window.addEventListener("load", function () { window.scrollTo(0, Number(scroll)); });
+
   forms.forEach(function (form) {
     var bar = form.querySelector(".savebar");
     var info = document.createElement("span");
     info.className = "sbinfo";
+    info.setAttribute("role", "status");
     var undo = document.createElement("button");
     undo.type = "button";
     undo.className = "ghost";
@@ -198,19 +222,69 @@
     bar.appendChild(undo);
     bar.appendChild(info);
     var start = snapshot(form);
+    var layout = shape(form);
+    function say(text, kind) {
+      info.textContent = text;
+      info.className = "sbinfo" + (kind ? " " + kind : "");
+    }
     function update() {
       form._dirty = changed(start, snapshot(form));
       bar.classList.toggle("on", form._dirty > 0);
       // Discord'a yayın yapan formlarda (gömülü mesaj, rol menüsü) "taslak" etiketi.
       form.querySelectorAll("[data-draft]").forEach(function (d) { d.hidden = !form._dirty; });
       undo.hidden = !form._dirty;
-      info.textContent = form._dirty ? label(form._dirty) : "";
+      say(form._dirty ? label(form._dirty) : "");
       refresh();
     }
     form.addEventListener("input", update);
     form.addEventListener("change", update);
     undo.addEventListener("click", function () { form.reset(); update(); });
-    form.addEventListener("submit", function () { submitting = true; });
+    var flash = document.querySelector(".flash");
+    if (scroll !== null && flash) say(flash.textContent, flash.classList.contains("ok") ? "ok" : "err");
+
+    form.addEventListener("submit", function (e) {
+      var by = e.submitter;
+      // Kendi adresi ya da değeri olan düğmeler (doğrulama sihirbazı) olağan yolla gider.
+      if (!form.hasAttribute("data-yerinde") || (by && (by.name || by.hasAttribute("formaction")))) { submitting = true; return; }
+      e.preventDefault();
+      var sent = snapshot(form), body = new URLSearchParams(new FormData(form)), focused = document.activeElement;
+      form.inert = true; // yanıt gelene kadar ikinci gönderim ve düzenleme olmasın
+      say(en ? "Saving…" : "Kaydediliyor…");
+      fetch(form.action, { method: "POST", body: body, credentials: "same-origin" })
+        .then(function (res) { return res.text().then(function (html) { return { res: res, html: html }; }); })
+        .then(function (r) {
+          var page = new DOMParser().parseFromString(r.html, "text/html");
+          var fresh = page.querySelector("form[data-yerinde]"), result = page.querySelector(".flash");
+          if (!r.res.ok || !fresh || !result) throw r.res.status;
+          var ok = result.classList.contains("ok");
+          // Hata olsa da bir şey yazılmış olabilir (deneme mesajı gitmedi ama zamanlayıcı eklendi): o zaman da yenile.
+          if (shape(fresh) !== layout || changed(ok ? sent : start, snapshot(fresh))) return leave(r.res.url);
+          form.inert = false;
+          var old = document.querySelector(".flash");
+          if (old) old.remove();
+          if (ok) {
+            // "Geri al" artık kaydedilen hâle döner.
+            Array.prototype.forEach.call(form.elements, function (f) {
+              if (f.type === "checkbox" || f.type === "radio") f.defaultChecked = f.checked;
+              else if (f.tagName === "SELECT") Array.prototype.forEach.call(f.options, function (o) { o.defaultSelected = o.selected; });
+              else if ("defaultValue" in f) f.defaultValue = f.value;
+            });
+            start = sent;
+            var title = document.querySelector(".mtitle h1"), now = page.querySelector(".mtitle h1");
+            if (title && now) title.replaceWith(document.importNode(now, true)); // AÇIK / KAPALI rozeti
+            update();
+          }
+          say(result.textContent, ok ? "ok" : "err");
+          if (focused) focused.focus({ preventScroll: true });
+        })
+        .catch(function (status) {
+          form.inert = false;
+          say(status === 401
+            ? (en ? "❌ Not saved: you are signed out. Type /panel in Discord to sign in again." : "❌ Kaydedilmedi: oturumun kapanmış. Discord'da /panel yazıp yeniden giriş yap.")
+            : (en ? "❌ Could not save. Your edits are still here; try again." : "❌ Kaydedilemedi. Yazdıkların duruyor; tekrar dene."), "err");
+          if (focused) focused.focus({ preventScroll: true });
+        });
+    });
   });
 
   window.addEventListener("beforeunload", function (e) {
