@@ -213,7 +213,7 @@ Panelde konular, SSS (YZ ilk cevabı dener), üye başına sınır, hareketsiz b
 **Etiketler:** `/etiket ekle ad:kurallar içerik:…` → üyeler `!kurallar` yazar\n\
 **Script (otomatik cevap, özel komut, otomasyon metinleri):** `{eğer:{1}==evet|tamam|olmaz}` · `{sayı:1-100}` · `{sayaç:ad}` (kalıcı sayaç) · `{ata:ad=değer}` + `{$ad}` · `{rastgele:a|b}`\n\
 **Duyuru:** `/duyuru gönder kanal:#… renk:mavi` (pencereye metni yaz) · `/duyuru düzenle`\n\
-**Bildirimler:** `/youtube ekle` · `/yayın ekle` (Twitch/Kick) · `/akış ekle` (Reddit, Bluesky, Rumble, RSS, podcast…)\n\
+**Bildirimler:** `/youtube ekle` · `/yayın ekle` (Twitch/Kick) · `/akış ekle` (Bluesky, Rumble, RSS, podcast…)\n\
 **Haberler:** `/akış haberler kanal:#haberler kategori:Hepsi dil:Türkçe` — teknoloji, oyun, sinema, dizi haberleri ve ücretsiz oyunlar; 5 dilde kaynak, istenen dile çeviri, anahtar kelime süzgeci, anlık ya da günlük, haftalık özet (ayarlar panelde) · `/akış haber-özeti` · panelden **kişisel haber paneli** (herkes kendi kategorisini seçer)\n\
 **Emoji:** `/emoji ekle` · `/emoji sil`\n\n\
 **Yalnızca panelden:** özel komutlar (`!ad`), otomasyonlar (\"şu olunca şunu yap\"), tekrarlı mesajlar, gömülü mesajlar, \

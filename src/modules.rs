@@ -286,7 +286,7 @@ pub const MODULES: &[Module] = &[
         slug: "sosyal",
         icon: "📡",
         name: "Sosyal akışlar",
-        about: "Reddit, Bluesky, Rumble, RSS ve podcast paylaşımlarını seçtiğin kanala duyurur.",
+        about: "Bluesky, Rumble, RSS ve podcast paylaşımlarını seçtiğin kanala duyurur.",
         group: "bildirim",
         commands: &["akış"],
         schema: None,

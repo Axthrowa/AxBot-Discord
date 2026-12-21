@@ -110,7 +110,7 @@ async fn sayac_ekle(
     #[description = "Para (sadece 'Kripto para fiyatı' için; ör. bitcoin, ethereum, dogecoin)"]
     #[max_length = 50]
     para: Option<String>,
-    #[description = "Bluesky adı, subreddit (r/rust), Steam oyun numarası/bağlantısı ya da oyun adı; yalnız o türler için"]
+    #[description = "Bluesky adı, Steam oyun numarası/bağlantısı ya da oyun adı; yalnız o türler için"]
     #[max_length = 100]
     hesap: Option<String>,
     #[description = "Kanalın oluşturulacağı kategori"]
@@ -140,8 +140,7 @@ async fn sayac_ekle(
             StatKind::Crypto => "💰 'Kripto para fiyatı' için `para` yaz (CoinGecko adıyla: `bitcoin`, `ethereum`, `dogecoin`…).",
             StatKind::Bluesky => "🦋 'Bluesky takipçileri' için `hesap` seçeneğine Bluesky adını yaz (ör. `ad.bsky.social`).",
             StatKind::SteamPlayers => "🎮 Steam sayacı için `hesap` seçeneğine oyunun mağaza bağlantısını ya da numarasını yaz (ör. `730`).",
-            StatKind::Playing => "🎮 'Oyunu oynayan üyeler' için `hesap` seçeneğine oyun adını yaz (ör. `Minecraft`).",
-            _ => "👽 'Reddit üyeleri' için `hesap` seçeneğine subreddit adını yaz (ör. `r/rust`).",
+            _ => "🎮 'Oyunu oynayan üyeler' için `hesap` seçeneğine oyun adını yaz (ör. `Minecraft`).",
         };
         return reply_private(ctx, hint).await;
     }

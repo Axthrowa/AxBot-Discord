@@ -1012,8 +1012,8 @@ pub async fn feed_fields(state: &WebState, guild_id: GuildId, options: &Options)
         field("Tür", &kinds, "")
             + &field(
                 "Kaynak",
-                &text_input("feed_source", "", "turkey · ad.bsky.social · https://site.com/feed.xml", 400),
-                "Reddit için subreddit adı, Bluesky için tam kullanıcı adı, Rumble için kanal adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
+                &text_input("feed_source", "", "ad.bsky.social · https://site.com/feed.xml", 400),
+                "Bluesky için tam kullanıcı adı, Rumble için kanal adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
             )
             + &field("Duyuru kanalı", &options.channel_select("feed_channel", None), "")
             + &field("Etiketlenecek rol", &Options::select("feed_role", &options.all_roles, "@ ", None, "— Yok —"), "")

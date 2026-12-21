@@ -1,4 +1,4 @@
-//! `/akış`: Reddit, Bluesky, Rumble, RSS ve podcast duyuruları.
+//! `/akış`: Bluesky, Rumble, RSS ve podcast duyuruları.
 
 use poise::serenity_prelude::{self as serenity, Mentionable};
 
@@ -7,7 +7,7 @@ use crate::data::Context;
 use crate::error::Error;
 use crate::feeds::{self, FeedSettings, Kind};
 
-/// Reddit, Bluesky, Rumble, RSS ve podcast duyuruları.
+/// Bluesky, Rumble, RSS ve podcast duyuruları.
 #[poise::command(
     slash_command,
     guild_only,
@@ -237,7 +237,7 @@ async fn akis_ekle(
     #[description = "Kaynağın türü"]
     #[rename = "tür"]
     kind: Kind,
-    #[description = "Subreddit adı, Bluesky kullanıcı adı, Rumble kanal adı ya da https akış adresi"]
+    #[description = "Bluesky kullanıcı adı, Rumble kanal adı ya da https akış adresi"]
     #[max_length = 400]
     kaynak: String,
     #[description = "Duyuruların gönderileceği kanal"]

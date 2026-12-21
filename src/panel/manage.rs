@@ -540,7 +540,6 @@ const STAT_KINDS: &[(StatKind, &str)] = &[
     (StatKind::RecordOnline, "Çevrimiçi rekoru (Presence Intent gerekir)"),
     (StatKind::Crypto, "Kripto para fiyatı (para adı gerekir)"),
     (StatKind::Bluesky, "Bluesky takipçileri (hesap gerekir)"),
-    (StatKind::Reddit, "Reddit üyeleri (subreddit gerekir)"),
     (StatKind::SteamPlayers, "Steam oyununu şu an oynayanlar (oyun numarası gerekir)"),
     (StatKind::Playing, "Bir oyunu oynayan üyeler (oyun adı + Presence Intent)"),
 ];
@@ -575,7 +574,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
                 + &field("Kategori", &Options::select("stat_category", &options.categories, "", None, "— Kategorisiz —"), "")
                 + &field("Üye hedefi", &number_input("stat_goal", 100, 1, 10_000_000), "Yalnızca “Üye hedefi” türünde kullanılır.")
                 + &field("Rol", &Options::select("stat_role", &options.all_roles, "@ ", None, "— Yok —"), "Yalnızca “Roldeki üyeler” türünde kullanılır.")
-                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · r/rust · 730 · Minecraft", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Reddit: subreddit. Steam: mağaza bağlantısı ya da oyun numarası. Oynayanlar: oyun adı."),
+                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · 730 · Minecraft", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Steam: mağaza bağlantısı ya da oyun numarası. Oynayanlar: oyun adı."),
         );
     Ok((out, !current.is_empty()))
 }

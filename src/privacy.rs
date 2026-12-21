@@ -278,7 +278,7 @@ Sunucu web doğrulamayı açtıysa, doğrulama sayfası tarayıcına rastgele bi
 
 ## Üçüncü taraflar
 - Yapay zekâya yazdığın mesajlar cevap üretilmesi için yapay zekâ sağlayıcısına (NVIDIA NIM, yedek olarak Google Gemini) gönderilir.
-- Müzik, arama ve bildirim özellikleri YouTube, Spotify, Twitch, Kick, Reddit gibi servislerden herkese açık veri okur; bu servislere senin kişisel verin gönderilmez.
+- Müzik, arama ve bildirim özellikleri YouTube, Spotify, Twitch, Kick, Bluesky gibi servislerden herkese açık veri okur; bu servislere senin kişisel verin gönderilmez.
 - `/fm bağla` ile ListenBrainz hesabını bağlarsan, AxBot'ta dinlediğin şarkıların sanatçı ve adı ListenBrainz'e gönderilir; verdiğin token yalnızca bunun için saklanır. `/fm kopar` ile durdurursun.
 - Veriler satılmaz, reklam için kullanılmaz.
 
@@ -313,7 +313,7 @@ If a server turns on web verification, the verification page sets a random ID co
 
 ## Third parties
 - Messages you send to the AI are sent to the AI provider (NVIDIA NIM, Google Gemini as a fallback) to generate a reply.
-- Music, search and notification features read public data from services such as YouTube, Spotify, Twitch, Kick and Reddit; your personal data is not sent to them.
+- Music, search and notification features read public data from services such as YouTube, Spotify, Twitch, Kick and Bluesky; your personal data is not sent to them.
 - If you link ListenBrainz with `/fm bağla`, the artist and title of songs you listen to on AxBot are sent to ListenBrainz; your token is stored only for this. `/fm kopar` stops it.
 - Data is never sold or used for advertising.
 

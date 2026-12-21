@@ -391,7 +391,7 @@ pub async fn stream_fields(state: &WebState, guild_id: GuildId, options: &Option
             + &field("Duyuru kanalı", &channel_opt(options, "sub_channel", None), "")
             + &field("Etiketlenecek rol", &Options::select("sub_role", &options.all_roles, "@ ", None, "— Yok —"), "")
             + "<p class=\"note\">YouTube anahtar gerektirmez (5 dakikada bir kontrol). Twitch ve Kick için bot sahibi <code>.env</code> dosyasına \
-               <code>TWITCH_CLIENT_ID</code> / <code>KICK_CLIENT_ID</code> ve gizli anahtarlarını yazmalı. Reddit, Bluesky, Rumble, RSS ve podcast için \
+               <code>TWITCH_CLIENT_ID</code> / <code>KICK_CLIENT_ID</code> ve gizli anahtarlarını yazmalı. Bluesky, Rumble, RSS ve podcast için \
                “Sosyal akışlar” sayfasını kullan.</p>",
     ));
     Ok((out, !videos.is_empty() || !lives.is_empty()))

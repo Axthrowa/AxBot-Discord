@@ -32,8 +32,7 @@
     "net_growth": "Net Üye Büyümesi: {count}"
   },
   "feeds": {
-    "new_post": "**{source}** yeni bir paylaşım yaptı:\n{link}",
-    "reddit_post": "**{source}** içinde yeni gönderi: **{title}**\n{link}"
+    "new_post": "**{source}** yeni bir paylaşım yaptı:\n{link}"
   },
   "panel": {
     "overview": "Genel Bakış",
