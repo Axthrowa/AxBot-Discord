@@ -1315,16 +1315,18 @@ fn turkey_now() -> (u8, u8, String, String) {
     )
 }
 
-/// Bir kez çalışması gereken işler için Redis kilidi (`true`: ilk kez).
-async fn once(news: &NewsContext, key: String, ttl_secs: u64) -> bool {
-    let mut conn = news.redis.clone();
-    let first: Option<String> = redis::cmd("SET").arg(key).arg(1).arg("EX").arg(ttl_secs).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-    first.is_some()
+/// Gönderilemeyen özet satırlarını bekleyenler listesine geri koyar.
+pub async fn put_back(redis: &redis::aio::ConnectionManager, key: &str, raw: &[String]) {
+    let kept: redis::RedisResult<()> = redis::pipe().cmd("RPUSH").arg(key).arg(raw).ignore().cmd("EXPIRE").arg(key).arg(3 * 86_400).ignore().query_async(&mut redis.clone()).await;
+    if let Err(e) = kept {
+        warn!(key, error = %e, "Gönderilemeyen haberler saklanamadı");
+    }
 }
 
 async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSettings) {
     let (_, hour, date, _) = turkey_now();
-    if hour != settings.digest_hour || !once(news, format!("haber:gunluk:{guild_id}:{date}"), 2 * 86_400).await {
+    let mark = format!("haber:gunluk:{guild_id}:{date}");
+    if hour != settings.digest_hour || !crate::cache::first_time(&news.redis, &mark, 2 * 86_400).await {
         return;
     }
     let key = format!("haber:bekleyen:{guild_id}");
@@ -1333,10 +1335,12 @@ async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
         Ok(result) => result,
         Err(e) => {
             debug!(error = %e, "Bekleyen haberler okunamadı");
+            crate::cache::forget(&news.redis, &mark).await;
             return;
         }
     };
     let pending: Vec<Pending> = raw.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+    let mut unsent = Vec::new();
     for category in CATEGORIES {
         let lines: Vec<String> = pending
             .iter()
@@ -1361,20 +1365,35 @@ async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
         }
         if let Err(e) = channel.send_message(&news.ctx.http, message).await {
             warn!(guild = %guild_id, error = %e, "Günlük haber özeti gönderilemedi");
+            if !crate::net::refused(&e) {
+                unsent.extend(pending.iter().filter(|p| p.category == category.key).filter_map(|p| serde_json::to_string(p).ok()));
+            }
         }
+    }
+    // Ağ hatasıyla gitmeyen kategoriler sonraki turda (10 dk) yeniden denenir.
+    if !unsent.is_empty() {
+        put_back(&news.redis, &key, &unsent).await;
+        crate::cache::forget(&news.redis, &mark).await;
     }
 }
 
 async fn weekly_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSettings) {
     let (day, hour, _, week) = turkey_now();
-    if day != settings.weekly_day || hour != settings.weekly_hour || !once(news, format!("haber:haftalik:{guild_id}:{week}"), 8 * 86_400).await {
+    if day != settings.weekly_day || hour != settings.weekly_hour {
         return;
     }
     for category in CATEGORIES {
         let Some(channel) = settings.channel_for(category.key) else { continue };
+        let mark = format!("haber:haftalik:{guild_id}:{week}:{}", category.key);
+        if !crate::cache::first_time(&news.redis, &mark, 8 * 86_400).await {
+            continue;
+        }
         let Some(embed) = weekly_embed(news, category, settings).await else { continue };
         if let Err(e) = channel.send_message(&news.ctx.http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await {
             warn!(guild = %guild_id, error = %e, "Haftalık haber özeti gönderilemedi");
+            if !crate::net::refused(&e) {
+                crate::cache::forget(&news.redis, &mark).await;
+            }
         } else {
             info!(guild = %guild_id, category = category.key, "Haftalık haber özeti gönderildi");
         }

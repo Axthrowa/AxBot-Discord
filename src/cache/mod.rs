@@ -26,6 +26,21 @@ pub async fn connect(url: &str) -> anyhow::Result<ConnectionManager> {
     Ok(manager)
 }
 
+/// Bir kez yapılacak işi üstlenir: anahtar yoksa yazar ve `true` döner. Redis'e ulaşılamazsa `false` (sonraki turda yeniden denenir).
+/// İş sonradan geçici bir hatayla yarım kalırsa `forget` çağrılmalı; yoksa bir daha denenmez.
+pub async fn first_time(redis: &ConnectionManager, key: &str, ttl_secs: u64) -> bool {
+    let set: Option<String> = redis::cmd("SET").arg(key).arg(1).arg("EX").arg(ttl_secs).arg("NX").query_async(&mut redis.clone()).await.unwrap_or(None);
+    set.is_some()
+}
+
+/// `first_time` işaretini geri alır.
+pub async fn forget(redis: &ConnectionManager, key: &str) {
+    let gone: redis::RedisResult<()> = redis::cmd("DEL").arg(key).query_async(&mut redis.clone()).await;
+    if let Err(e) = gone {
+        tracing::warn!(key, error = %e, "Yarım kalan işin işareti silinemedi; bu iş yeniden denenmeyecek");
+    }
+}
+
 /// `PING` komutunun gidiş-dönüş süresini ölçer.
 pub async fn ping(redis: &ConnectionManager) -> anyhow::Result<Duration> {
     let mut conn = redis.clone();

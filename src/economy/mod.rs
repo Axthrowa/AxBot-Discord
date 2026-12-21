@@ -134,11 +134,9 @@ pub fn spawn_interest(ctx: poise::serenity_prelude::Context, db: PgPool, redis: 
                     if current.interest_permille == 0 || current.interest_cap == 0 {
                         continue;
                     }
-                    // NX: aynı gün iki kez faiz verilmez (yeniden başlatmada da).
-                    let mut conn = redis.clone();
-                    let first: Option<String> =
-                        redis::cmd("SET").arg(format!("eko:faiz:{guild_id}:{day}")).arg(1).arg("EX").arg(3 * 86_400).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-                    if first.is_none() {
+                    // Aynı gün iki kez faiz verilmez (yeniden başlatmada da).
+                    let mark = format!("eko:faiz:{guild_id}:{day}");
+                    if !crate::cache::first_time(&redis, &mark, 3 * 86_400).await {
                         continue;
                     }
                     let paid = async {
@@ -155,7 +153,10 @@ pub fn spawn_interest(ctx: poise::serenity_prelude::Context, db: PgPool, redis: 
                     };
                     match paid.await {
                         Ok(rows) => tracing::info!(guild = %guild_id, rows, "Banka faizi verildi"),
-                        Err(e) => tracing::warn!(guild = %guild_id, error = ?e, "Banka faizi verilemedi"),
+                        Err(e) => {
+                            tracing::warn!(guild = %guild_id, error = ?e, "Banka faizi verilemedi; sonraki saatte yeniden denenecek");
+                            crate::cache::forget(&redis, &mark).await;
+                        }
                     }
                 }
             })

@@ -160,8 +160,65 @@ pub fn discord_client() -> anyhow::Result<reqwest::Client> {
     builder()?.read_timeout(Duration::from_secs(30)).build().context("Discord HTTP istemcisi oluşturulamadı")
 }
 
+/// Discord isteği anlayıp geri çevirdi mi (yetki yok, kanal silinmiş, DM kapalı…)? Böyle bir isteği yinelemek işe yaramaz;
+/// `false` ise ağ ya da sunucu hatasıdır ve daha sonra yeniden denenebilir.
+pub fn refused(error: &serenity::Error) -> bool {
+    match error {
+        serenity::Error::Http(e) => e.status_code().is_some_and(|s| s.is_client_error() && s.as_u16() != 429),
+        serenity::Error::Model(_) => true,
+        _ => false,
+    }
+}
+
+/// Üye bottan özel mesaj almıyor mu?
+pub fn dm_closed(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 403))
+}
+
 pub fn discord_http(token: &str, client: reqwest::Client) -> serenity::Http {
     serenity::HttpBuilder::new(token).client(client).build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dm_closed, refused, serenity};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Verilen cevabı dönen sahte Discord'a DM kanalı açtırır, hatayı döner.
+    async fn error_for(status: Option<&str>) -> anyhow::Result<serenity::Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        if let Some(status) = status.map(str::to_owned) {
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(&mut [0u8; 4096]).await;
+                    let body = "{\"code\":50007,\"message\":\"x\"}";
+                    let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            });
+        } else {
+            drop(listener);
+        }
+        let http = serenity::HttpBuilder::new("MQ.sahte.deneme").proxy(format!("http://{address}")).ratelimiter_disabled(true).build();
+        match serenity::UserId::new(1).create_dm_channel(&http).await {
+            Ok(_) => anyhow::bail!("hata bekleniyordu"),
+            Err(e) => Ok(e),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_real_refusals_are_final() -> anyhow::Result<()> {
+        let closed = error_for(Some("403 Forbidden")).await?;
+        assert!(refused(&closed) && dm_closed(&closed), "{closed:?}");
+        let gone = error_for(Some("404 Not Found")).await?;
+        assert!(refused(&gone) && !dm_closed(&gone), "{gone:?}");
+        for down in [Some("502 Bad Gateway"), Some("500 Internal Server Error"), None] {
+            let error = error_for(down).await?;
+            assert!(!refused(&error) && !dm_closed(&error), "{down:?}: {error:?}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

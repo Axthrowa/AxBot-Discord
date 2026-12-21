@@ -144,18 +144,6 @@ pub async fn hourly(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::Co
 async fn pay_salaries(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id: GuildId, settings: &EconomySettings) -> anyhow::Result<()> {
     let now = Utc::now() + chrono::Duration::hours(3);
     let week = now.iso_week();
-    let mut conn = redis.clone();
-    let first: Option<String> = redis::cmd("SET")
-        .arg(format!("eko:maas:{guild_id}:{}-{}", week.year(), week.week()))
-        .arg(1)
-        .arg("EX")
-        .arg(10 * 86_400)
-        .arg("NX")
-        .query_async(&mut conn)
-        .await?;
-    if first.is_none() {
-        return Ok(());
-    }
     // Üye birden çok maaşlı role sahipse hepsi toplanır.
     let pay: Vec<(UserId, i64)> = match ctx.cache.guild(guild_id) {
         Some(g) => g
@@ -167,8 +155,22 @@ async fn pay_salaries(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::
             .collect(),
         None => return Ok(()),
     };
-    for (user, amount) in &pay {
-        super::add(db, guild_id, *user, *amount).await?;
+    let mark = format!("eko:maas:{guild_id}:{}-{}", week.year(), week.week());
+    if !crate::cache::first_time(redis, &mark, 10 * 86_400).await {
+        return Ok(());
+    }
+    // Ya hepsi ödenir ya hiçbiri: yarıda kalırsa sonraki saatte baştan denenir, kimse iki kez almaz.
+    let paid = async {
+        let mut tx = db.begin().await?;
+        for (user, amount) in &pay {
+            super::add(&mut *tx, guild_id, *user, *amount).await?;
+        }
+        tx.commit().await?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = paid.await {
+        crate::cache::forget(redis, &mark).await;
+        return Err(e);
     }
     info!(guild = %guild_id, members = pay.len(), "Haftalık maaş verildi");
     Ok(())

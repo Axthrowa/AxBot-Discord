@@ -287,7 +287,12 @@ pub async fn quest_step(db: &PgPool, redis: &redis::aio::ConnectionManager, guil
     if count != target {
         return None;
     }
-    super::add(db, guild_id, user, reward).await.ok()?;
+    if let Err(e) = super::add(db, guild_id, user, reward).await {
+        // Son adım geri alınır: üye bir kez daha yapınca ödülünü alır.
+        warn!(guild = %guild_id, user = %user, error = ?e, "Görev ödülü verilemedi");
+        let _: redis::RedisResult<()> = redis::cmd("HINCRBY").arg(&key).arg(quest.key()).arg(-1).query_async(&mut conn).await;
+        return None;
+    }
     Some(format!("\n📜 Görev tamamlandı: **{label}** · +{}", super::cash(guild_id, reward)))
 }
 
@@ -455,6 +460,24 @@ pub async fn upgrade(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_unpaid_quest_can_be_finished_again -- --ignored` (`REDIS_URL` gerekir; veritabanı bilerek kapalı).
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerekir"]
+    async fn live_unpaid_quest_can_be_finished_again() -> anyhow::Result<()> {
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let db = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(200)).connect_lazy("postgres://yok@127.0.0.1:1/yok")?;
+        let (guild, user) = (GuildId::new(1), UserId::new(rand_util::random_u64().max(1)));
+        let Some(quest) = todays_quests(guild, user, &quest_day()).first().copied() else { anyhow::bail!("görev yok") };
+        let target = quest.spec().1;
+        for _ in 0..target {
+            assert_eq!(quest_step(&db, &redis, guild, user, quest).await, None);
+        }
+        let done = quest_status(&redis, guild, user).await?.into_iter().find(|(q, _)| *q == quest).map(|(_, n)| n);
+        let _: () = redis::cmd("DEL").arg(format!("eko:gorev:{guild}:{user}:{}", quest_day())).query_async(&mut redis.clone()).await?;
+        assert_eq!(done, Some(target - 1), "ödenmeyen görev tamamlanmış sayılmaz");
+        Ok(())
+    }
 
     /// `cargo test live_crate_opens_once -- --ignored` (`REDIS_URL` gerekir; yalnız kendi deneme anahtarını kullanır).
     #[tokio::test]

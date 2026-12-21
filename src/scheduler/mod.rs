@@ -351,7 +351,8 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
                 Err(e) => return Err(e.into()),
             }
             let roles: Vec<RoleId> = role_ids.iter().filter(|r| **r != 0).map(|r| RoleId::new(*r)).collect();
-            crate::members::give_roles(&ex.http, guild, user, &roles).await;
+            let left = crate::members::give_roles(&ex.http, guild, user, &roles).await;
+            anyhow::ensure!(left.is_empty(), "{} rol verilemedi", left.len());
             Ok(())
         }
         Task::Automation(delayed) => {

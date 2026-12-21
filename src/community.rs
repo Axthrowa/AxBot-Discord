@@ -642,10 +642,8 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) {
     if allowed.is_empty() {
         return;
     }
-    match member.add_roles(&ctx.http, &allowed).await {
-        Ok(_) => tracing::info!(guild = %guild_id, user = %member.user.id, count = allowed.len(), "Kalıcı roller geri verildi"),
-        Err(e) => warn!(guild = %guild_id, user = %member.user.id, error = %e, "Kalıcı roller verilemedi"),
-    }
+    crate::members::give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &allowed).await;
+    tracing::info!(guild = %guild_id, user = %member.user.id, count = allowed.len(), "Kalıcı roller geri veriliyor");
 }
 
 #[cfg(test)]
@@ -729,6 +727,64 @@ pub fn period_start(period: crate::leveling::Period, now: i64) -> i64 {
     start_day * 86_400 - 3 * 3600
 }
 
+/// Biten dönemin ilk üçünü duyurur. Ödüller duyuru gidince kesinleşir: ağ hatasında ödenmez, iş baştan denenir.
+#[allow(clippy::too_many_arguments)]
+async fn announce_season(
+    ctx: &serenity::Context,
+    db: &sqlx::PgPool,
+    redis: &ConnectionManager,
+    guild_id: GuildId,
+    channel: ChannelId,
+    settings: &CommunitySettings,
+    period: crate::leveling::Period,
+    label: &str,
+    finished: &str,
+) -> anyhow::Result<()> {
+    let winners: Vec<(u64, f64)> = redis::cmd("ZREVRANGE").arg(finished).arg(0).arg(2).arg("WITHSCORES").query_async(&mut redis.clone()).await?;
+    if winners.is_empty() {
+        return Ok(());
+    }
+    let mut role_line = None;
+    if period == crate::leveling::Period::Week {
+        if let (Some(role), Some((user, _))) = (settings.weekly_role.filter(|r| *r != 0), winners.first().filter(|(u, _)| *u != 0)) {
+            if crate::engage::move_weekly_role(ctx, redis, guild_id, serenity::RoleId::new(role), UserId::new(*user)).await {
+                role_line = Some(format!("\n🎖️ <@{user}> bu hafta <@&{role}> rolünü taşıyor."));
+            }
+        }
+    }
+    let mut tx = db.begin().await?;
+    let mut lines = Vec::new();
+    for (place, (user, xp)) in winners.iter().enumerate() {
+        let prize = i64::from(settings.season_reward.min(MAX_SEASON_REWARD)) >> place;
+        let mut line = format!("{} <@{user}> — **{:.0}** XP", ["🥇", "🥈", "🥉"].get(place).copied().unwrap_or("•"), xp);
+        if prize > 0 && *user != 0 {
+            crate::economy::add(&mut *tx, guild_id, UserId::new(*user), prize).await?;
+            line.push_str(&format!(" · ödül {}", crate::economy::cash(guild_id, prize)));
+        }
+        lines.push(line);
+    }
+    lines.extend(role_line);
+    let embed = CreateEmbed::new()
+        .title(format!("🏆 {label} en aktifleri"))
+        .description(format!("{}\n\nYeni dönem başladı; sıralama için `/seviye sıralama dönem:`", lines.join("\n")))
+        .colour(serenity::Colour::GOLD);
+    let users: Vec<UserId> = winners.iter().filter(|(u, _)| *u != 0).map(|(u, _)| UserId::new(*u)).collect();
+    let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().users(users));
+    let sent = channel.send_message(&ctx.http, message).await;
+    if let Err(e) = &sent {
+        if !crate::net::refused(e) {
+            tx.rollback().await?;
+            sent?;
+            return Ok(());
+        }
+    }
+    // Kanala yazılamıyor olsa da (yetki, silinmiş kanal) ödül verilir.
+    tx.commit().await?;
+    sent?;
+    tracing::info!(guild = %guild_id, period = ?period, "Sezon kazananları duyuruldu");
+    Ok(())
+}
+
 /// Biten haftanın / ayın kazananlarını duyurur ve ödüllerini verir (sunucu başına dönem başına bir kez).
 pub fn spawn_seasons(ctx: serenity::Context, db: sqlx::PgPool, redis: ConnectionManager, settings: crate::settings::PluginSettings, leveling: Arc<crate::leveling::Leveling>) {
     use crate::leveling::Period;
@@ -747,40 +803,14 @@ pub fn spawn_seasons(ctx: serenity::Context, db: sqlx::PgPool, redis: Connection
                             continue;
                         }
                         let finished = crate::leveling::period_key(guild_id, period, previous_period_instant(period, now));
-                        // NX: aynı dönem iki kez duyurulmaz.
-                        let mut conn = redis.clone();
-                        let first: Option<String> = redis::cmd("SET").arg(format!("sezon:{finished}")).arg(1).arg("EX").arg(40 * 86_400).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-                        if first.is_none() {
+                        // Aynı dönem iki kez duyurulmaz.
+                        let mark = format!("sezon:{finished}");
+                        if !crate::cache::first_time(&redis, &mark, 40 * 86_400).await {
                             continue;
                         }
-                        let winners: Vec<(u64, f64)> = redis::cmd("ZREVRANGE").arg(&finished).arg(0).arg(2).arg("WITHSCORES").query_async(&mut conn).await.unwrap_or_default();
-                        if winners.is_empty() {
-                            continue;
-                        }
-                        let mut lines = Vec::new();
-                        for (place, (user, xp)) in winners.iter().enumerate() {
-                            let prize = i64::from(current.season_reward.min(MAX_SEASON_REWARD)) >> place;
-                            let mut line = format!("{} <@{user}> — **{:.0}** XP", ["🥇", "🥈", "🥉"].get(place).copied().unwrap_or("•"), xp);
-                            if prize > 0 && *user != 0 && crate::economy::add(&db, guild_id, UserId::new(*user), prize).await.is_ok() {
-                                line.push_str(&format!(" · ödül {}", crate::economy::cash(guild_id, prize)));
-                            }
-                            lines.push(line);
-                        }
-                        let embed = CreateEmbed::new()
-                            .title(format!("🏆 {label} en aktifleri"))
-                            .description(format!("{}\n\nYeni dönem başladı; sıralama için `/seviye sıralama dönem:`", lines.join("\n")))
-                            .colour(serenity::Colour::GOLD);
-                        if period == Period::Week {
-                            if let (Some(role), Some((user, _))) = (current.weekly_role.filter(|r| *r != 0), winners.first().filter(|(u, _)| *u != 0)) {
-                                crate::engage::move_weekly_role(&ctx, &redis, guild_id, serenity::RoleId::new(role), UserId::new(*user)).await;
-                                lines.push(format!("\n🎖️ <@{user}> bu hafta <@&{role}> rolünü taşıyor."));
-                            }
-                        }
-                        let users: Vec<UserId> = winners.iter().filter(|(u, _)| *u != 0).map(|(u, _)| UserId::new(*u)).collect();
-                        let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().users(users));
-                        match channel.send_message(&ctx.http, message).await {
-                            Ok(_) => tracing::info!(guild = %guild_id, period = ?period, "Sezon kazananları duyuruldu"),
-                            Err(e) => warn!(guild = %guild_id, error = %e, "Sezon duyurusu gönderilemedi"),
+                        if let Err(e) = announce_season(&ctx, &db, &redis, guild_id, channel, &current, period, label, &finished).await {
+                            warn!(guild = %guild_id, error = ?e, "Sezon duyurusu gönderilemedi");
+                            crate::engage::retry_unless_refused(&redis, &mark, &e).await;
                         }
                     }
                 }

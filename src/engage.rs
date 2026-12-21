@@ -18,6 +18,7 @@ use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use tracing::{info, warn};
 
+use crate::cache::first_time;
 use crate::community::CommunitySettings;
 use crate::data::Data;
 use crate::db::snowflake;
@@ -166,13 +167,6 @@ fn local_day_hour(now: i64) -> (i64, u8) {
     (local.div_euclid(86_400), u8::try_from(local.rem_euclid(86_400) / 3600).unwrap_or(0))
 }
 
-/// Yalnızca bir kez: anahtar yoksa yazar ve `true` döner.
-async fn first_time(redis: &ConnectionManager, key: &str, ttl_secs: u64) -> bool {
-    let mut conn = redis.clone();
-    let set: Option<String> = redis::cmd("SET").arg(key).arg(1).arg("EX").arg(ttl_secs).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-    set.is_some()
-}
-
 /// Günün sorusu ve haftalık özet döngüsü.
 pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, settings: crate::settings::PluginSettings, ai: Arc<crate::ai::Ai>) {
     tokio::spawn(async move {
@@ -187,19 +181,23 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, setti
                     let Ok(current) = settings.get::<CommunitySettings>(&db, guild_id).await else { continue };
                     if let Some(channel) = current.qotd_channel.filter(|c| *c != 0).map(ChannelId::new) {
                         let due = hour >= current.qotd_hour.unwrap_or(DEFAULT_QOTD_HOUR);
-                        if due && first_time(&redis, &format!("gunun-sorusu:{guild_id}:{day}"), 2 * 86_400).await {
+                        let mark = format!("gunun-sorusu:{guild_id}:{day}");
+                        if due && first_time(&redis, &mark, 2 * 86_400).await {
                             if let Err(e) = post_daily(&ctx, channel, &current, day).await {
                                 warn!(guild = %guild_id, error = ?e, "Günün sorusu gönderilemedi");
+                                retry_unless_refused(&redis, &mark, &e).await;
                             }
                         }
                     }
                     if let Some(channel) = current.recap_channel.filter(|c| *c != 0).map(ChannelId::new) {
                         let week_start = crate::community::period_start(crate::leveling::Period::Week, now);
                         // Pazartesi ilk 3 gün içinde; bot uzun süre kapalı kaldıysa eski hafta yazılmaz.
-                        if now - week_start < 3 * 86_400 && first_time(&redis, &format!("haftalik-ozet:{guild_id}:{week_start}"), 10 * 86_400).await {
+                        let mark = format!("haftalik-ozet:{guild_id}:{week_start}");
+                        if now - week_start < 3 * 86_400 && first_time(&redis, &mark, 10 * 86_400).await {
                             let ai = current.recap_ai.then_some(ai.as_ref());
                             if let Err(e) = post_recap(&ctx, &db, guild_id, channel, week_start, ai).await {
                                 warn!(guild = %guild_id, error = ?e, "Haftalık özet gönderilemedi");
+                                retry_unless_refused(&redis, &mark, &e).await;
                             }
                         }
                     }
@@ -208,6 +206,13 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, setti
             .await;
         }
     });
+}
+
+/// Geçici hatada (ağ, veritabanı) işaret silinir, sonraki tur yeniden dener. Discord reddettiyse ısrar edilmez.
+pub async fn retry_unless_refused(redis: &ConnectionManager, mark: &str, error: &anyhow::Error) {
+    if !error.downcast_ref::<serenity::Error>().is_some_and(crate::net::refused) {
+        crate::cache::forget(redis, mark).await;
+    }
 }
 
 async fn post_daily(ctx: &serenity::Context, channel: ChannelId, settings: &CommunitySettings, day: i64) -> anyhow::Result<()> {
@@ -336,14 +341,14 @@ fn snowflake_at(unix: i64) -> i64 {
     (unix * 1000 - DISCORD_EPOCH_MS).max(0) << 22
 }
 
-/// "Haftanın üyesi" rolünü yeni birinciye geçirir (öncekinden alınır).
-pub async fn move_weekly_role(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, role: RoleId, winner: UserId) {
+/// "Haftanın üyesi" rolünü yeni birinciye geçirir (öncekinden alınır). Rol verildiyse `true`.
+pub async fn move_weekly_role(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, role: RoleId, winner: UserId) -> bool {
     let Some(role_obj) = ctx.cache.guild(guild_id).and_then(|g| g.roles.get(&role).cloned()) else {
-        return;
+        return false;
     };
     if let Err(reason) = crate::reaction_roles::check_role(ctx, guild_id, &role_obj) {
         warn!(guild = %guild_id, reason, "Haftanın üyesi rolü verilemez");
-        return;
+        return false;
     }
     let key = format!("haftanin-uyesi:{guild_id}");
     let mut conn = redis.clone();
@@ -355,8 +360,12 @@ pub async fn move_weekly_role(ctx: &serenity::Context, redis: &ConnectionManager
     match ctx.http.add_member_role(guild_id, winner, role, Some("Haftanın üyesi")).await {
         Ok(()) => {
             let _: redis::RedisResult<()> = redis::cmd("SET").arg(&key).arg(winner.get()).query_async(&mut conn).await;
+            true
         }
-        Err(e) => warn!(guild = %guild_id, error = %e, "Haftanın üyesi rolü verilemedi"),
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Haftanın üyesi rolü verilemedi");
+            false
+        }
     }
 }
 

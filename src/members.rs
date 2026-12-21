@@ -144,12 +144,9 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
     let roles: Vec<serenity::RoleId> = wanted.into_iter().filter(|role| !gone.contains(role)).collect();
     let delay = i64::from(welcome.role_delay_mins.min(MAX_ROLE_DELAY_MINS)) * 60;
     if delay == 0 {
-        give_roles(&ctx.http, guild_id, member.user.id, &roles).await;
-    } else if !roles.is_empty() {
-        let task = crate::scheduler::Task::JoinRoles { guild_id: guild_id.get(), user_id: member.user.id.get(), role_ids: roles.iter().map(|r| r.get()).collect() };
-        if let Err(e) = data.scheduler.schedule(serenity::Timestamp::now().unix_timestamp() + delay, &task).await {
-            warn!(guild = %guild_id, error = ?e, "Gecikmeli otomatik rol kaydedilemedi");
-        }
+        give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &roles).await;
+    } else {
+        give_later(&data.scheduler, guild_id, member.user.id, &roles, delay).await;
     }
 
     // 5) Karşılama mesajı.
@@ -196,11 +193,35 @@ pub async fn welcome_settings(data: &Data, guild_id: GuildId) -> std::sync::Arc<
 /// Gecikmeli otorol en fazla bu kadar bekletilebilir.
 pub const MAX_ROLE_DELAY_MINS: u32 = 24 * 60;
 
-pub async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
+/// Rolleri verir. Ağ ya da Discord hatasıyla verilemeyenleri döner; Discord'un reddettikleri (yetki, silinmiş rol) dönmez.
+pub async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) -> Vec<serenity::RoleId> {
+    let mut left = Vec::new();
     for role in roles {
         if let Err(e) = http.add_member_role(guild_id, user, *role, Some("Otomatik rol")).await {
-            warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi (botun rolü bu rolün üstünde mi?)");
+            if crate::net::refused(&e) {
+                warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi (botun rolü bu rolün üstünde mi?)");
+            } else {
+                warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi, yeniden denenecek");
+                left.push(*role);
+            }
         }
+    }
+    left
+}
+
+/// Rolleri hemen verir; geçici hatayla verilemeyenleri 1 dakika sonra yeniden dener.
+pub async fn give_or_retry(http: &serenity::Http, scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
+    let left = give_roles(http, guild_id, user, roles).await;
+    give_later(scheduler, guild_id, user, &left, 60).await;
+}
+
+async fn give_later(scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId], secs: i64) {
+    if roles.is_empty() {
+        return;
+    }
+    let task = crate::scheduler::Task::JoinRoles { guild_id: guild_id.get(), user_id: user.get(), role_ids: roles.iter().map(|r| r.get()).collect() };
+    if let Err(e) = scheduler.schedule(serenity::Timestamp::now().unix_timestamp() + secs, &task).await {
+        warn!(guild = %guild_id, error = ?e, "Gecikmeli otomatik rol kaydedilemedi");
     }
 }
 
