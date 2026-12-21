@@ -50,7 +50,9 @@
   var seen = {};
   document.querySelectorAll(".side .snav a[href], .top .pop a[href]").forEach(function (a) {
     var href = a.getAttribute("href");
+    var count = a.querySelector(".linum");
     var label = (a.getAttribute("title") || a.textContent || "").trim();
+    if (count && count.textContent) label = label.slice(0, -count.textContent.length);
     if (!label || href === "#" || seen[href + label]) return;
     seen[href + label] = true;
     var group = a.closest(".sgrp");
@@ -1410,6 +1412,24 @@
   setInterval(function () { if (!document.hidden) Object.keys(boxes).forEach(function (no) { boxes[no].tick(); }); }, 1000);
   root.replaceChildren(message);
   read();
+})();
+
+// ---- Kenar çubuğundaki "Gelen kutusu" rozeti: kayıt gelince ya da kapanınca sayı yeniden okunur (bkz. inbox.rs).
+(function () {
+  var badge = document.getElementById("bekleyen"), timer = 0;
+  if (!badge) return;
+  var guild = badge.getAttribute("data-guild");
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type !== "baglandi" && !(ev.type === "inbox" && ev.data.guild_id === guild)) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      fetch("/panel/sunucu/" + guild + "/gelen-kutusu/sayi", { credentials: "same-origin", cache: "no-store" })
+        .then(function (r) { return r.ok ? r.text() : "?"; })
+        .then(function (text) { if (/^(\d+\+?)?$/.test(text)) badge.textContent = text; })
+        .catch(function () {});
+    }, 400);
+  });
 })();
 
 // ---- Yetkili gelen kutusu: karar sayfa yenilenmeden gönderilir, yeni kayıt gelince liste yeniden okunur (bkz. inbox.rs).

@@ -112,7 +112,8 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         list.push_str(&row("/panel".to_owned(), &format!("{}{}", ic("house"), escape(&t_overview)), nav == Nav::Home, false, ""));
     }
     if let Some(guild) = &guild {
-        let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
+        let (modules, waiting) =
+            tokio::join!(crate::commands::modules_of(&state.db, &state.settings, guild.id), super::inbox::badge(&state.db, guild.id));
         let general = [
             ("", "blocks", t_plugins.as_str()),
             ("gelen-kutusu", "mail", t_inbox.as_str()),
@@ -128,7 +129,12 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         let _ = write!(list, "<div class=\"sgrp-flat\" aria-label=\"{}\">", escape(&t_general));
         for (path, icon, label) in general {
             let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
-            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false, ""));
+            let badge = if path == "gelen-kutusu" {
+                format!("<span class=\"linum\" id=\"bekleyen\" data-guild=\"{}\" title=\"Karar bekleyen\">{waiting}</span>", guild.id)
+            } else {
+                String::new()
+            };
+            list.push_str(&row(href, &format!("{}{}{badge}", ic(icon), escape(label)), guild.active == path, false, ""));
         }
         list.push_str("</div>");
         // Alanlar katlanır başlıklar; açık/kapalı durumu tarayıcıda saklanır (`shell.js`), JS yokken hepsi açık.

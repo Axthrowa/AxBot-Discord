@@ -97,6 +97,32 @@ struct Row {
     created_at: DateTime<Utc>,
 }
 
+/// Karar bekleyen başvuru, itiraz ve bildirim sayısı (kenar çubuğundaki rozet); otomatik yakalamalar sayılmaz.
+pub async fn waiting(db: &PgPool, guild_id: GuildId) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM applications WHERE guild_id = $1 AND status = 'pending')
+              + (SELECT count(*) FROM ban_appeals WHERE guild_id = $1 AND status = 'pending')
+              + (SELECT count(*) FROM inbox_items WHERE guild_id = $1 AND kind = $2)",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .bind(REPORT)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Rozetin yazısı; bekleyen yoksa ya da okunamazsa boştur (rozet görünmez).
+pub async fn badge(db: &PgPool, guild_id: GuildId) -> String {
+    match waiting(db, guild_id).await {
+        Ok(0) => String::new(),
+        Ok(n) if n > 99 => "99+".to_owned(),
+        Ok(n) => n.to_string(),
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Gelen kutusu sayısı okunamadı");
+            String::new()
+        }
+    }
+}
+
 async fn items(db: &PgPool, guild_id: GuildId, kind: &str) -> anyhow::Result<Vec<Row>> {
     Ok(sqlx::query_as(
         "SELECT id, kind, user_id, reporter_id, channel_id, message_id, reason, content, created_at
@@ -308,6 +334,14 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     }
 }
 
+/// `GET /panel/sunucu/{guild}/gelen-kutusu/sayi`: rozetin güncel yazısı (bkz. shell.js).
+pub async fn count(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>) -> Response {
+    match allowed(&state, &headers, guild).await {
+        Ok((_, guild_id)) => badge(&state.db, guild_id).await.into_response(),
+        Err(response) => *response,
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct Decision {
     csrf: String,
@@ -494,6 +528,9 @@ mod tests {
         assert!(insert(&db, guild, &catch(5)).await?);
         assert!(!insert(&db, guild, &catch(5)).await?, "10 dakika içinde aynı kural");
         assert!(insert(&db, guild, &catch(6)).await?);
+
+        assert_eq!((waiting(&db, guild).await?, waiting(&db, other).await?), (3, 0), "yakalama ve başka sunucu sayılmaz");
+        assert_eq!((badge(&db, guild).await, badge(&db, other).await), ("3".to_owned(), String::new()));
 
         let caught = items(&db, guild, CATCH).await?;
         assert_eq!(caught.len(), 2);
