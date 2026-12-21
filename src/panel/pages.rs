@@ -44,8 +44,11 @@ fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
+         <meta name=\"theme-color\" content=\"#24262F\"><link rel=\"icon\" href=\"{app}\"><link rel=\"apple-touch-icon\" href=\"{app}\"><link rel=\"manifest\" href=\"{manifest}\">\
          <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"{pico}\"><link rel=\"stylesheet\" href=\"{css}\"><script src=\"{theme}\"></script><script src=\"{shell}\" defer></script></head><body>{body}</body></html>",
         escape(title),
+        app = asset("/panel/app-192.png"),
+        manifest = asset("/panel/app.webmanifest"),
         pico = asset("/panel/pico.css"),
         css = asset("/panel/panel.css"),
         theme = asset("/panel/theme.js"),

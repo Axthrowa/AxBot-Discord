@@ -263,6 +263,9 @@ pub fn router() -> Router<WebState> {
         .route("/panel/panel.css", get(assets::serve))
         .route("/panel/shell.js", get(assets::serve))
         .route("/panel/icons.svg", get(assets::serve))
+        .route("/panel/app.webmanifest", get(assets::serve))
+        .route("/panel/app-192.png", get(assets::serve))
+        .route("/panel/app-512.png", get(assets::serve))
         .route("/panel/gorunum", get(components::page))
         // Eski ve elle yazılabilecek adresler aynı sayfaya gider.
         .route("/panel/g%C3%B6r%C3%BCn%C3%BCm", get(components::page))

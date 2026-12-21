@@ -1,4 +1,4 @@
-//! Panelin durağan dosyaları (CSS, JS, ikonlar): açılışta bir kez sıkıştırılır, adresleri içerik özeti taşır
+//! Panelin durağan dosyaları (CSS, JS, ikonlar, telefona kurulum bilgisi): açılışta bir kez sıkıştırılır, adresleri içerik özeti taşır
 //! (`/panel/panel.css?v=…`). Tarayıcı bir kez indirir; dosya değişince adres de değişir.
 
 use std::io::Write as _;
@@ -11,21 +11,42 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest as _, Sha256};
 
 const ICONS: &str = "/panel/icons.svg";
+const PNG: &str = "image/png";
 
 struct Asset {
     path: &'static str,
     kind: &'static str,
-    text: String,
-    /// Sıkıştırılamadıysa boş; o zaman düz hâli gönderilir.
+    body: Vec<u8>,
+    /// PNG'de (zaten sıkışık) ve sıkıştırılamadıysa boş; o zaman düz hâli gönderilir.
     gzip: Option<Vec<u8>>,
     url: String,
 }
 
 impl Asset {
-    fn new(path: &'static str, kind: &'static str, text: String) -> Self {
-        let version: String = Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
-        Self { path, kind, gzip: gzip(text.as_bytes(), flate2::Compression::best()), url: format!("{path}?v={version}"), text }
+    fn new(path: &'static str, kind: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        let body = body.into();
+        let version: String = Sha256::digest(&body).iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let gzip = if kind == PNG { None } else { gzip(&body, flate2::Compression::best()) };
+        Self { path, kind, gzip, url: format!("{path}?v={version}"), body }
     }
+}
+
+/// Telefona / masaüstüne kurulum bilgisi. İkon kenara kadar dolu ve işaret ortada: maske onu kesmez.
+fn manifest(small: &Asset, large: &Asset) -> String {
+    let icon = |asset: &Asset, sizes: &str, purpose: &str| serde_json::json!({ "src": asset.url, "sizes": sizes, "type": PNG, "purpose": purpose });
+    serde_json::json!({
+        "id": "/panel",
+        "name": "AxBot Panel",
+        "short_name": "AxBot",
+        "lang": "tr",
+        "start_url": "/panel",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#24262F",
+        "theme_color": "#24262F",
+        "icons": [icon(small, "192x192", "any"), icon(large, "512x512", "any"), icon(large, "512x512", "maskable")],
+    })
+    .to_string()
 }
 
 static ASSETS: LazyLock<Vec<Asset>> = LazyLock::new(|| {
@@ -34,7 +55,13 @@ static ASSETS: LazyLock<Vec<Asset>> = LazyLock::new(|| {
     let icons = Asset::new(ICONS, "image/svg+xml; charset=utf-8", super::icons::SPRITE.to_owned());
     // Betiğin çizdiği ikonlar da sayfadakilerle aynı adresi kullanır (dosya iki kez inmesin).
     let shell = concat!(include_str!("discord.js"), "\n", include_str!("shell.js")).replace(&format!("{ICONS}#"), &format!("{}#", icons.url));
+    // `app.svg`den: `chrome --headless --hide-scrollbars --window-size=512,512 --screenshot=app-512.png app.svg` (192 için de aynısı).
+    let small = Asset::new("/panel/app-192.png", PNG, *include_bytes!("app-192.png"));
+    let large = Asset::new("/panel/app-512.png", PNG, *include_bytes!("app-512.png"));
     vec![
+        Asset::new("/panel/app.webmanifest", "application/manifest+json", manifest(&small, &large)),
+        small,
+        large,
         icons,
         Asset::new("/panel/shell.js", JS, shell),
         Asset::new("/panel/theme.js", JS, include_str!("theme.js").to_owned()),
@@ -82,7 +109,7 @@ pub async fn serve(uri: Uri, Query(version): Query<Version>, headers: HeaderMap)
     let common = [(header::CONTENT_TYPE, asset.kind), (header::CACHE_CONTROL, cache), (header::VARY, "accept-encoding")];
     match &asset.gzip {
         Some(gzip) if accepts_gzip(&headers) => (common, [(header::CONTENT_ENCODING, "gzip")], Bytes::from_static(gzip)).into_response(),
-        _ => (common, asset.text.as_str()).into_response(),
+        _ => (common, Bytes::from_static(&asset.body)).into_response(),
     }
 }
 
@@ -105,11 +132,15 @@ mod tests {
         for asset in ASSETS.iter() {
             let fresh = get(url(asset.path).to_owned(), "gzip, br").await?;
             assert!(header_of(&fresh, header::CACHE_CONTROL).contains("immutable"), "{}", asset.path);
-            assert_eq!(header_of(&fresh, header::CONTENT_ENCODING), "gzip");
+            let zipped = asset.kind != PNG;
+            assert_eq!(header_of(&fresh, header::CONTENT_ENCODING), if zipped { "gzip" } else { "" });
             let body = axum::body::to_bytes(fresh.into_body(), usize::MAX).await?;
-            let mut plain = String::new();
-            std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut plain)?;
-            assert_eq!(plain, asset.text);
+            let mut plain = body.to_vec();
+            if zipped {
+                plain.clear();
+                std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&body[..]), &mut plain)?;
+            }
+            assert_eq!(plain, asset.body, "{}", asset.path);
 
             for old in [asset.path.to_owned(), format!("{}?v=eski", asset.path), format!("{}?v=", asset.path)] {
                 let stale = get(old, "br").await?;
@@ -120,9 +151,24 @@ mod tests {
         Ok(())
     }
 
+    /// Tarayıcı, ikonu bulamazsa ya da boyutu yanlışsa kurulumu hiç önermez.
+    #[test]
+    fn manifest_icons_exist_with_their_declared_size() -> anyhow::Result<()> {
+        let manifest = ASSETS.iter().find(|a| a.path == "/panel/app.webmanifest").ok_or_else(|| anyhow::anyhow!("manifest yok"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest.body)?;
+        let icons = manifest["icons"].as_array().cloned().unwrap_or_default();
+        assert_eq!(icons.len(), 3);
+        for icon in icons {
+            let asset = ASSETS.iter().find(|a| icon["src"] == a.url.as_str()).ok_or_else(|| anyhow::anyhow!("ikon yok: {icon}"))?;
+            let image = image::load_from_memory(&asset.body)?;
+            assert_eq!(icon["sizes"], format!("{}x{}", image.width(), image.height()));
+        }
+        Ok(())
+    }
+
     #[test]
     fn scripts_use_the_same_icon_address_as_pages() {
-        let shell = ASSETS.iter().find(|a| a.path == "/panel/shell.js").map(|a| a.text.as_str()).unwrap_or_default();
+        let shell = ASSETS.iter().find(|a| a.path == "/panel/shell.js").map(|a| String::from_utf8_lossy(&a.body)).unwrap_or_default();
         assert!(shell.contains(&format!("{}#", url(ICONS))) && !shell.contains("icons.svg#"));
         assert!(super::super::icons::icon("house").contains(&format!("{}#house", url(ICONS))));
     }

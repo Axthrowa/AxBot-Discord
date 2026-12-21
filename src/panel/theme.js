@@ -10,8 +10,14 @@
   function load(kind) {
     try { return localStorage.getItem(keys[kind]) || ""; } catch (e) { return ""; }
   }
+  // Telefonda durum çubuğu (kurulu uygulamada pencere başlığı) panelin zemin rengini alır.
+  function tint() {
+    var meta = document.querySelector("meta[name=theme-color]"), color = getComputedStyle(root).getPropertyValue("--bg").trim();
+    if (meta && color) meta.setAttribute("content", color);
+  }
   apply("theme", load("theme"));
   apply("accent", load("accent"));
+  tint();
 
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll("[data-pick]").forEach(function (group) {
@@ -29,6 +35,7 @@
         if (!button) return;
         var value = button.getAttribute("data-value");
         apply(kind, value);
+        tint();
         try { if (value) localStorage.setItem(keys[kind], value); else localStorage.removeItem(keys[kind]); } catch (err) {}
         mark(value);
       });

@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-21", "Panel telefona kurulabilir", "Paneli telefonda aç, tarayıcı menüsünden \"Ana ekrana ekle\"yi seç: panel kendi simgesiyle, tam ekran açılır."),
     ("2026-12-21", "Yetkili gelen kutusu", "Bekleyen başvurular, yasak itirazları, üye bildirimleri ve otomatik moderasyon yakalamaları panelde tek sayfada; onayla, reddet ya da mesajı oradan sil."),
     ("2026-12-21", "Ayar geçmişi, anında kayıt ve canlı akış", "Panelden yapılan son 100 ayar değişikliği kimin yaptığıyla listelenir ve tek tıkla geri alınır; modül ayarları sayfa yenilenmeden kaydedilir; sunucu sayfasında olaylar canlı akar."),
     ("2026-12-09", "Satranç, evcil hayvan, çiftlik, gacha ve klanlar", "/oyun satranç, evcil, çiftlik, gacha (istek listesiyle) ve klan geldi; /ekonomi kumar-istatistik şans oyunlarındaki kâr/zararını gösterir."),
