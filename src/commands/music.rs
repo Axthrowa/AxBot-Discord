@@ -182,7 +182,7 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
 }
 
 /// `/çal` yazılırken YouTube sonuçları önerilir; seçilen şarkının bilgisi bilindiği için komut aramasız çalışır.
-async fn autocomplete_song(_ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
+async fn autocomplete_song(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
     let partial = partial.trim();
     // Bağlantılar ve çok kısa metinler için öneri yok (her tuşta istek atılmasın).
     if partial.chars().count() < 3 || partial.starts_with("http") {
@@ -191,6 +191,7 @@ async fn autocomplete_song(_ctx: Context<'_>, partial: &str) -> Vec<serenity::Au
     let Ok(client) = crate::net::fetch_client() else {
         return Vec::new();
     };
+    ctx.data().music.warm_download();
     let hits = crate::music::innertube::search(client, partial, 8).await.unwrap_or_default();
     hits.into_iter()
         .map(|hit| {

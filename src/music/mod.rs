@@ -1166,6 +1166,7 @@ impl Music {
 
     /// YouTube'un kendi aramasıyla ilk sonuç (bulunamazsa ya da uç nokta cevap vermezse `None`).
     async fn quick_search(&self, query: &str) -> Option<innertube::Hit> {
+        self.warm_download();
         match innertube::search(&self.http, query, 1).await {
             Ok(hits) => hits.into_iter().next(),
             Err(e) => {
@@ -1195,6 +1196,11 @@ impl Music {
             ));
         }
         None
+    }
+
+    /// Şarkı aranırken yt-dlp'yi açar: bulunan şarkı açılışı beklemeden iner.
+    pub fn warm_download(&self) {
+        cache::warm_ytdlp(self.ytdlp, &self.args());
     }
 
     fn cache_resolved(target: &str, search: bool, meta: &songbird::input::AuxMetadata) {
@@ -1539,6 +1545,7 @@ impl Music {
 
     /// YouTube'da arama yapar (`/ara youtube`). Hata mesajı kullanıcıya gösterilir.
     pub async fn search_youtube(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
+        self.warm_download();
         match innertube::search(&self.http, query, limit).await {
             Ok(hits) if !hits.is_empty() => {
                 return Ok(hits
