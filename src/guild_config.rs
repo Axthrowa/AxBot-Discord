@@ -118,6 +118,11 @@ impl GuildConfigs {
         Ok(cfg)
     }
 
+    /// Satır doğrudan değiştirildiğinde bellekteki kopyayı düşürür.
+    pub fn forget(&self, guild_id: GuildId) {
+        self.cache.remove(&guild_id);
+    }
+
     pub async fn set(&self, db: &PgPool, guild_id: GuildId, setting: Setting) -> anyhow::Result<()> {
         let gid = snowflake(guild_id.get())?;
         let channel = |c: Option<ChannelId>| c.map(|c| snowflake(c.get())).transpose();

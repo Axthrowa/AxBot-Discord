@@ -16,6 +16,7 @@ use crate::web::{escape, WebState};
 
 /// Yenilikler, en yenisi önce. Yeni maddeyi en üste ekle: "görüldü" işareti, kişinin gördüğü madde sayısıdır.
 pub const UPDATES: &[(&str, &str, &str)] = &[
+    ("2026-12-21", "Ayar geçmişi, anında kayıt ve canlı akış", "Panelden yapılan son 100 ayar değişikliği kimin yaptığıyla listelenir ve tek tıkla geri alınır; modül ayarları sayfa yenilenmeden kaydedilir; sunucu sayfasında olaylar canlı akar."),
     ("2026-12-09", "Satranç, evcil hayvan, çiftlik, gacha ve klanlar", "/oyun satranç, evcil, çiftlik, gacha (istek listesiyle) ve klan geldi; /ekonomi kumar-istatistik şans oyunlarındaki kâr/zararını gösterir."),
     ("2026-12-09", "Yeni oyunlar", "Mayın tarlası, günlük kelime, taş-kağıt-makas, sayı tahmini, hafıza, 2048, Othello, Rus ruleti, rumble, haftalık boss baskını ve metin macerası; doğruluk-cesaret'e üç yeni mod."),
     ("2026-12-08", "Emoji stüdyosu", "Panelde sunucu emojileri ve çıkartmaları: boş yer sayısı, ad değiştirme, role kısıtlama, onaylı silme, kırpmalı yükleme, parçalardan emoji oluşturucu ve tek tıkla eklenen hazır galeri."),

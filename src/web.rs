@@ -56,6 +56,7 @@ pub fn router(state: WebState) -> Router {
         .route("/dogrula/{token}", get(crate::webverify::show).post(crate::webverify::submit))
         .route("/takvim/{guild}/{file}", get(calendar))
         .merge(crate::panel::router())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::panel::history::record))
         // En büyük form (moderasyon sayfasındaki 500 kelimelik listeler; Türkçe harfler adres kodlamasında
         // 6 bayta çıkar) için yeterli; daha büyük istekler reddedilir.
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -464,7 +465,14 @@ mod live_tests {
     #[ignore = "gerçek PostgreSQL + Redis gerektirir; elle çalıştırılır"]
     async fn live_panel_preview() -> anyhow::Result<()> {
         let _ = dotenvy::dotenv();
-        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        // Ayrı veritabanı: denemede kaydedilen ayarları ve yeni göçleri çalışan bot görmesin.
+        let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL")?)?;
+        let main = sqlx::PgPool::connect(url.as_str()).await?;
+        // Zaten varsa hata verir; önemli değil, bağlantı aşağıda denenir.
+        let _ = sqlx::query("CREATE DATABASE axbot_onizleme").execute(&main).await;
+        main.close().await;
+        url.set_path("axbot_onizleme");
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: url.into(), max_connections: 2 }).await?;
         let http = Arc::new(crate::net::discord_http(&std::env::var("DISCORD_TOKEN")?, crate::net::http_client()?));
         let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
         let panel = Arc::new(crate::panel::PanelInfo::new(

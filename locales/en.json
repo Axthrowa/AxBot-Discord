@@ -44,6 +44,7 @@
     "recordings": "Voice Recordings",
     "templates": "Server Templates",
     "health": "Health Check",
+    "history": "Settings History",
     "plugins": "Plugins",
     "wizard": "Setup Wizard",
     "logout": "Logout",

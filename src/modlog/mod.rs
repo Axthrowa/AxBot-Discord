@@ -70,6 +70,11 @@ impl ModLog {
         Ok(channel)
     }
 
+    /// Kanal veritabanında doğrudan değiştirildiğinde bellekteki kopyayı düşürür.
+    pub fn forget(&self, guild_id: GuildId) {
+        self.channels.remove(&guild_id);
+    }
+
     pub async fn set_channel(
         &self,
         db: &PgPool,

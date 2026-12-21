@@ -52,12 +52,14 @@ pub struct Field {
 
 /// Ayarın saklandığı yer (bir `PluginConfig` türü).
 pub struct Store {
+    /// Ayarın kayıt anahtarı.
+    pub key: &'static str,
     load: for<'a> fn(&'a WebState, GuildId) -> Fut<'a, Value>,
     save: for<'a> fn(&'a WebState, GuildId, Value) -> Fut<'a, ()>,
 }
 
 pub const fn store<T: PluginConfig>() -> Store {
-    Store { load: load_as::<T>, save: save_as::<T> }
+    Store { key: T::KEY, load: load_as::<T>, save: save_as::<T> }
 }
 
 fn load_as<T: PluginConfig>(state: &WebState, guild_id: GuildId) -> Fut<'_, Value> {

@@ -83,6 +83,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let t_recordings = crate::i18n::t(l, "panel.recordings", &[]);
     let t_templates = crate::i18n::t(l, "panel.templates", &[]);
     let t_health = crate::i18n::t(l, "panel.health", &[]);
+    let t_history = crate::i18n::t(l, "panel.history", &[]);
     let t_logout = crate::i18n::t(l, "panel.logout", &[]);
     let tr = |key: &str| crate::i18n::t(l, key, &[]);
     let t_general = tr("panel.general");
@@ -117,6 +118,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
             ("ses-kayitlari", "mic", t_recordings.as_str()),
             ("sablonlar", "layout-template", t_templates.as_str()),
             ("saglik", "heart-pulse", t_health.as_str()),
+            ("gecmis", "scroll-text", t_history.as_str()),
         ];
         let _ = write!(list, "<div class=\"sgrp-flat\" aria-label=\"{}\">", escape(&t_general));
         for (path, icon, label) in general {

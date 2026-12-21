@@ -41,34 +41,70 @@ macro_rules! typed {
     }};
 }
 
-async fn apply(state: &WebState, guild_id: GuildId, key: &str, value: &Value, write: bool) -> Result<bool, &'static str> {
+/// Panelin tanıdığı ayar türleri; verilen makroyu bu listeyle çağırır.
+macro_rules! known_settings {
+    ($m:ident!($($arg:expr),*)) => {
+        $m!($($arg,)* [
+            achievements::AchievementSettings,
+            ai::characters::AiSettings,
+            antinuke::AntiNukeSettings,
+            automations::AutomationSettings,
+            automod::rules::ModSettings,
+            birthdays::BirthdaySettings,
+            cards::WelcomeSettings,
+            community::CommunitySettings,
+            customcmd::CustomCommandSettings,
+            economy::EconomySettings,
+            feeds::FeedSettings,
+            gate::GateSettings,
+            leveling::settings::LevelSettings,
+            modmail::ModmailSettings,
+            music::playlists::MusicExtras,
+            nativeautomod::NativeAutomodSettings,
+            news::NewsSettings,
+            crate::starboard::StarboardSettings,
+            tickets::TicketExtras,
+            crate::scheduler::recurring::TimerSettings,
+            backup::BackupSettings,
+            invites::InviteSettings,
+            modules::ModuleSettings,
+            tempvoice::TempVoiceSettings,
+            presence::Brand,
+            registration::RegistrationSettings,
+            servertag::ServerTagSettings,
+        ])
+    };
+}
+
+/// Bilinen bir ayarı doğrular / yazar (içe aktarma ve ayar geçmişi).
+pub(super) async fn apply(state: &WebState, guild_id: GuildId, key: &str, value: &Value, write: bool) -> Result<bool, &'static str> {
     use crate::*;
-    typed!(state, guild_id, key, value, write, [
-        achievements::AchievementSettings,
-        ai::characters::AiSettings,
-        antinuke::AntiNukeSettings,
-        automations::AutomationSettings,
-        automod::rules::ModSettings,
-        birthdays::BirthdaySettings,
-        cards::WelcomeSettings,
-        community::CommunitySettings,
-        customcmd::CustomCommandSettings,
-        economy::EconomySettings,
-        feeds::FeedSettings,
-        gate::GateSettings,
-        leveling::settings::LevelSettings,
-        modmail::ModmailSettings,
-        music::playlists::MusicExtras,
-        nativeautomod::NativeAutomodSettings,
-        news::NewsSettings,
-        crate::starboard::StarboardSettings,
-        tickets::TicketExtras,
-        crate::scheduler::recurring::TimerSettings,
-        backup::BackupSettings,
-        invites::InviteSettings,
-        modules::ModuleSettings,
-        tempvoice::TempVoiceSettings,
-    ])
+    if write && key == <music::MusicSettings as PluginConfig>::KEY {
+        // Müzik ayarlarının çalışan kopyası ayrıdır; doğrudan yazılırsa bot yeniden başlayana kadar etkisiz kalır.
+        let parsed = serde_json::from_value(value.clone()).map_err(|_| "ice")?;
+        state.music.save_settings(&state.db, guild_id, parsed).await.map_err(|e| {
+            tracing::warn!(guild = %guild_id, error = ?e, "Panel: müzik ayarı kaydedilemedi");
+            "hata"
+        })?;
+        return Ok(true);
+    }
+    known_settings!(typed!(state, guild_id, key, value, write))
+}
+
+/// Bilinen bir ayarın varsayılan değeri (ayar geçmişi, henüz kaydı olmayan ayarın eski hâlini bununla gösterir).
+pub(super) fn defaults(key: &str) -> Option<Value> {
+    use crate::*;
+    macro_rules! default_of {
+        ([$($t:ty),* $(,)?]) => {
+            $(
+                if key == <$t as PluginConfig>::KEY {
+                    return serde_json::to_value(<$t>::default()).ok();
+                }
+            )*
+        };
+    }
+    known_settings!(default_of!());
+    None
 }
 
 /// İçe aktarır; yazılan ayar sayısını döner. Hatalı dosyada hiçbir şey yazılmaz.
