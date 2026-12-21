@@ -22,8 +22,8 @@ use crate::web::WebState;
 const QUEUE_SHOWN: usize = 50;
 /// Bot sıraya şarkı eklerken ses kilidi birkaç saniye tutulabilir; istek o kadar beklemez.
 const LOCK_LIMIT: Duration = Duration::from_secs(5);
-/// Şarkıyı bulmak ve bazı şarkıları sarmak yt-dlp'yi bekler.
-const SLOW_LIMIT: Duration = Duration::from_secs(25);
+/// Şarkıyı bulmak ve bazı şarkıları sarmak yt-dlp'yi bekler (çalma listesi okumanın kendi sınırı 60 sn).
+const SLOW_LIMIT: Duration = Duration::from_secs(70);
 const BUSY: &str = "Bot şu an meşgul; birkaç saniye sonra tekrar dene.";
 const GONE: &str = "Bu şarkı artık çalmıyor ya da sırada değil.";
 
@@ -172,9 +172,8 @@ pub async fn act(State(state): State<WebState>, headers: HeaderMap, Path(guild):
             }
         };
         match tokio::time::timeout(limit, run).await {
-            Ok(Ok(done)) => note = done,
-            // Müzik metinleri Discord biçimindedir; panel düz yazı gösterir.
-            Ok(Err(reason)) => return problem(session.lang, StatusCode::CONFLICT, reason.replace(['*', '`'], "").trim_start_matches("❌ ")),
+            Ok(Ok(done)) => note = done.map(|n| plain(&n)),
+            Ok(Err(reason)) => return problem(session.lang, StatusCode::CONFLICT, &plain(&reason)),
             Err(_) => return problem(session.lang, StatusCode::SERVICE_UNAVAILABLE, BUSY),
         }
         // Discord'daki kart da hemen değişsin; panel bunun için beklemez.
@@ -183,6 +182,11 @@ pub async fn act(State(state): State<WebState>, headers: HeaderMap, Path(guild):
     }
     info!(user = %session.user, guild = %guild_id, action = ?order.action, "Panelden müzik yönetildi");
     status(&state, session.lang, guild_id, note).await
+}
+
+/// Müzik metinleri Discord biçimindedir (baştaki emoji, kalın yazı); panel düz yazı gösterir.
+fn plain(text: &str) -> String {
+    text.trim_start_matches(|c: char| !c.is_alphanumeric()).replace(['*', '`'], "")
 }
 
 async fn is_playing(music: &Music, guild_id: GuildId, id: Uuid) -> bool {
@@ -200,8 +204,7 @@ async fn add(state: &WebState, music: &Music, guild_id: GuildId, session: &Sessi
     }
     let own = || state.cache.guild(guild_id).and_then(|g| g.voice_states.get(&session.user)?.channel_id);
     let voice = music.channel_in(guild_id).await.or_else(own).ok_or("Önce Discord'da bir ses kanalına gir.")?;
-    let (title, position) = music.add_song(&state.http, guild_id, voice, None, session.user, query).await?;
-    Ok(if position == 0 { format!("Çalıyor: {title}") } else { format!("Sıraya eklendi (#{position}): {title}") })
+    music.add_song(&state.http, guild_id, voice, None, session.user, query).await.map(|added| added.to_string())
 }
 
 /// `Ok(false)`: istenen şarkı artık orada değil.
@@ -239,6 +242,7 @@ async fn apply(music: &Music, guild_id: GuildId, order: &Order) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::music::Added;
 
     #[tokio::test]
     async fn buttons_only_touch_the_song_on_screen() -> anyhow::Result<()> {
@@ -272,7 +276,12 @@ mod tests {
 
     #[test]
     fn answers_in_the_session_language() {
-        assert_eq!(translate::line(Lang::En, "Sıraya eklendi (#3): Tarkan - Şımarık"), "Added to the queue (#3): Tarkan - Şımarık");
+        let english = |added: Added| translate::line(Lang::En, &plain(&added.to_string()));
+        assert_eq!(english(Added::Song { title: "Tarkan - Şımarık".into(), position: 3 }), "Added to the queue (#3): Tarkan - Şımarık");
+        assert_eq!(english(Added::Song { title: "Tarkan".into(), position: 0 }), "Playing: Tarkan");
+        let list = |cut| Added::List { name: "Yaz 2026".into(), songs: 12, cut };
+        assert_eq!(plain(&list(false).to_string()), "Yaz 2026 listesinden 12 şarkı eklendi.");
+        assert_eq!(english(list(true)), "Yaz 2026: 12 songs added. The queue filled up, so not the whole list was added.");
         assert_eq!(translate::line(Lang::En, GONE), "This song is no longer playing or in the queue.");
         assert_eq!(translate::line(Lang::Tr, GONE), GONE);
     }

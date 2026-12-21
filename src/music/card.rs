@@ -356,8 +356,7 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
             };
             let text = match music.add_song(&ctx.http, guild_id, voice, Some(modal.channel_id), modal.user.id, value.trim()).await {
                 Err(message) => message,
-                Ok((title, 0)) => format!("🎶 Çalıyor: **{title}**"),
-                Ok((title, position)) => format!("➕ Sıraya eklendi (#{position}): **{title}**"),
+                Ok(added) => added.to_string(),
             };
             modal.edit_response(ctx, EditInteractionResponse::new().content(text)).await?;
             music.refresh_card_now(&ctx.http, guild_id).await;

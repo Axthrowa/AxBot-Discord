@@ -305,6 +305,27 @@ impl Enqueued {
     }
 }
 
+/// `add_song` sonucu; metni Discord biçimindedir.
+pub enum Added {
+    /// `position`: 0 = hemen çalıyor, 1+ = kuyruktaki sırası.
+    Song { title: String, position: usize },
+    /// `cut`: sırada yer kalmadığı için listenin tamamı girmedi.
+    List { name: String, songs: usize, cut: bool },
+}
+
+impl std::fmt::Display for Added {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Song { title, position: 0 } => write!(f, "🎶 Çalıyor: **{title}**"),
+            Self::Song { title, position } => write!(f, "➕ Sıraya eklendi (#{position}): **{title}**"),
+            Self::List { name, songs, cut } => {
+                write!(f, "📜 **{name}** listesinden **{songs}** şarkı eklendi.")?;
+                if *cut { f.write_str(" Sıra dolduğu için listenin tamamı eklenmedi.") } else { Ok(()) }
+            }
+        }
+    }
+}
+
 /// Çalma listesindeki parçalar (henüz çözülmemiş; sırası gelince yt-dlp ile çözülür).
 pub struct Playlist {
     pub title: String,
@@ -1578,8 +1599,30 @@ impl Music {
         Some(format!("⏱️ Bu şarkı çok uzun ({}). Bu sunucuda en fazla {limit} saniyelik şarkılara izin veriliyor.", format_duration(length)))
     }
 
-    /// Kartın "Ekle" formu ve panel: tek şarkıyı bulup sıraya ekler. `Ok`: adı ve sırası (0 = hemen çalıyor),
-    /// `Err`: üyeye gösterilecek neden. `text_channel` yoksa kart eski kanalında, o da yoksa ses kanalının sohbetinde.
+    /// Şarkı adı, bağlantı, çalma listesi ya da Spotify bağlantısı: çalınacaklar (en fazla `room`) ve listeyse adı ile sığmayan var mı.
+    async fn find_songs(&self, query: &str, requester: UserId, guild_id: GuildId, room: usize) -> Result<(Vec<(Input, TrackInfo)>, Option<(String, bool)>), String> {
+        if let Some((kind, id)) = extra::spotify_link(query) {
+            let found = extra::spotify(&self.http, &kind, &id).await.map_err(|e| {
+                warn!(error = ?e, "Spotify okunamadı");
+                format!("❌ Spotify bağlantısı okunamadı: {e}")
+            })?;
+            if kind != extra::SpotifyKind::Track {
+                let cut = found.tracks.len() > room;
+                let tracks = found.tracks.into_iter().take(room).collect();
+                return Ok((self.spotify_inputs(tracks, requester, guild_id), Some((found.name, cut))));
+            }
+            let track = found.tracks.first().ok_or("❌ Spotify'da şarkı bulunamadı.")?;
+            return Ok((vec![self.resolve_spotify_track(track, requester, guild_id).await?], None));
+        }
+        if is_playlist_url(query) {
+            let list = self.playlist(query, requester, guild_id, room).await?;
+            return Ok((list.tracks, Some((list.title, list.truncated))));
+        }
+        Ok((vec![self.resolve_with_cache(query, requester, guild_id).await?], None))
+    }
+
+    /// Kartın "Ekle" formu ve panel: şarkıyı ya da listeyi bulup sıraya ekler. `Err`: üyeye gösterilecek neden.
+    /// `text_channel` yoksa kart eski kanalında, o da yoksa ses kanalının sohbetinde.
     pub async fn add_song(
         &self,
         http: &Arc<Http>,
@@ -1588,33 +1631,41 @@ impl Music {
         text_channel: Option<ChannelId>,
         requester: UserId,
         query: &str,
-    ) -> Result<(String, usize), String> {
-        if is_playlist_url(query) || extra::spotify_link(query).is_some() {
-            return Err("📜 Çalma listesi ve Spotify bağlantıları için Discord'da `/çal` komutunu kullan.".to_owned());
+    ) -> Result<Added, String> {
+        let queued = match self.songbird.get(guild_id) {
+            Some(call) => call.lock().await.queue().len(),
+            None => 0,
+        };
+        if queued >= MAX_QUEUE {
+            return Err(format!("📜 Kuyruk dolu (en fazla {MAX_QUEUE} şarkı)."));
         }
-        if let Some(call) = self.songbird.get(guild_id) {
-            if call.lock().await.queue().len() >= MAX_QUEUE {
-                return Err(format!("📜 Kuyruk dolu (en fazla {MAX_QUEUE} şarkı)."));
-            }
-        }
-        let (input, info) = self.resolve_with_cache(query, requester, guild_id).await?;
-        if let Some(problem) = self.too_long(&info) {
+        let (items, list) = self.find_songs(query, requester, guild_id, MAX_QUEUE - queued).await?;
+        let Some((_, first)) = items.first() else {
+            return Err("❌ Çalma listesinde çalınabilir şarkı bulunamadı.".to_owned());
+        };
+        if let Some(problem) = self.too_long(first).filter(|_| list.is_none()) {
             return Err(problem);
         }
-        let title = info.title.clone();
+        let title = first.title.clone();
         let text_channel = text_channel.or_else(|| self.text_channels.get(&guild_id).map(|c| *c)).unwrap_or(voice_channel);
-        let done = self.enqueue(Arc::clone(http), guild_id, voice_channel, text_channel, input, info).await.map_err(|e| {
+        let done = self.enqueue_many(Arc::clone(http), guild_id, voice_channel, text_channel, items).await.map_err(|e| {
             warn!(guild = %guild_id, error = ?e, "Şarkı eklenemedi");
             "❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.".to_owned()
         })?;
-        if let Some(reason) = done.blocked.into_iter().next() {
-            return Err(reason);
+        if done.added == 0 {
+            return Err(match done.blocked.into_iter().next() {
+                Some(reason) if list.is_none() => reason,
+                _ => "🚫 Listedeki şarkıların hepsi bu sunucuda engelli.".to_owned(),
+            });
         }
         // Boş sırada başlayan ilk şarkı kendiliğinden duyurulmaz (`/çal` kartını kendi gönderir).
         if done.position == 0 {
             tokio::spawn(Shared::post_card(Arc::clone(&self.0), Arc::clone(http), guild_id));
         }
-        Ok((title, done.position))
+        Ok(match list {
+            Some((name, cut)) => Added::List { name, songs: done.added, cut },
+            None => Added::Song { title, position: done.position },
+        })
     }
 
     /// Gerekirse ses kanalına katılır ve parçayı kuyruğa ekler.
@@ -2619,6 +2670,30 @@ mod live_tests {
             .await?;
         assert!(playable.is_playable(), "ses çözülemedi");
         println!("çalınabilir ses akışı hazır ({:.1} sn)", started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Panelden eklenebilen bağlantı türleri: YouTube listesi, Spotify albümü ve tek Spotify şarkısı.
+    /// `cargo test live_finds_lists_and_spotify -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "gerçek yt-dlp, YouTube ve Spotify'a istek atar"]
+    async fn live_finds_lists_and_spotify() -> anyhow::Result<()> {
+        let music = Music::new(Songbird::serenity(), reqwest::Client::new());
+        let find = |query: &'static str| {
+            let music = music.clone();
+            async move { music.find_songs(query, UserId::new(1), GuildId::new(1), 3).await.map_err(|e| anyhow::anyhow!(e)) }
+        };
+        let (youtube, album, track) = tokio::join!(
+            find("https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf"),
+            find("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+            find("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+        );
+        for (name, found) in [("youtube", youtube), ("albüm", album), ("şarkı", track)] {
+            match found {
+                Ok((items, list)) => println!("{name}: {} şarkı, ilk: {:?}, liste: {list:?}", items.len(), items.first().map(|(_, i)| &i.title)),
+                Err(e) => println!("{name}: HATA {e}"),
+            }
+        }
         Ok(())
     }
 

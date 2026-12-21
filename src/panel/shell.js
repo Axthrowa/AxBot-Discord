@@ -1314,7 +1314,7 @@
   // Şarkı ekleme satırı. Alanın `name`i yok: ayar formuna karışmaz.
   function adder(no) {
     var row = el("div", "calar-dugme"), input = el("input"), busy = false;
-    input.type = "text"; input.maxLength = 300; input.placeholder = T("Şarkı adı ya da bağlantı", "Song name or link"); input.setAttribute("aria-label", T("Eklenecek şarkı", "Song to add"));
+    input.type = "text"; input.maxLength = 300; input.placeholder = T("Şarkı, bağlantı ya da liste", "Song, link or playlist"); input.setAttribute("aria-label", T("Eklenecek şarkı", "Song to add"));
     var add = button(T("Ekle", "Add"), T("Şarkı ekle", "Add song"), function () {
       var text = input.value.trim();
       if (!text || busy) return;
