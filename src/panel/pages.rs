@@ -84,6 +84,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let t_templates = crate::i18n::t(l, "panel.templates", &[]);
     let t_health = crate::i18n::t(l, "panel.health", &[]);
     let t_history = crate::i18n::t(l, "panel.history", &[]);
+    let t_inbox = crate::i18n::t(l, "panel.inbox", &[]);
     let t_logout = crate::i18n::t(l, "panel.logout", &[]);
     let tr = |key: &str| crate::i18n::t(l, key, &[]);
     let t_general = tr("panel.general");
@@ -111,6 +112,7 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
         let general = [
             ("", "blocks", t_plugins.as_str()),
+            ("gelen-kutusu", "mail", t_inbox.as_str()),
             ("kurulum", "wand-sparkles", t_wizard.as_str()),
             ("siralama", "trophy", t_board.as_str()),
             ("istatistik", "chart-column", t_stats.as_str()),

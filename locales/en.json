@@ -45,6 +45,7 @@
     "templates": "Server Templates",
     "health": "Health Check",
     "history": "Settings History",
+    "inbox": "Inbox",
     "plugins": "Plugins",
     "wizard": "Setup Wizard",
     "logout": "Logout",

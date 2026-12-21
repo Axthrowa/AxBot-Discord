@@ -151,6 +151,8 @@ impl ModLog {
 
         let title = format!("Auto-mod | {}", log.author.tag());
         self.send(http, db, guild_id, &title, CreateMessage::new().embed(embed)).await;
+        let item = crate::panel::inbox::Item { author: log.author.id, report: None, channel: log.channel_id, reason: log.reason, content: log.content };
+        crate::panel::inbox::add(db, guild_id, item).await;
     }
 
     /// Kapanan destek biletinin özetini ve konuşma kaydını (transcript) gönderir.

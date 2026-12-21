@@ -593,3 +593,10 @@ tr.over td { color: var(--err); }
 .calar-sira li { display: flex; align-items: center; gap: .5rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
 .calar-sira .calar-ad { flex: 1; min-width: 0; }
 .calar-hata { color: var(--err); margin: 0; }
+
+/* ---- Yetkili gelen kutusu ---- */
+.gelen { margin-bottom: 12px; } .gelen h3 { margin: 0 0 2px; overflow-wrap: anywhere; } .gelen .note { margin: 0 0 8px; overflow-wrap: anywhere; }
+.gelen-soru { display: block; font-size: 0.84rem; margin-top: 8px; }
+.gelen-metin { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; margin: 2px 0 0; }
+.gelen-dugme { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; } .gelen-hepsi { margin: 0 0 12px; }
+.gelen-dugme input { flex: 1 1 16rem; min-width: 0; max-width: 32rem; margin: 0; } .gelen-dugme button { width: auto; margin: 0; flex: none; }

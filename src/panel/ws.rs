@@ -44,6 +44,11 @@ pub enum RealtimeEvent {
         #[serde(serialize_with = "id_text")]
         guild_id: u64,
     },
+    /// Yetkili gelen kutusuna kayıt eklendi ya da bir kayıt sonuçlandı (içerik yok: açık sayfa listeyi yeniden okur).
+    Inbox {
+        #[serde(serialize_with = "id_text")]
+        guild_id: u64,
+    },
     TrackChange {
         #[serde(serialize_with = "id_text")]
         guild_id: u64,
@@ -145,6 +150,7 @@ async fn is_authorized_event(state: &WebState, user_id: UserId, event: &Realtime
     match event {
         RealtimeEvent::SystemHealth { .. } => is_owner,
         RealtimeEvent::MusicChange { guild_id }
+        | RealtimeEvent::Inbox { guild_id }
         | RealtimeEvent::TrackChange { guild_id, .. }
         | RealtimeEvent::Moderation { guild_id, .. }
         | RealtimeEvent::Ticket { guild_id, .. }

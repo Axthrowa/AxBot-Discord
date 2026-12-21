@@ -5,7 +5,7 @@
 //! (`appeal:open:<sunucu>`). Bekleyen itirazı olan veya son 7 günde reddedilen tekrar itiraz edemez.
 
 use poise::serenity_prelude::{
-    self as serenity, ButtonStyle, ChannelId, ComponentInteraction, CreateActionRow, CreateButton,
+    self as serenity, ButtonStyle, CacheHttp, ChannelId, ComponentInteraction, CreateActionRow, CreateButton,
     CreateEmbed, CreateEmbedAuthor, CreateInteractionResponse, CreateInteractionResponseMessage,
     CreateMessage, CreateModal, EditMessage, GuildId, Mentionable, MessageId, ModalInteraction,
     Permissions, UserId,
@@ -258,6 +258,7 @@ pub async fn file_appeal(
         }
     }
     info!(guild = %guild_id, user = %user.id, appeal = id, "Ban itirazı alındı");
+    crate::panel::inbox::changed(guild_id);
     Ok(Filed::Sent)
 }
 
@@ -341,7 +342,32 @@ struct AppealRow {
     message_id: Option<i64>,
 }
 
-async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, reason: Option<String>, reviewer: UserId) -> anyhow::Result<String> {
+/// Karar bekleyen itirazlar (panelin gelen kutusu).
+pub async fn pending(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<crate::panel::inbox::Pending>> {
+    type Row = (i64, i64, String, Option<i64>, Option<i64>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, user_id, content, channel_id, message_id, created_at FROM ban_appeals
+         WHERE guild_id = $1 AND status = 'pending' ORDER BY id DESC LIMIT $2",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .bind(crate::panel::inbox::SHOWN)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, user_id, content, channel, message, created_at)| crate::panel::inbox::Pending {
+            id,
+            user_id,
+            message: channel.zip(message),
+            title: format!("Yasak itirazı #{id}"),
+            fields: vec![(String::new(), content)],
+            created_at,
+        })
+        .collect())
+}
+
+/// İtirazı sonuçlandırır (aynı itiraz iki kez sonuçlanamaz).
+pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: bool, reason: Option<String>, reviewer: UserId) -> anyhow::Result<String> {
     let status = if accept { "accepted" } else { "denied" };
     let row: Option<AppealRow> = sqlx::query_as(
         "UPDATE ban_appeals SET status = $2, reviewer_id = $3, reason = $4
@@ -360,11 +386,12 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, rea
         return Ok("İtiraz kaydı bozuk.".to_owned());
     };
     let (guild_id, user_id) = (GuildId::new(guild), UserId::new(user));
+    crate::panel::inbox::changed(guild_id);
 
     let mut notes = Vec::new();
     if accept {
         let audit = format!("İtiraz #{id} kabul edildi");
-        if let Err(e) = ctx.http.remove_ban(guild_id, user_id, Some(&audit)).await {
+        if let Err(e) = cx.http().remove_ban(guild_id, user_id, Some(&audit)).await {
             warn!(error = %e, "İtiraz sonrası yasak kaldırılamadı");
             notes.push("⚠️ Yasak kaldırılamadı (zaten kalkmış veya yetkim yok).".to_owned());
         }
@@ -372,7 +399,7 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, rea
 
     if let (Some(channel), Some(message)) = (to_id(row.channel_id), to_id(row.message_id)) {
         let (channel, message) = (ChannelId::new(channel), MessageId::new(message));
-        if let Ok(original) = channel.message(ctx, message).await {
+        if let Ok(original) = channel.message(cx, message).await {
             let mut embed = original.embeds.first().cloned().map(CreateEmbed::from).unwrap_or_default();
             let verdict = if accept { "✅ Kabul edildi, yasak kaldırıldı" } else { "❌ Reddedildi" };
             let mut value = format!("{verdict} — {}", reviewer.mention());
@@ -383,15 +410,15 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, rea
                 .field("Sonuç", value, false)
                 .colour(if accept { serenity::Colour::from_rgb(87, 242, 135) } else { serenity::Colour::from_rgb(237, 66, 69) });
             let buttons = review_buttons(&format!("{PREFIX}accept:{id}"), &format!("{PREFIX}deny:{id}"), true);
-            if let Err(e) = channel.edit_message(ctx, message, EditMessage::new().embed(embed).components(buttons)).await {
+            if let Err(e) = channel.edit_message(cx, message, EditMessage::new().embed(embed).components(buttons)).await {
                 debug!(error = %e, "İtiraz mesajı güncellenemedi");
             }
         }
     }
 
-    let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_else(|| "sunucu".to_owned());
+    let guild_name = cx.cache().and_then(|c| c.guild(guild_id).map(|g| g.name.clone())).unwrap_or_else(|| "sunucu".to_owned());
     // Kabulde kişiye özel davet: tek kullanımlık, 7 gün geçerli.
-    let invite = if accept { rejoin_invite(ctx, guild_id).await } else { None };
+    let invite = if accept { rejoin_invite(cx, guild_id).await } else { None };
     let mut dm = match (accept, &invite) {
         (true, Some(link)) => format!(
             "🎉 **{guild_name}** sunucusundaki yasağına yaptığın itiraz **kabul edildi**; yasağın kaldırıldı.\n\
@@ -415,8 +442,8 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, rea
     if accept && invite.is_none() {
         notes.push("Davet oluşturulamadı (botta 'Davet Oluştur' izni olmalı).".to_owned());
     }
-    let delivered = match user_id.to_user(ctx).await {
-        Ok(user) => user.direct_message(ctx, message).await.is_ok(),
+    let delivered = match user_id.to_user(cx).await {
+        Ok(user) => user.direct_message(cx, message).await.is_ok(),
         Err(_) => false,
     };
     if !delivered {
@@ -424,7 +451,7 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, id: i64, accept: bool, rea
     }
     info!(guild = %guild_id, appeal = id, accept, "Ban itirazı sonuçlandı");
     let verdict = if accept { "kabul edildi, yasak kaldırıldı" } else { "reddedildi" };
-    Ok(format!("✅ İtiraz #{id} {verdict}. {}", notes.join(" ")))
+    Ok(format!("✅ İtiraz #{id} {verdict}. {}", notes.join(" ")).trim_end().to_owned())
 }
 
 /// İtirazı kabul edilip ana sunucuya geri dönen üyeyi itiraz sunucusundan atar.
@@ -489,9 +516,9 @@ pub async fn leave_appeal_server(ctx: &serenity::Context, data: &Data, guild_id:
 
 /// Yasağı kalkan kişi için tek kullanımlık, 7 gün geçerli davet. Sistem kanalı (yoksa ilk metin
 /// kanalı) üzerinden oluşturulur; bot davet oluşturamıyorsa `None`.
-async fn rejoin_invite(ctx: &serenity::Context, guild_id: GuildId) -> Option<String> {
+async fn rejoin_invite(cx: impl CacheHttp + Copy, guild_id: GuildId) -> Option<String> {
     let candidates: Vec<ChannelId> = {
-        let guild = ctx.cache.guild(guild_id)?;
+        let guild = cx.cache()?.guild(guild_id)?;
         let mut text: Vec<_> = guild
             .channels
             .values()
@@ -508,7 +535,7 @@ async fn rejoin_invite(ctx: &serenity::Context, guild_id: GuildId) -> Option<Str
         .audit_log_reason("Kabul edilen yasak itirazı");
     // İlk birkaç kanalı dene (bazılarında davet izni olmayabilir).
     for channel in candidates.into_iter().take(5) {
-        match channel.create_invite(ctx, builder.clone()).await {
+        match channel.create_invite(cx, builder.clone()).await {
             Ok(invite) => return Some(invite.url()),
             Err(e) => debug!(channel = %channel, error = %e, "Davet oluşturulamadı"),
         }

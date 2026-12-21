@@ -1299,3 +1299,58 @@
   root.replaceChildren(message);
   read();
 })();
+
+// ---- Yetkili gelen kutusu: karar sayfa yenilenmeden gönderilir, yeni kayıt gelince liste yeniden okunur (bkz. inbox.rs).
+(function () {
+  var root = document.getElementById("gelen"), result = document.getElementById("gelen-sonuc");
+  if (!root) return;
+  var en = document.documentElement.lang === "en", timer = 0, reading = 0;
+  function say(text) {
+    var box = document.createElement("div");
+    box.className = "flash err"; box.textContent = "❌ " + text;
+    result.replaceChildren(box);
+  }
+  // `form.id` olmaz: formun "id" adlı gizli alanı onu gölgeler.
+  function key(input) { return input.form.getAttribute("id"); }
+  // Listeyi değiştirir; yazılmakta olan sebepler ve imleç yerinde kalır.
+  function swap(next) {
+    var typed = {}, active = document.activeElement, focus = root.contains(active) && active.name === "sebep" ? key(active) : "", caret = focus && active.selectionStart;
+    root.querySelectorAll("input[name=sebep]").forEach(function (i) { typed[key(i)] = i.value; });
+    root.replaceChildren.apply(root, Array.from(next.childNodes));
+    root.querySelectorAll("input[name=sebep]").forEach(function (i) {
+      if (typed[key(i)]) i.value = typed[key(i)];
+      if (focus && key(i) === focus) { i.focus({ preventScroll: true }); i.setSelectionRange(caret, caret); }
+    });
+  }
+  function load(body) {
+    var no = ++reading;
+    return fetch(location.pathname, body ? { method: "POST", body: body, credentials: "same-origin" } : { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw r.status; return r.text(); })
+      .then(function (html) {
+        var page = new DOMParser().parseFromString(html, "text/html"), next = page.getElementById("gelen");
+        if (!next) throw 401;
+        if (no === reading) swap(next);
+        if (body) result.replaceChildren.apply(result, Array.from(page.getElementById("gelen-sonuc").childNodes));
+      });
+  }
+  function soon() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { load().catch(function () {}); }, 400);
+  }
+  root.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var form = e.target, body = new URLSearchParams(new FormData(form));
+    if (e.submitter) body.set(e.submitter.name, e.submitter.value);
+    // Karar DM gönderilene kadar sürebilir; bu sırada öbür kartlar kullanılabilir.
+    form.inert = true; form.setAttribute("aria-busy", "true");
+    load(body).catch(function (status) {
+      form.inert = false; form.removeAttribute("aria-busy");
+      say(status === 401 ? (en ? "You are signed out. Type /panel in Discord to sign in again." : "Oturumun kapanmış. Discord'da /panel yazıp yeniden giriş yap.")
+        : (en ? "Could not reach the bot; reload the page and check before trying again." : "Bota ulaşılamadı; tekrar denemeden önce sayfayı yenileyip kontrol et."));
+    });
+  });
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type === "baglandi" || (ev.type === "inbox" && ev.data.guild_id === root.getAttribute("data-guild"))) soon();
+  });
+})();

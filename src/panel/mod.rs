@@ -21,6 +21,7 @@ mod extras;
 mod health;
 pub mod history;
 mod icons;
+pub mod inbox;
 mod levels;
 pub(crate) mod manage;
 pub(crate) mod media;
@@ -249,6 +250,7 @@ pub fn router() -> Router<WebState> {
         .route("/panel/sunucu/{guild}/saglik", get(health::page))
         .route("/panel/sunucu/{guild}/gecmis", get(history::page).post(history::undo))
         .route("/panel/sunucu/{guild}/calan", get(player::show).post(player::act))
+        .route("/panel/sunucu/{guild}/gelen-kutusu", get(inbox::page).post(inbox::act))
         .route("/panel/bildirimler", get(notices::page))
         .route("/panel/sunucu/{guild}/karsilama-kanali", get(welcome_channel::page).post(welcome_channel::save))
         .route("/panel/sunucu/{guild}/kurulum", get(wizard::page))

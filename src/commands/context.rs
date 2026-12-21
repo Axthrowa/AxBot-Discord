@@ -222,6 +222,16 @@ pub async fn bildir(ctx: Context<'_>, message: serenity::Message) -> Result<(), 
         report = report.content(role.mention().to_string());
     }
     let sent = log.send_message(ctx.http(), report).await;
+    if sent.is_ok() {
+        let item = crate::panel::inbox::Item {
+            author: message.author.id,
+            report: Some((ctx.author().id, message.id)),
+            channel: message.channel_id,
+            reason: severity,
+            content: &message.content,
+        };
+        crate::panel::inbox::add(&data.db, guild_id, item).await;
+    }
     reply_private(ctx, if sent.is_ok() { "✅ Mesaj yetkililere bildirildi. Teşekkürler." } else { "❌ Bildirim gönderilemedi; bir yetkiliye doğrudan yaz." }).await
 }
 

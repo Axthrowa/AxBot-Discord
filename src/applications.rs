@@ -9,7 +9,7 @@
 //! (serenity 0.12 Discord'un yeni modal bileşenlerini — dosya, onay kutusu — okuyamıyor.)
 
 use poise::serenity_prelude::{
-    self as serenity, ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
+    self as serenity, ButtonStyle, CacheHttp, ChannelId, ComponentInteraction, ComponentInteractionDataKind, CreateActionRow,
     CreateAllowedMentions, CreateAttachment, CreateButton, CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateModal, CreateSelectMenu,
     CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GuildId, Mentionable, MessageId, ModalInteraction,
@@ -95,6 +95,39 @@ pub async fn find_form(db: &PgPool, guild_id: GuildId, name: &str) -> anyhow::Re
     .bind(name.trim())
     .fetch_optional(db)
     .await?)
+}
+
+/// Karar bekleyen başvurular (panelin gelen kutusu).
+pub async fn pending(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<crate::panel::inbox::Pending>> {
+    type Row = (i64, i64, i64, Vec<String>, Option<i64>, Option<i64>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, form_id, user_id, answers, channel_id, message_id, created_at FROM applications
+         WHERE guild_id = $1 AND status = 'pending' ORDER BY id DESC LIMIT $2",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .bind(crate::panel::inbox::SHOWN)
+    .fetch_all(db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let forms = forms(db, guild_id).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, form_id, user_id, answers, channel, message, created_at)| {
+            let form = forms.iter().find(|f| f.id == form_id)?;
+            let questions = questions_of(form).into_iter().map(|q| q.title().to_owned());
+            Some(crate::panel::inbox::Pending {
+                id,
+                user_id,
+                message: channel.zip(message),
+                title: format!("{} — Başvuru #{id}", form.name),
+                // Form sonradan kısaltıldıysa fazla cevaplar da görünsün.
+                fields: questions.chain(std::iter::repeat(String::new())).zip(answers).collect(),
+                created_at,
+            })
+        })
+        .collect())
 }
 
 async fn form_by_id(db: &PgPool, id: i64) -> anyhow::Result<Option<Form>> {
@@ -518,6 +551,7 @@ async fn finalize(
         }
     };
     info!(guild = %guild_id, form = %form.name, application = id, "Başvuru alındı");
+    crate::panel::inbox::changed(guild_id);
     let mut text = format!("✅ **{}** başvurun alındı! Sonuç sana DM ile bildirilecek.", form.name);
     if let Some(uploaded) = uploaded {
         tokio::spawn(forward_uploads(ctx.http.clone(), channel, message.id, format!("Başvuru #{id}"), user.id, uploaded));
@@ -719,10 +753,11 @@ pub fn review_buttons(accept_id: &str, deny_id: &str, disabled: bool) -> Vec<Cre
     ])]
 }
 
+/// Başvuru değerlendirme izinleri (biri yeter).
+pub const REVIEWERS: Permissions = Permissions::MANAGE_ROLES.union(Permissions::MANAGE_GUILD).union(Permissions::ADMINISTRATOR);
+
 pub fn is_reviewer(interaction: &ComponentInteraction) -> bool {
-    interaction.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| {
-        p.contains(Permissions::MANAGE_ROLES) || p.contains(Permissions::MANAGE_GUILD) || p.contains(Permissions::ADMINISTRATOR)
-    })
+    interaction.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| p.intersects(REVIEWERS))
 }
 
 #[derive(sqlx::FromRow)]
@@ -762,7 +797,7 @@ async fn review_from_modal(ctx: &serenity::Context, db: &PgPool, modal: &ModalIn
 }
 
 /// Başvuruyu sonuçlandırır (aynı başvuru iki kez sonuçlanamaz).
-async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool, reason: Option<String>, reviewer: UserId) -> anyhow::Result<String> {
+pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, app_id: i64, accept: bool, reason: Option<String>, reviewer: UserId) -> anyhow::Result<String> {
     let status = if accept { "accepted" } else { "denied" };
     let row: Option<AppRow> = sqlx::query_as(
         "UPDATE applications SET status = $2, reviewer_id = $3, reason = $4
@@ -784,12 +819,15 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool,
         return Ok("Başvuru kaydı bozuk.".to_owned());
     };
     let (guild_id, user_id) = (GuildId::new(guild), UserId::new(user));
+    crate::panel::inbox::changed(guild_id);
 
     let mut notes = Vec::new();
     if accept {
         if let Some(role) = form.as_ref().and_then(Form::role) {
-            match ctx.http.add_member_role(guild_id, user_id, role, Some("Başvuru kabul edildi")).await {
-                Ok(()) => notes.push(format!("{} rolü verildi.", role.mention())),
+            // Sonuç panelde de gösterildiği için etiket değil ad yazılır.
+            let name = cx.cache().and_then(|c| c.guild(guild_id)?.roles.get(&role).map(|r| r.name.clone())).unwrap_or_default();
+            match cx.http().add_member_role(guild_id, user_id, role, Some("Başvuru kabul edildi")).await {
+                Ok(()) => notes.push(format!("Rol verildi: {name}.")),
                 Err(e) => {
                     warn!(error = %e, "Başvuru rolü verilemedi");
                     notes.push("⚠️ Rol verilemedi (üye ayrılmış veya botun rolü düşük olabilir).".to_owned());
@@ -801,7 +839,7 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool,
     // Yetkili mesajını güncelle: sonuç alanı + butonlar kapalı.
     if let (Some(channel), Some(message)) = (to_id(row.channel_id), to_id(row.message_id)) {
         let (channel, message) = (ChannelId::new(channel), MessageId::new(message));
-        if let Ok(original) = channel.message(ctx, message).await {
+        if let Ok(original) = channel.message(cx, message).await {
             let mut embed = original.embeds.first().cloned().map(CreateEmbed::from).unwrap_or_default();
             let verdict = if accept { "✅ Kabul edildi" } else { "❌ Reddedildi" };
             let mut value = format!("{verdict} — {}", reviewer.mention());
@@ -812,13 +850,13 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool,
                 .field("Sonuç", value, false)
                 .colour(if accept { serenity::Colour::from_rgb(87, 242, 135) } else { serenity::Colour::from_rgb(237, 66, 69) });
             let buttons = review_buttons(&format!("{PREFIX}accept:{app_id}"), &format!("{PREFIX}deny:{app_id}"), true);
-            if let Err(e) = channel.edit_message(ctx, message, EditMessage::new().embed(embed).components(buttons)).await {
+            if let Err(e) = channel.edit_message(cx, message, EditMessage::new().embed(embed).components(buttons)).await {
                 debug!(error = %e, "Başvuru mesajı güncellenemedi");
             }
         }
     }
 
-    let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_else(|| "sunucu".to_owned());
+    let guild_name = cx.cache().and_then(|c| c.guild(guild_id).map(|g| g.name.clone())).unwrap_or_else(|| "sunucu".to_owned());
     let mut dm = if accept {
         format!("🎉 **{guild_name}** sunucusundaki **{form_name}** başvurun **kabul edildi**!")
     } else {
@@ -827,8 +865,8 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool,
     if let Some(reason) = &reason {
         dm.push_str(&format!("\n> {reason}"));
     }
-    let delivered = match user_id.to_user(ctx).await {
-        Ok(user) => user.direct_message(ctx, CreateMessage::new().content(dm)).await.is_ok(),
+    let delivered = match user_id.to_user(cx).await {
+        Ok(user) => user.direct_message(cx, CreateMessage::new().content(dm)).await.is_ok(),
         Err(_) => false,
     };
     if !delivered {
@@ -836,7 +874,7 @@ async fn decide(ctx: &serenity::Context, db: &PgPool, app_id: i64, accept: bool,
     }
     info!(guild = %guild_id, application = app_id, accept, "Başvuru sonuçlandı");
     let verdict = if accept { "kabul edildi" } else { "reddedildi" };
-    Ok(format!("✅ Başvuru #{app_id} {verdict}. {}", notes.join(" ")))
+    Ok(format!("✅ Başvuru #{app_id} {verdict}. {}", notes.join(" ")).trim_end().to_owned())
 }
 
 async fn ephemeral(ctx: &serenity::Context, interaction: &ComponentInteraction, text: &str) -> anyhow::Result<()> {
