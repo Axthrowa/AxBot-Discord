@@ -34,8 +34,17 @@ use crate::internal::prelude::*;
 use crate::json::*;
 use crate::model::prelude::*;
 
-/// AxBot yaması: Discord bir etkileşim cevabını (erteleme ve form dahil) kabul edince çağrılır.
-pub static INTERACTION_RESPONSE_HOOK: OnceLock<fn(InteractionId)> = OnceLock::new();
+/// AxBot yaması: Discord bir etkileşim cevabını (erteleme ve form dahil) kabul edince çağrılır:
+/// etkileşim, cevabın türü (Discord'un `type` alanı) ve isteğin gönderilmeye başladığı an.
+pub static INTERACTION_RESPONSE_HOOK: OnceLock<fn(InteractionId, u8, std::time::Instant)> =
+    OnceLock::new();
+
+/// AxBot yaması: cevabın yalnızca türünü okur.
+#[derive(serde::Deserialize)]
+struct ResponseKind {
+    #[serde(rename = "type")]
+    kind: u8,
+}
 
 /// A builder for the underlying [`Http`] client that performs requests to Discord's HTTP API
 ///
@@ -758,8 +767,11 @@ impl Http {
             params: None,
         };
 
+        let payload = to_vec(map)?;
+        // AxBot yaması: ilk cevap süresi ölçümü.
+        let kind = from_slice::<ResponseKind>(&payload).map_or(0, |r| r.kind);
         if files.is_empty() {
-            request.body = Some(to_vec(map)?);
+            request.body = Some(payload);
         } else {
             request.multipart = Some(Multipart {
                 upload: MultipartUpload::Attachments(files),
@@ -768,10 +780,10 @@ impl Http {
             });
         }
 
-        // AxBot yaması: ilk cevap süresi ölçümü.
+        let sent = std::time::Instant::now();
         let result = self.wind(204, request).await;
         if let (Ok(()), Some(hook)) = (&result, INTERACTION_RESPONSE_HOOK.get()) {
-            hook(interaction_id);
+            hook(interaction_id, kind, sent);
         }
         result
     }

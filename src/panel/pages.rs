@@ -588,6 +588,7 @@ async fn timings_tables(redis: &redis::aio::ConnectionManager) -> String {
     let mut out = String::new();
     for (kind, title) in [
         (Kind::FirstReply, "İlk cevap (komut ve düğmeler)"),
+        (Kind::Discord, "İlk cevabın Discord'da geçen kısmı"),
         (Kind::Play, "Şarkı çalma adımları"),
         (Kind::Command, "Komutun tamamı"),
         (Kind::Web, "Panel sayfaları"),

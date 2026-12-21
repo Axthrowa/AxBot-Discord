@@ -13,4 +13,4 @@ crates.io'daki `serenity` 0.12.5'in kopyası (ISC lisansı, `LICENSE.md`). `Carg
 Neden: serenity bilinmeyen alanları atıyor ve ham gateway JSON'una erişim vermiyor; mesaj başına ağ çağrısı yapmadan
 Discord'un içerik tarama bayraklarını okumanın tek yolu bu. serenity sürümü yükseltilirken bu yamalar yeniden uygulanmalı
 (ya da üst sürümde alan varsa kopya kaldırılmalı).- `src/lib.rs`: `#![allow(warnings)]` (crates.io bağımlılıklarında olduğu gibi derleyici uyarıları gizli).
-- `src/http/client.rs`: `INTERACTION_RESPONSE_HOOK`; `create_interaction_response` başarılı olunca çağrılır (ilk cevap süresi, `src/timings.rs`).
+- `src/http/client.rs`: `INTERACTION_RESPONSE_HOOK`; `create_interaction_response` başarılı olunca etkileşim, cevap türü ve isteğin başladığı anla çağrılır (ilk cevap süresi, `src/timings.rs`).

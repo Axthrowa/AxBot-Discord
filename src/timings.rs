@@ -23,6 +23,8 @@ const SLOW_FIRST_REPLY_MS: u32 = 300;
 pub enum Kind {
     /// Komut ya da düğme → Discord'un ilk cevabı (erteleme dahil) kabul etmesi.
     FirstReply,
+    /// İlk cevabın yalnızca Discord'da geçen kısmı (istek → kabul), cevap türüne göre.
+    Discord,
     /// Komutun başından sonuna.
     Command,
     /// `/çal` içindeki adımlar.
@@ -35,6 +37,7 @@ impl Kind {
     fn key(self) -> &'static str {
         match self {
             Self::FirstReply => "ilk",
+            Self::Discord => "discord",
             Self::Command => "komut",
             Self::Play => "cal",
             Self::Web => "web",
@@ -110,13 +113,34 @@ fn click_name(what: &str, custom_id: &str) -> String {
     format!("{what} {}", if known { prefix } else { "diğer" })
 }
 
+/// Discord'un cevap türü (`type`) → panelde ve logda görünen ad.
+fn reply_name(kind: u8) -> &'static str {
+    match kind {
+        4 => "Yeni mesaj",
+        5 => "Bekletme",
+        6 => "Düğme onayı",
+        7 => "Mesajı değiştirme",
+        9 => "Form açma",
+        _ => "Diğer",
+    }
+}
+
 /// Discord bir etkileşim cevabını kabul edince çağrılır (`serenity::http::INTERACTION_RESPONSE_HOOK`).
-pub fn first_reply(id: serenity::InteractionId) {
+/// `sent`: isteğin gönderilmeye başladığı an; öncesi botun, sonrası Discord'un (ve hattın) payıdır.
+pub fn first_reply(id: serenity::InteractionId, kind: u8, sent: Instant) {
     let Some((_, (name, started))) = STARTED.remove(&id.get()) else { return };
-    let elapsed = started.elapsed();
+    let (elapsed, discord) = (started.elapsed(), sent.elapsed());
     record(Kind::FirstReply, &name, elapsed);
+    record(Kind::Discord, reply_name(kind), discord);
     if elapsed.as_millis() >= u128::from(SLOW_FIRST_REPLY_MS) {
-        tracing::warn!(command = name, ms = elapsed.as_millis(), "Yavaş ilk cevap");
+        tracing::warn!(
+            command = name,
+            ms = elapsed.as_millis(),
+            bot_ms = elapsed.saturating_sub(discord).as_millis(),
+            discord_ms = discord.as_millis(),
+            cevap = reply_name(kind),
+            "Yavaş ilk cevap"
+        );
     }
 }
 
@@ -310,6 +334,33 @@ mod tests {
         assert_eq!(click_name("form", "ticket:form:3"), "form ticket");
         assert_eq!(click_name("düğme", "1450123456789:a1"), "düğme diğer");
         assert_eq!(click_name("düğme", "devam"), "düğme diğer");
+    }
+
+    /// Yerel sahte Discord'a giden cevap, botun ve Discord'un payına ayrılır (yamalı serenity'nin kancasıyla).
+    #[tokio::test]
+    async fn first_reply_separates_discord_from_the_bot() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let _ = socket.read(&mut [0; 4096]).await?;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await
+        });
+        let _ = serenity::http::INTERACTION_RESPONSE_HOOK.set(first_reply);
+        let http = serenity::HttpBuilder::new("deneme").proxy(proxy).ratelimiter_disabled(true).build();
+        let id = serenity::InteractionId::new(77);
+        start(id.get(), "deneme-pay".to_owned());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let message = serenity::CreateInteractionResponseMessage::new().content("merhaba");
+        http.create_interaction_response(id, "x", &serenity::CreateInteractionResponse::Message(message), Vec::new()).await?;
+
+        let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        let counted = |field: String| pending.contains_key(&(day_key(0), field));
+        assert!(counted(format!("discord|Yeni mesaj|{}", bucket(1100))));
+        assert!(counted(format!("ilk|deneme-pay|{}", bucket(1600))));
+        Ok(())
     }
 
     #[test]

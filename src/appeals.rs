@@ -366,6 +366,32 @@ pub async fn pending(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Vec<crate
         .collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Unbanned,
+    /// Kabul edildi ama Discord yasağı kaldırmayı reddetti.
+    StillBanned,
+    Denied,
+}
+
+impl Outcome {
+    fn on_message(self) -> &'static str {
+        match self {
+            Self::Unbanned => "✅ Kabul edildi, yasak kaldırıldı",
+            Self::StillBanned => "⚠️ Kabul edildi, yasak kaldırılamadı (elle kaldırılmalı)",
+            Self::Denied => "❌ Reddedildi",
+        }
+    }
+
+    fn in_reply(self) -> &'static str {
+        match self {
+            Self::Unbanned => "kabul edildi, yasak kaldırıldı",
+            Self::StillBanned => "kabul edildi",
+            Self::Denied => "reddedildi",
+        }
+    }
+}
+
 /// İtirazı sonuçlandırır (aynı itiraz iki kez sonuçlanamaz).
 pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: bool, reason: Option<String>, reviewer: UserId) -> anyhow::Result<String> {
     let status = if accept { "accepted" } else { "denied" };
@@ -389,11 +415,17 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
     crate::panel::inbox::changed(guild_id);
 
     let mut notes = Vec::new();
+    let mut outcome = if accept { Outcome::Unbanned } else { Outcome::Denied };
     if accept {
         let audit = format!("İtiraz #{id} kabul edildi");
-        if let Err(e) = cx.http().remove_ban(guild_id, user_id, Some(&audit)).await {
-            warn!(error = %e, "İtiraz sonrası yasak kaldırılamadı");
-            notes.push("⚠️ Yasak kaldırılamadı (zaten kalkmış veya yetkim yok).".to_owned());
+        match cx.http().remove_ban(guild_id, user_id, Some(&audit)).await {
+            // Yasak elle kaldırılmışsa sonuç aynıdır.
+            Err(e) if !e.to_string().contains("Unknown Ban") => {
+                warn!(guild = %guild_id, error = %e, "İtiraz sonrası yasak kaldırılamadı");
+                outcome = Outcome::StillBanned;
+                notes.push("⚠️ Yasak kaldırılamadı; elle kaldırılmalı (botta 'Üyeleri Yasakla' izni olmalı).".to_owned());
+            }
+            _ => {}
         }
     }
 
@@ -401,8 +433,7 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
         let (channel, message) = (ChannelId::new(channel), MessageId::new(message));
         if let Ok(original) = channel.message(cx, message).await {
             let mut embed = original.embeds.first().cloned().map(CreateEmbed::from).unwrap_or_default();
-            let verdict = if accept { "✅ Kabul edildi, yasak kaldırıldı" } else { "❌ Reddedildi" };
-            let mut value = format!("{verdict} — {}", reviewer.mention());
+            let mut value = format!("{} — {}", outcome.on_message(), reviewer.mention());
             if let Some(reason) = &reason {
                 value.push_str(&format!("\n> {reason}"));
             }
@@ -418,17 +449,21 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
 
     let guild_name = cx.cache().and_then(|c| c.guild(guild_id).map(|g| g.name.clone())).unwrap_or_else(|| "sunucu".to_owned());
     // Kabulde kişiye özel davet: tek kullanımlık, 7 gün geçerli.
-    let invite = if accept { rejoin_invite(cx, guild_id).await } else { None };
-    let mut dm = match (accept, &invite) {
-        (true, Some(link)) => format!(
+    let invite = if outcome == Outcome::Unbanned { rejoin_invite(cx, guild_id).await } else { None };
+    let mut dm = match (outcome, &invite) {
+        (Outcome::Unbanned, Some(link)) => format!(
             "🎉 **{guild_name}** sunucusundaki yasağına yaptığın itiraz **kabul edildi**; yasağın kaldırıldı.\n\
              Aşağıdaki butonla sunucuya geri dönebilirsin: {link}\n_(Davet sadece sana özel: tek kullanımlık, 7 gün geçerli.)_"
         ),
-        (true, None) => format!(
+        (Outcome::Unbanned, None) => format!(
             "🎉 **{guild_name}** sunucusundaki yasağına yaptığın itiraz **kabul edildi**; yasağın kaldırıldı. \
              Bir davet bağlantısıyla tekrar katılabilirsin."
         ),
-        (false, _) => format!("📭 **{guild_name}** sunucusundaki yasağına yaptığın itiraz reddedildi."),
+        (Outcome::StillBanned, _) => format!(
+            "🎉 **{guild_name}** sunucusundaki yasağına yaptığın itiraz **kabul edildi**. \
+             Yasağın henüz kaldırılamadı; yetkililer elle kaldırınca bir davet bağlantısıyla tekrar katılabilirsin."
+        ),
+        (Outcome::Denied, _) => format!("📭 **{guild_name}** sunucusundaki yasağına yaptığın itiraz reddedildi."),
     };
     if let Some(reason) = &reason {
         dm.push_str(&format!("\n> {reason}"));
@@ -439,7 +474,7 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
             CreateButton::new_link(link).label("Sunucuya geri dön").emoji('🏠'),
         ])]);
     }
-    if accept && invite.is_none() {
+    if outcome == Outcome::Unbanned && invite.is_none() {
         notes.push("Davet oluşturulamadı (botta 'Davet Oluştur' izni olmalı).".to_owned());
     }
     let delivered = match user_id.to_user(cx).await {
@@ -450,8 +485,7 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
         notes.push("Kullanıcıya DM gönderilemedi.".to_owned());
     }
     info!(guild = %guild_id, appeal = id, accept, "Ban itirazı sonuçlandı");
-    let verdict = if accept { "kabul edildi, yasak kaldırıldı" } else { "reddedildi" };
-    Ok(format!("✅ İtiraz #{id} {verdict}. {}", notes.join(" ")).trim_end().to_owned())
+    Ok(format!("✅ İtiraz #{id} {}. {}", outcome.in_reply(), notes.join(" ")).trim_end().to_owned())
 }
 
 /// İtirazı kabul edilip ana sunucuya geri dönen üyeyi itiraz sunucusundan atar.
