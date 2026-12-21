@@ -290,7 +290,7 @@ pub struct Enqueued {
     pub position: usize,
     /// Sıraya giren şarkı sayısı.
     pub added: usize,
-    /// Engelli olduğu için alınmayan şarkıların açıklamaları (üyeye gösterilir).
+    /// Engelli ya da çok uzun olduğu için alınmayan şarkıların açıklamaları (üyeye gösterilir).
     pub blocked: Vec<String>,
 }
 
@@ -300,7 +300,7 @@ impl Enqueued {
         match self.blocked.as_slice() {
             [] => String::new(),
             [one] => format!("\n{one}"),
-            many => format!("\n🚫 {} şarkı bu sunucuda engelli olduğu için eklenmedi.", many.len()),
+            many => format!("\n🚫 {} şarkı bu sunucuda engelli ya da çok uzun olduğu için eklenmedi.", many.len()),
         }
     }
 }
@@ -310,7 +310,8 @@ pub enum Added {
     /// `position`: 0 = hemen çalıyor, 1+ = kuyruktaki sırası.
     Song { title: String, position: usize },
     /// `cut`: sırada yer kalmadığı için listenin tamamı girmedi.
-    List { name: String, songs: usize, cut: bool },
+    /// `skipped`: engelli ya da çok uzun olduğu için alınmayanlar.
+    List { name: String, songs: usize, skipped: usize, cut: bool },
 }
 
 impl std::fmt::Display for Added {
@@ -318,8 +319,11 @@ impl std::fmt::Display for Added {
         match self {
             Self::Song { title, position: 0 } => write!(f, "🎶 Çalıyor: **{title}**"),
             Self::Song { title, position } => write!(f, "➕ Sıraya eklendi (#{position}): **{title}**"),
-            Self::List { name, songs, cut } => {
+            Self::List { name, songs, skipped, cut } => {
                 write!(f, "📜 **{name}** listesinden **{songs}** şarkı eklendi.")?;
+                if *skipped > 0 {
+                    write!(f, " {skipped} şarkı engelli ya da çok uzun olduğu için atlandı.")?;
+                }
                 if *cut { f.write_str(" Sıra dolduğu için listenin tamamı eklenmedi.") } else { Ok(()) }
             }
         }
@@ -1596,7 +1600,12 @@ impl Music {
     pub fn too_long(&self, info: &TrackInfo) -> Option<String> {
         let limit = self.settings(info.guild_id).max_length_secs;
         let length = info.duration.filter(|d| limit > 0 && d.as_secs() > u64::from(limit))?;
-        Some(format!("⏱️ Bu şarkı çok uzun ({}). Bu sunucuda en fazla {limit} saniyelik şarkılara izin veriliyor.", format_duration(length)))
+        Some(format!("⏱️ **{}** çok uzun ({}). Bu sunucuda en fazla {limit} saniyelik şarkılara izin veriliyor.", tidy::tidy(&info.title), format_duration(length)))
+    }
+
+    /// Şarkı bu sunucuda sıraya alınmıyorsa (engelli ya da çok uzun) üyeye gösterilecek neden.
+    pub fn refused(&self, info: &TrackInfo) -> Option<String> {
+        self.blocked(info).or_else(|| self.too_long(info))
     }
 
     /// Şarkı adı, bağlantı, çalma listesi ya da Spotify bağlantısı: çalınacaklar (en fazla `room`) ve listeyse adı ile sığmayan var mı.
@@ -1643,9 +1652,6 @@ impl Music {
         let Some((_, first)) = items.first() else {
             return Err("❌ Çalma listesinde çalınabilir şarkı bulunamadı.".to_owned());
         };
-        if let Some(problem) = self.too_long(first).filter(|_| list.is_none()) {
-            return Err(problem);
-        }
         let title = first.title.clone();
         let text_channel = text_channel.or_else(|| self.text_channels.get(&guild_id).map(|c| *c)).unwrap_or(voice_channel);
         let done = self.enqueue_many(Arc::clone(http), guild_id, voice_channel, text_channel, items).await.map_err(|e| {
@@ -1655,7 +1661,7 @@ impl Music {
         if done.added == 0 {
             return Err(match done.blocked.into_iter().next() {
                 Some(reason) if list.is_none() => reason,
-                _ => "🚫 Listedeki şarkıların hepsi bu sunucuda engelli.".to_owned(),
+                _ => "🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.".to_owned(),
             });
         }
         // Boş sırada başlayan ilk şarkı kendiliğinden duyurulmaz (`/çal` kartını kendi gönderir).
@@ -1663,7 +1669,7 @@ impl Music {
             tokio::spawn(Shared::post_card(Arc::clone(&self.0), Arc::clone(http), guild_id));
         }
         Ok(match list {
-            Some((name, cut)) => Added::List { name, songs: done.added, cut },
+            Some((name, cut)) => Added::List { name, songs: done.added, skipped: done.blocked.len(), cut },
             None => Added::Song { title, position: done.position },
         })
     }
@@ -1693,9 +1699,9 @@ impl Music {
     ) -> anyhow::Result<Enqueued> {
         self.text_channels.insert(guild_id, text_channel);
 
-        // Engelliler ayıklanır; üyeye nedeni söylenir (`Enqueued::blocked`). Hepsi engelliyse kanala girilmez.
-        let (items, blocked): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, info)| self.blocked(info).is_none());
-        let blocked: Vec<String> = blocked.iter().filter_map(|(_, info)| self.blocked(info)).collect();
+        // Engelliler ve çok uzunlar ayıklanır; üyeye nedeni söylenir (`Enqueued::blocked`). Hepsi ayıklanırsa kanala girilmez.
+        let (items, blocked): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, info)| self.refused(info).is_none());
+        let blocked: Vec<String> = blocked.iter().filter_map(|(_, info)| self.refused(info)).collect();
         if items.is_empty() {
             return Ok(Enqueued { position: 0, added: 0, blocked });
         }
@@ -2917,6 +2923,29 @@ mod live_tests {
         info.url = None;
         assert!(music.blocked(&info).is_none());
         assert!(music.blocked(&TrackInfo { guild_id: GuildId::new(6), ..info }).is_none());
+    }
+
+    #[tokio::test]
+    async fn lists_follow_the_length_limit() -> anyhow::Result<()> {
+        let music = Music::new(Songbird::serenity(), reqwest::Client::new());
+        let guild_id = GuildId::new(5);
+        music.settings.insert(guild_id, MusicSettings { max_length_secs: 300, ..Default::default() });
+        let song = |title: &str, secs: Option<u64>| extra::SpotifyTrack {
+            title: title.to_owned(),
+            artists: "Biri".to_owned(),
+            duration: secs.map(Duration::from_secs),
+            url: None,
+            cover: None,
+        };
+        let items = music.spotify_inputs(vec![song("tam", Some(300)), song("süresiz", None), song("uzun", Some(301))], UserId::new(1), guild_id);
+        let refused: Vec<bool> = items.iter().map(|(_, info)| music.refused(info).is_some()).collect();
+        assert_eq!(refused, [false, false, true]);
+        // Hepsi uzunsa ses kanalına hiç girilmez.
+        let items = music.spotify_inputs(vec![song("a", Some(900)), song("b", Some(901))], UserId::new(1), guild_id);
+        let done = music.enqueue_many(Arc::new(Http::new("")), guild_id, ChannelId::new(1), ChannelId::new(2), items).await?;
+        assert_eq!((done.added, done.blocked.len()), (0, 2));
+        assert!(done.blocked[0].contains("Biri - a") && done.blocked[0].contains("300 saniye"), "{}", done.blocked[0]);
+        Ok(())
     }
 
     #[test]

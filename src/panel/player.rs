@@ -279,9 +279,11 @@ mod tests {
         let english = |added: Added| translate::line(Lang::En, &plain(&added.to_string()));
         assert_eq!(english(Added::Song { title: "Tarkan - Şımarık".into(), position: 3 }), "Added to the queue (#3): Tarkan - Şımarık");
         assert_eq!(english(Added::Song { title: "Tarkan".into(), position: 0 }), "Playing: Tarkan");
-        let list = |cut| Added::List { name: "Yaz 2026".into(), songs: 12, cut };
-        assert_eq!(plain(&list(false).to_string()), "Yaz 2026 listesinden 12 şarkı eklendi.");
-        assert_eq!(english(list(true)), "Yaz 2026: 12 songs added. The queue filled up, so not the whole list was added.");
+        let list = |skipped, cut| Added::List { name: "Yaz 2026".into(), songs: 12, skipped, cut };
+        assert_eq!(plain(&list(0, false).to_string()), "Yaz 2026 listesinden 12 şarkı eklendi.");
+        assert_eq!(english(list(0, true)), "Yaz 2026: 12 songs added. The queue filled up, so not the whole list was added.");
+        assert_eq!(english(list(3, false)), "Yaz 2026: 12 songs added. 3 were skipped (blocked or too long).");
+        assert_eq!(english(list(3, true)), "Yaz 2026: 12 songs added. 3 were skipped (blocked or too long). The queue filled up, so not the whole list was added.");
         assert_eq!(translate::line(Lang::En, GONE), "This song is no longer playing or in the queue.");
         assert_eq!(translate::line(Lang::Tr, GONE), GONE);
     }

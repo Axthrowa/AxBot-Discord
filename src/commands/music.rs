@@ -304,6 +304,10 @@ async fn play_spotify(
                 return Ok(());
             }
         };
+        if let Some(problem) = music.too_long(&info) {
+            ctx.say(problem).await?;
+            return Ok(());
+        }
         let enqueued = match music.enqueue(http, guild_id, voice_channel, ctx.channel_id(), input, info.clone()).await {
             Ok(e) => e,
             Err(e) => {
@@ -318,11 +322,12 @@ async fn play_spotify(
     // Liste/albüm: şarkılar sırası gelince YouTube'da aranır (ekleme anında beklenmez).
     let total = list.tracks.len();
     let tracks: Vec<_> = list.tracks.into_iter().take(room).collect();
-    let first = tracks.first().map(|t| format!("{} - {}", t.artists, t.title)).unwrap_or_default();
     let mut items = music.spotify_inputs(tracks, ctx.author().id, guild_id);
     // İlk şarkı çalmaya başlayınca "şimdi çalıyor" kartı gösterilsin.
-    if let Some((_, first)) = items.first_mut() {
-        first.announce = true;
+    let mut first = String::new();
+    if let Some((_, info)) = items.iter_mut().find(|(_, info)| music.refused(info).is_none()) {
+        info.announce = true;
+        first = info.title.clone();
     }
     let enqueued = match music.enqueue_many(http, guild_id, voice_channel, ctx.channel_id(), items).await {
         Ok(enqueued) => enqueued,
@@ -333,7 +338,7 @@ async fn play_spotify(
         }
     };
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let count = enqueued.added;
@@ -376,12 +381,13 @@ async fn play_playlist(
 
     let mut tracks = playlist.tracks;
     // İlk şarkı çalmaya başlayınca "şimdi çalıyor" kartı gösterilsin.
-    if let Some((_, first)) = tracks.first_mut() {
-        first.announce = true;
+    let mut first = String::new();
+    if let Some((_, info)) = tracks.iter_mut().find(|(_, info)| music.refused(info).is_none()) {
+        info.announce = true;
+        first = crate::music::track_line(info);
     }
     let count = tracks.len();
-    let total: std::time::Duration = tracks.iter().filter_map(|(_, info)| info.duration).sum();
-    let first = tracks.first().map(|(_, info)| crate::music::track_line(info)).unwrap_or_default();
+    let total: std::time::Duration = tracks.iter().filter(|(_, info)| music.refused(info).is_none()).filter_map(|(_, info)| info.duration).sum();
     let enqueued = match music
         .enqueue_many(
             Arc::clone(&ctx.serenity_context().http),
@@ -402,7 +408,7 @@ async fn play_playlist(
     };
     tracing::info!(guild = %guild_id, playlist = %playlist.title, count, "Çalma listesi eklendi");
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let count = enqueued.added;
@@ -1249,7 +1255,7 @@ async fn m_liste_cal(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
         }
     };
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let handle = ctx.say(format!("📜 **{name}** listesinden **{}** şarkı sıraya eklendi.{}", enqueued.added, enqueued.blocked_note())).await?;
