@@ -259,7 +259,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + &field("Takma ada önek ekle", &text_input("a_nick_add", "[VIP] ", 16), "")
             + &field("Takma addan önek kaldır", &text_input("a_nick_remove", "[VIP] ", 16), "")
             + &field("Sustur (dakika)", "<input type=\"number\" name=\"a_timeout\" min=\"0\" max=\"40320\">", "En fazla 28 gün.")
-            + &field("Eylemleri beklet (dakika)", "<input type=\"number\" name=\"a_delay\" min=\"0\" max=\"1440\">", "En fazla 24 saat. Bot yeniden başlarsa bekleyen eylem yapılmaz.")
+            + &field("Eylemleri beklet (dakika)", "<input type=\"number\" name=\"a_delay\" min=\"0\" max=\"1440\">", "En fazla 24 saat. Bot yeniden başlasa da yapılır.")
             + "</details>"
             + "<h4>Dış Ağ / Yerel Webhook Eylemi</h4>"
             + &field("Webhook Hedef URL", &text_input("a_webhook_url", "https://api.ornek.com/webhook veya http://127.0.0.1:8080/hook", 300), "Tetiklendiğinde HTTP POST isteği gönderilecek hedef uç nokta.")

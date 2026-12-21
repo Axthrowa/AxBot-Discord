@@ -146,7 +146,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &field(
                 "Rolleri kaç dakika sonra ver",
                 &format!("<input type=\"number\" name=\"role_delay\" value=\"{}\" min=\"0\" max=\"{}\">", settings.role_delay_mins, crate::members::MAX_ROLE_DELAY_MINS),
-                "0 = katılır katılmaz. Gecikme, hemen yazıp çıkan hesaplara karşı işe yarar; bot bu sürede yeniden başlarsa bekleyen roller verilmez.",
+                "0 = katılır katılmaz. Gecikme, hemen yazıp çıkan hesaplara karşı işe yarar.",
             ),
     ));
 

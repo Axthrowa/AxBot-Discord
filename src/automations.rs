@@ -1180,16 +1180,110 @@ pub struct Event<'a> {
     pub facts: Facts<'a>,
     /// Tetikleyen mesaj (mesaj ve tepki tetikleyicilerinde); tepki ekleme, silme ve alt başlık bunu gerektirir.
     pub message: Option<&'a Message>,
-    /// Düğme tetikleyicisinde basılan düğme (yalnız tıklayana cevap için).
-    pub interaction: Option<&'a serenity::ComponentInteraction>,
+    /// Düğme tetikleyicisinde etkileşimin anahtarı (yalnız tıklayana cevap için; Discord'da 15 dk geçerli).
+    pub token: Option<&'a str>,
     /// Tepki tetikleyicisinde eklenen tepki (kaldırmak için).
     pub reaction: Option<&'a serenity::Reaction>,
 }
 
 impl<'a> Event<'a> {
     pub fn new(guild_id: GuildId, user: &'a User, facts: Facts<'a>) -> Self {
-        Self { guild_id, user, facts, message: None, interaction: None, reaction: None }
+        Self { guild_id, user, facts, message: None, token: None, reaction: None }
     }
+}
+
+/// Eylemlerin kullandığı ortak nesneler (olay işleyicisinde `Data`dan, bekleyen eylemde zamanlayıcıdan gelir).
+#[derive(Clone, Copy)]
+pub struct Tools<'a> {
+    pub db: &'a PgPool,
+    pub redis: &'a redis::aio::ConnectionManager,
+    pub leveling: &'a crate::leveling::Leveling,
+    pub http_client: &'a reqwest::Client,
+}
+
+/// Bekletilen otomasyon (`delay_minutes`): zamanı gelince yeniden kurulacak olay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delayed {
+    guild_id: GuildId,
+    user_id: UserId,
+    automation: u32,
+    trigger: Trigger,
+    target: Option<ChannelId>,
+    channel: Option<u64>,
+    role: Option<u64>,
+    content: String,
+    message: Option<(ChannelId, serenity::MessageId)>,
+    reaction: Option<serenity::Reaction>,
+    token: Option<String>,
+}
+
+impl Delayed {
+    fn new(event: &Event<'_>, automation: &Automation, target: Option<ChannelId>) -> Self {
+        Self {
+            guild_id: event.guild_id,
+            user_id: event.user.id,
+            automation: automation.id,
+            trigger: automation.trigger,
+            target,
+            channel: event.facts.channel,
+            role: event.facts.role,
+            content: event.facts.content.to_owned(),
+            message: event.message.map(|m| (m.channel_id, m.id)),
+            reaction: event.reaction.map(|r| {
+                let mut reaction = r.clone();
+                reaction.member = None;
+                reaction
+            }),
+            token: event.token.map(str::to_owned),
+        }
+    }
+
+    /// Kural bu arada silindi, kapatıldı ya da başka bir kurala dönüştüyse `None`.
+    fn rule<'a>(&self, settings: &'a AutomationSettings) -> Option<&'a Automation> {
+        settings.automations.iter().find(|a| a.id == self.automation && a.enabled && a.trigger == self.trigger)
+    }
+}
+
+/// Bekleme süresi doldu: olay yeniden kurulur ve eylemler yapılır.
+pub async fn run_delayed(ctx: &serenity::Context, tools: Tools<'_>, settings: &crate::settings::PluginSettings, delayed: Delayed) {
+    let guild_id = delayed.guild_id;
+    // Açılışta süresi geçmiş görevler sunucu bilgisi gelmeden çalışabilir; roller önbellekten denetlenir.
+    for _ in 0..60 {
+        if ctx.cache.guild(guild_id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let settings: Arc<AutomationSettings> = match settings.get(tools.db, guild_id).await {
+        Ok(settings) => settings,
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Otomasyonlar okunamadı");
+            return;
+        }
+    };
+    let Some(automation) = delayed.rule(&settings) else { return };
+    let user = match delayed.user_id.to_user(ctx).await {
+        Ok(user) => user,
+        Err(e) => {
+            debug!(guild = %guild_id, user = %delayed.user_id, error = %e, "Bekleyen otomasyonun üyesi okunamadı");
+            return;
+        }
+    };
+    // Mesaj bu arada silindiyse yalnız mesaj gerektirmeyen eylemler yapılır.
+    let message = match delayed.message {
+        Some((channel, id)) => fetch_message(ctx, guild_id, channel, id).await,
+        None => None,
+    };
+    let facts = Facts { trigger: delayed.trigger, channel: delayed.channel, role: delayed.role, content: &delayed.content, ..Facts::default() };
+    let event = Event { message: message.as_ref(), token: delayed.token.as_deref(), reaction: delayed.reaction.as_ref(), ..Event::new(guild_id, &user, facts) };
+    execute(ctx, tools, &event, automation, delayed.target).await;
+}
+
+/// Mesajı Discord'dan okur (oradan gelen mesajda sunucu kimliği yoktur; bağlantısı için eklenir).
+async fn fetch_message(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId, id: serenity::MessageId) -> Option<Message> {
+    let mut message = ctx.http.get_message(channel, id).await.ok()?;
+    message.guild_id = Some(guild_id);
+    Some(message)
 }
 
 /// Olaya uyan otomasyonları çalıştırır.
@@ -1213,25 +1307,22 @@ pub async fn run_with_target(ctx: &serenity::Context, data: &Data, mut event: Ev
         return;
     }
     fill_member_facts(ctx, &mut event);
-    let mut delayed: Vec<&Automation> = Vec::new();
+    let tools = Tools { db: &data.db, redis: &data.redis, leveling: &data.leveling, http_client: &data.http_client };
     for automation in settings.automations.iter().filter(|a| matches(a, &event.facts)) {
         if !claim_run(event.guild_id, event.user.id) {
             debug!(guild = %event.guild_id, user = %event.user.id, "Otomasyon sınırı aşıldı, atlandı");
             return;
         }
-        if automation.delay_minutes > 0 {
-            delayed.push(automation);
-        } else {
-            execute(ctx, data, &event, automation, target).await;
+        if automation.delay_minutes == 0 {
+            execute(ctx, tools, &event, automation, target).await;
+            continue;
         }
-    }
-    // shortcut: bekleyen eylemler bellekte durur, bot yeniden başlarsa kaybolur; kalıcı kuyruk G10.1 zamanlayıcısıyla.
-    delayed.sort_by_key(|a| a.delay_minutes);
-    let started = Instant::now();
-    for automation in delayed {
-        let wait = Duration::from_secs(u64::from(automation.delay_minutes.min(MAX_DELAY_MINUTES)) * 60);
-        tokio::time::sleep(wait.saturating_sub(started.elapsed())).await;
-        execute(ctx, data, &event, automation, target).await;
+        // Burada beklenmez: aynı olayın kalan işleri (seviye ödülü, silme günlüğü) gecikirdi, bot kapanınca da eylem kaybolurdu.
+        let run_at = chrono::Utc::now().timestamp() + i64::from(automation.delay_minutes.min(MAX_DELAY_MINUTES)) * 60;
+        let task = crate::scheduler::Task::Automation(Box::new(Delayed::new(&event, automation, target)));
+        if let Err(e) = data.scheduler.schedule(run_at, &task).await {
+            warn!(guild = %event.guild_id, automation = automation.id, error = ?e, "Bekleyen otomasyon kaydedilemedi");
+        }
     }
 }
 
@@ -1259,7 +1350,7 @@ fn fill_member_facts(ctx: &serenity::Context, event: &mut Event<'_>) {
 
 async fn execute(
     ctx: &serenity::Context,
-    data: &Data,
+    tools: Tools<'_>,
     event: &Event<'_>,
     automation: &Automation,
     target: Option<ChannelId>,
@@ -1275,7 +1366,7 @@ async fn execute(
         if let Some(channel) = automation.message_channel.or(target.map(ChannelId::get)).or(event.facts.channel).filter(|c| *c != 0) {
             // Üye her zaman etiketlenebilir; rol etiketleri yalnızca kural izin veriyorsa bildirim gönderir.
             let mentions = CreateAllowedMentions::new().users(vec![event.user.id]).all_roles(automation.ping_roles);
-            let mut message = CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await).allowed_mentions(mentions);
+            let mut message = CreateMessage::new().content(crate::script::run(tools.redis, event.guild_id, template, &vars, &[]).await).allowed_mentions(mentions);
             if let Some(button) = automation.button_label.as_deref().map(button) {
                 message = message.components(vec![serenity::CreateActionRow::Buttons(vec![button])]);
             }
@@ -1285,11 +1376,11 @@ async fn execute(
         }
     }
     if let Some(template) = automation.dm.as_deref().filter(|m| !m.trim().is_empty()) {
-        if let Err(e) = event.user.direct_message(ctx, CreateMessage::new().content(crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await)).await {
+        if let Err(e) = event.user.direct_message(ctx, CreateMessage::new().content(crate::script::run(tools.redis, event.guild_id, template, &vars, &[]).await)).await {
             failed("özel mesaj", e);
         }
     }
-    member_actions(ctx, data, event, automation).await;
+    member_actions(ctx, tools, event, automation).await;
     for (list, add) in [(&automation.add_roles, true), (&automation.remove_roles, false)] {
         for role_id in list.iter().filter(|id| **id != 0).map(|id| RoleId::new(*id)) {
             let role = ctx.cache.guild(event.guild_id).and_then(|g| g.roles.get(&role_id).cloned());
@@ -1318,7 +1409,7 @@ async fn execute(
             "content": event.facts.content,
             "role_id": event.facts.role,
         });
-        send_webhook(&data.http_client, automation, &default_payload).await;
+        send_webhook(tools.http_client, automation, &default_payload).await;
     }
     let Some(message) = event.message else { return };
     if let Some(emoji) = automation.react.as_deref().and_then(|raw| ReactionType::try_from(raw.trim()).ok()) {
@@ -1338,7 +1429,7 @@ async fn execute(
         }
     }
     if let Some(template) = automation.reply.as_deref().filter(|m| !m.trim().is_empty()) {
-        let text = crate::script::run(&data.redis, event.guild_id, template, &vars, &[]).await;
+        let text = crate::script::run(tools.redis, event.guild_id, template, &vars, &[]).await;
         let mentions = CreateAllowedMentions::new().users(vec![event.user.id]).all_roles(automation.ping_roles);
         if let Err(e) = message.channel_id.send_message(&ctx.http, CreateMessage::new().content(text).reference_message(message).allowed_mentions(mentions)).await {
             failed("cevap", e);
@@ -1363,7 +1454,7 @@ pub async fn reaction_message(ctx: &serenity::Context, data: &Data, guild_id: Gu
     if !settings.automations.iter().any(|a| a.enabled && a.trigger == Trigger::Reaction) {
         return None;
     }
-    ctx.http.get_message(reaction.channel_id, reaction.message_id).await.ok()
+    fetch_message(ctx, guild_id, reaction.channel_id, reaction.message_id).await
 }
 
 /// Otomasyon düğmesine basıldı: önce etkileşim onaylanır (Discord 3 sn bekler), sonra kurallar çalışır.
@@ -1376,7 +1467,7 @@ pub async fn on_button(ctx: &serenity::Context, data: &Data, component: &serenit
     let label = component.data.custom_id.strip_prefix(BUTTON_PREFIX).unwrap_or_default();
     let roles = component.member.as_ref().map_or(&[][..], |m| m.roles.as_slice());
     let facts = Facts { trigger: Trigger::ButtonPress, channel: Some(component.channel_id.get()), content: label, member_roles: roles, ..Facts::default() };
-    let event = Event { message: Some(&component.message), interaction: Some(component), ..Event::new(guild_id, &component.user, facts) };
+    let event = Event { message: Some(&component.message), token: Some(&component.token), ..Event::new(guild_id, &component.user, facts) };
     run(ctx, data, event).await;
 }
 
@@ -1466,13 +1557,14 @@ fn quote(message: &Message) -> serenity::CreateEmbed {
 }
 
 /// Üyeye ve olaya yönelik eylemler (mesaj gerektirmeyen).
-async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>, automation: &Automation) {
+async fn member_actions(ctx: &serenity::Context, tools: Tools<'_>, event: &Event<'_>, automation: &Automation) {
     let (guild_id, user) = (event.guild_id, event.user.id);
     let quiet = |what: &str, e: &dyn std::fmt::Display| debug!(guild = %guild_id, automation = automation.id, error = %e, "Otomasyon eylemi başarısız: {what}");
-    if let (Some(text), Some(interaction)) = (automation.ephemeral.as_deref().filter(|t| !t.trim().is_empty()), event.interaction) {
+    if let (Some(text), Some(token)) = (automation.ephemeral.as_deref().filter(|t| !t.trim().is_empty()), event.token) {
         let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
         let text = render(text, event.user, &guild, event.facts.channel, event.facts.role, event.facts.content);
-        if let Err(e) = interaction.create_followup(&ctx.http, serenity::CreateInteractionResponseFollowup::new().content(text).ephemeral(true)).await {
+        let reply = serenity::CreateInteractionResponseFollowup::new().content(text).ephemeral(true);
+        if let Err(e) = ctx.http.create_followup_message(token, &reply, Vec::new()).await {
             quiet("gizli cevap", &e);
         }
     }
@@ -1485,17 +1577,17 @@ async fn member_actions(ctx: &serenity::Context, data: &Data, event: &Event<'_>,
     let rewards = automation.xp != 0 || automation.money != 0;
     // Tepkiyi kaldırıp yeniden ekleyerek ödül toplanmasın: aynı mesaja aynı üyenin tepkisi bir kez ödüllenir.
     let once = match (rewards, event.reaction, event.message) {
-        (true, Some(_), Some(message)) => first_reaction_reward(&data.redis, automation.id, message.id, user).await,
+        (true, Some(_), Some(message)) => first_reaction_reward(tools.redis, automation.id, message.id, user).await,
         _ => true,
     };
     if let Some(target) = reward_target(automation.reward_author && event.reaction.is_some(), author, user).filter(|_| once) {
         if automation.xp != 0 {
-            if let Err(e) = data.leveling.add_xp(&data.db, &data.redis, guild_id, target, automation.xp).await {
+            if let Err(e) = tools.leveling.add_xp(tools.db, tools.redis, guild_id, target, automation.xp).await {
                 quiet("XP", &e);
             }
         }
         if automation.money != 0 {
-            if let Err(e) = crate::economy::add(&data.db, guild_id, target, automation.money).await {
+            if let Err(e) = crate::economy::add(tools.db, guild_id, target, automation.money).await {
                 quiet("para", &e);
             }
         }
@@ -1572,6 +1664,31 @@ mod tests {
 
     fn rule(trigger: Trigger) -> Automation {
         Automation { id: 1, name: "t".to_owned(), enabled: true, trigger, ..Automation::default() }
+    }
+
+    /// Bekleyen eylem veritabanından okununca aynı olayı ve kuralı bulmalı.
+    #[test]
+    fn delayed_actions_survive_a_restart() -> anyhow::Result<()> {
+        let user = User::default();
+        let reaction: serenity::Reaction = serde_json::from_value(serde_json::json!({
+            "user_id": "7", "channel_id": "3", "message_id": "4", "guild_id": "5", "emoji": { "id": null, "name": "🎉" }, "burst": false, "type": 0,
+        }))?;
+        let facts = Facts { trigger: Trigger::Reaction, channel: Some(3), role: Some(9), content: "merhaba", ..Facts::default() };
+        let event = Event { reaction: Some(&reaction), token: Some("anahtar"), ..Event::new(GuildId::new(5), &user, facts) };
+        let task = crate::scheduler::Task::Automation(Box::new(Delayed::new(&event, &rule(Trigger::Reaction), Some(ChannelId::new(8)))));
+        let json = serde_json::to_string(&task)?;
+        assert!(json.contains(r#""kind":"automation""#), "{json}");
+        let crate::scheduler::Task::Automation(back) = serde_json::from_str(&json)? else { anyhow::bail!("başka görev") };
+        assert_eq!((back.guild_id.get(), back.user_id, back.target.map(ChannelId::get)), (5, user.id, Some(8)));
+        assert_eq!((back.channel, back.role, back.content.as_str(), back.token.as_deref()), (Some(3), Some(9), "merhaba", Some("anahtar")));
+        assert_eq!(back.reaction.as_ref().map(|r| (r.message_id.get(), r.emoji.clone())), Some((4, ReactionType::Unicode("🎉".to_owned()))));
+
+        let rules = |automation| AutomationSettings { automations: vec![automation] };
+        assert!(back.rule(&rules(rule(Trigger::Reaction))).is_some());
+        assert!(back.rule(&rules(Automation { enabled: false, ..rule(Trigger::Reaction) })).is_none(), "kapatılmış kural");
+        assert!(back.rule(&rules(rule(Trigger::Message))).is_none(), "aynı numarayla yeni kural");
+        assert!(back.rule(&rules(Automation { id: 2, ..rule(Trigger::Reaction) })).is_none(), "silinmiş kural");
+        Ok(())
     }
 
     #[test]

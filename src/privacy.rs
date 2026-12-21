@@ -60,6 +60,8 @@ const USER_SQL: &[&str] = &[
     // Şablon sunucunun yapısıdır, sunucuya kalır; yalnızca oluşturanın kimliği silinir.
     "UPDATE server_templates SET creator_id = NULL WHERE creator_id = $1",
     "UPDATE settings_history SET user_id = NULL WHERE user_id = $1",
+    // Bekletilen otomasyon üyenin mesajını taşır.
+    "DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'automation' AND (payload->>'user_id')::BIGINT = $1",
 ];
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
@@ -134,6 +136,7 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM giveaways WHERE guild_id = $1",
     "DELETE FROM suggestions WHERE guild_id = $1",
     "DELETE FROM guild_settings WHERE guild_id = $1",
+    "DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'automation' AND (payload->>'guild_id')::BIGINT = $1",
 ];
 
 /// Üyenin verisini siler; silinen satır sayısını döner. `guilds`: Redis'teki sunucu başına kayıtlar için.
@@ -161,6 +164,7 @@ pub async fn delete_user(db: &PgPool, redis: &ConnectionManager, guilds: &[Guild
         pipe.cmd("ZREM").arg(format!("katilim:{guild}")).arg(u).ignore();
         pipe.cmd("ZREM").arg(format!("klip:{guild}")).arg(format!("u:{u}")).ignore();
         crate::community::forget_afk(*guild, user);
+        pipe.cmd("DEL").arg(crate::economy::items::forget_potion(*guild, user)).ignore();
     }
     let mut conn = redis.clone();
     pipe.query_async::<()>(&mut conn).await?;

@@ -609,7 +609,18 @@ async fn run() -> anyhow::Result<()> {
                     let redis = redis.clone();
                     tokio::spawn(async move { music::restore_leftovers(&http, &redis).await });
                 }
+                {
+                    let redis = redis.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = economy::items::load_potions(&redis).await {
+                            tracing::warn!(error = %e, "Etkin XP iksirleri okunamadı");
+                        }
+                    });
+                }
                 scheduler.spawn(Executor {
+                    ctx: ctx.clone(),
+                    settings: plugin_settings.clone(),
+                    http_client: http_client.clone(),
                     http: Arc::clone(&ctx.http),
                     modlog: Arc::clone(&modlog),
                     bot_id: ready.user.id,

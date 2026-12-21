@@ -142,19 +142,14 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         crate::cleanup::role_deleted(ctx, data, guild_id, *role).await;
     }
     let roles: Vec<serenity::RoleId> = wanted.into_iter().filter(|role| !gone.contains(role)).collect();
-    let delay = std::time::Duration::from_secs(u64::from(welcome.role_delay_mins.min(MAX_ROLE_DELAY_MINS)) * 60);
-    if delay.is_zero() {
+    let delay = i64::from(welcome.role_delay_mins.min(MAX_ROLE_DELAY_MINS)) * 60;
+    if delay == 0 {
         give_roles(&ctx.http, guild_id, member.user.id, &roles).await;
     } else if !roles.is_empty() {
-        // Gecikmeli otorol: bekleme bellekte tutulur (bot bu sürede yeniden başlarsa rol verilmez).
-        let (http, user) = (std::sync::Arc::clone(&ctx.http), member.user.id);
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            // Üye bu arada ayrıldıysa rol verilmez.
-            if guild_id.member(&http, user).await.is_ok() {
-                give_roles(&http, guild_id, user, &roles).await;
-            }
-        });
+        let task = crate::scheduler::Task::JoinRoles { guild_id: guild_id.get(), user_id: member.user.id.get(), role_ids: roles.iter().map(|r| r.get()).collect() };
+        if let Err(e) = data.scheduler.schedule(serenity::Timestamp::now().unix_timestamp() + delay, &task).await {
+            warn!(guild = %guild_id, error = ?e, "Gecikmeli otomatik rol kaydedilemedi");
+        }
     }
 
     // 5) Karşılama mesajı.
@@ -201,7 +196,7 @@ pub async fn welcome_settings(data: &Data, guild_id: GuildId) -> std::sync::Arc<
 /// Gecikmeli otorol en fazla bu kadar bekletilebilir.
 pub const MAX_ROLE_DELAY_MINS: u32 = 24 * 60;
 
-async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
+pub async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
     for role in roles {
         if let Err(e) = http.add_member_role(guild_id, user, *role, Some("Otomatik rol")).await {
             warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi (botun rolü bu rolün üstünde mi?)");

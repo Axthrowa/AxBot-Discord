@@ -1,6 +1,6 @@
 //! Ürün etkileri ve üretim: XP iksiri, asma kilit, ganimet kutusu, para kesesi; tarifle ürün üretme.
 //!
-//! İksir etkisi bellekte tutulur (mesaj başına ağ / veritabanı yok); asma kilit Redis'te (soygun komutunda okunur).
+//! İksir etkisi bellekten okunur (mesaj başına ağ / veritabanı yok), Redis kopyası açılışta geri yüklenir; asma kilit Redis'te (soygun komutunda okunur).
 
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,6 @@ pub const MAX_POTION_PERCENT: i64 = 300;
 pub const MAX_EFFECT_HOURS: i32 = 168;
 
 /// Etkin XP iksirleri: (sunucu, üye) → (ek yüzde, bitiş).
-/// shortcut: bellekte; bot yeniden başlarsa iksir etkisi biter. Kalıcı olması gerekirse Redis'e taşı.
 static POTIONS: std::sync::LazyLock<DashMap<(GuildId, UserId), (u16, Instant)>> = std::sync::LazyLock::new(DashMap::new);
 
 /// Mesaj XP oranına uygulanacak çarpan (100 = iksir yok).
@@ -74,6 +73,31 @@ pub fn xp_percent(guild_id: GuildId, user: UserId) -> u32 {
 /// Oranı iksire göre artırır.
 pub fn boosted_rate(guild_id: GuildId, user: UserId, rate: u16) -> u16 {
     u16::try_from(u32::from(rate) * xp_percent(guild_id, user) / 100).unwrap_or(u16::MAX)
+}
+
+fn potion_key(guild_id: GuildId, user: UserId) -> String {
+    format!("eko:iksir:{guild_id}:{user}")
+}
+
+/// Etkin iksirleri Redis'ten geri yükler (açılışta).
+pub async fn load_potions(redis: &redis::aio::ConnectionManager) -> redis::RedisResult<()> {
+    let mut conn = redis.clone();
+    let keys: Vec<String> = redis::cmd("KEYS").arg("eko:iksir:*").query_async(&mut conn).await?;
+    for key in keys {
+        let mut ids = key.rsplit(':').map(|id| id.parse::<u64>().ok().filter(|id| *id != 0));
+        let (Some(Some(user)), Some(Some(guild))) = (ids.next(), ids.next()) else { continue };
+        let (percent, left): (Option<u16>, i64) = redis::pipe().cmd("GET").arg(&key).cmd("TTL").arg(&key).query_async(&mut conn).await?;
+        if let (Some(percent), Ok(left)) = (percent, u64::try_from(left)) {
+            POTIONS.entry((GuildId::new(guild), UserId::new(user))).or_insert((percent, Instant::now() + Duration::from_secs(left)));
+        }
+    }
+    Ok(())
+}
+
+/// Üyenin iksir etkisini siler (veri silme isteği).
+pub fn forget_potion(guild_id: GuildId, user: UserId) -> String {
+    POTIONS.remove(&(guild_id, user));
+    potion_key(guild_id, user)
 }
 
 fn padlock_key(guild_id: GuildId, user: UserId) -> String {
@@ -104,8 +128,13 @@ pub async fn apply(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id:
     Ok(Some(match effect {
         Effect::XpPotion => {
             let percent = item.effect_value.clamp(1, MAX_POTION_PERCENT);
-            let until = Instant::now() + Duration::from_secs(u64::try_from(hours)? * 3600);
-            POTIONS.insert((guild_id, user), (u16::try_from(percent)?, until));
+            let secs = u64::try_from(hours)? * 3600;
+            POTIONS.insert((guild_id, user), (u16::try_from(percent)?, Instant::now() + Duration::from_secs(secs)));
+            let mut conn = redis.clone();
+            let saved: redis::RedisResult<()> = redis::cmd("SET").arg(potion_key(guild_id, user)).arg(percent).arg("EX").arg(secs).query_async(&mut conn).await;
+            if let Err(e) = saved {
+                tracing::warn!(guild = %guild_id, error = %e, "XP iksiri saklanamadı; bot yeniden başlarsa etkisi biter");
+            }
             Applied::Potion { percent, hours }
         }
         Effect::Padlock => {
@@ -257,6 +286,44 @@ pub async fn craft(db: &PgPool, guild_id: GuildId, user: UserId, item_id: i64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_potion_survives_a_restart -- --ignored` (`REDIS_URL` gerekir; yalnız kendi deneme anahtarını yazar ve siler).
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerekir"]
+    async fn live_potion_survives_a_restart() -> anyhow::Result<()> {
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let db = PgPool::connect_lazy("postgres://yok@127.0.0.1:1/yok")?;
+        let (guild, user) = (GuildId::new(1), UserId::new(1));
+        let item = ShopItem {
+            id: 1,
+            name: "İksir".to_owned(),
+            price: 1,
+            role_id: None,
+            description: None,
+            usable: true,
+            consume: true,
+            auto_use: false,
+            stock: None,
+            max_per_user: None,
+            buy_message: None,
+            use_message: None,
+            effect: Some("xp_potion".to_owned()),
+            effect_value: 50,
+            effect_hours: 2,
+        };
+        apply(&db, &redis, guild, user, &item).await?;
+        assert_eq!(xp_percent(guild, user), 150);
+        POTIONS.clear();
+        assert_eq!(xp_percent(guild, user), 100);
+        load_potions(&redis).await?;
+        let (percent, left) = (xp_percent(guild, user), POTIONS.get(&(guild, user)).map(|p| p.1.saturating_duration_since(Instant::now())));
+        let key = forget_potion(guild, user);
+        let _: () = redis::cmd("DEL").arg(key).query_async(&mut redis.clone()).await?;
+        assert_eq!(percent, 150);
+        assert!(left.is_some_and(|d| (7100..=7200).contains(&d.as_secs())), "{left:?}");
+        assert_eq!(xp_percent(guild, user), 100);
+        Ok(())
+    }
 
     #[test]
     fn recipes_parse() {

@@ -70,6 +70,14 @@ pub enum Task {
         channel_id: u64,
         role_id: Option<u64>,
     },
+    /// Gecikmeli otomatik rol (sunucuya girişten sonra).
+    JoinRoles {
+        guild_id: u64,
+        user_id: u64,
+        role_ids: Vec<u64>,
+    },
+    /// Eylemleri bekletilen otomasyon.
+    Automation(Box<crate::automations::Delayed>),
 }
 
 pub struct Scheduler {
@@ -78,7 +86,11 @@ pub struct Scheduler {
 }
 
 /// Görevleri çalıştırmak için gereken paylaşılan nesneler.
+#[derive(Clone)]
 pub struct Executor {
+    pub ctx: poise::serenity_prelude::Context,
+    pub settings: crate::settings::PluginSettings,
+    pub http_client: reqwest::Client,
     pub http: Arc<Http>,
     pub modlog: Arc<ModLog>,
     pub bot_id: UserId,
@@ -282,6 +294,28 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             Ok(())
         }
         Task::BumpReminder { channel_id, role_id, .. } => crate::engage::remind_bump(&ex.http, *channel_id, *role_id).await,
+        Task::JoinRoles { guild_id, user_id, role_ids } => {
+            let guild = GuildId::new(nonzero(*guild_id)?);
+            let user = UserId::new(nonzero(*user_id)?);
+            match ex.http.get_member(guild, user).await {
+                Ok(_) => {}
+                // Üye bu arada ayrıldıysa rol verilmez.
+                Err(e) if ["Unknown Member", "Unknown Guild", "Missing Access"].iter().any(|m| e.to_string().contains(m)) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            let roles: Vec<RoleId> = role_ids.iter().filter(|r| **r != 0).map(|r| RoleId::new(*r)).collect();
+            crate::members::give_roles(&ex.http, guild, user, &roles).await;
+            Ok(())
+        }
+        Task::Automation(delayed) => {
+            // Ayrı görevde: yavaş bir webhook öbür görevleri (süreli yasak, çekiliş) bekletmesin.
+            let (ex, db, delayed) = (ex.clone(), db.clone(), (**delayed).clone());
+            tokio::spawn(async move {
+                let tools = crate::automations::Tools { db: &db, redis: &ex.redis, leveling: &ex.leveling, http_client: &ex.http_client };
+                crate::automations::run_delayed(&ex.ctx, tools, &ex.settings, delayed).await;
+            });
+            Ok(())
+        }
         Task::TempRoleEnd { guild_id, user_id, role_id } => {
             let guild = GuildId::new(nonzero(*guild_id)?);
             let user = UserId::new(nonzero(*user_id)?);
