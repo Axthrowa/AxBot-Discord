@@ -203,7 +203,8 @@ pub async fn submit(
         Ok(cfg) => cfg.verify_role,
         Err(e) => {
             warn!(guild = %guild_id, error = ?e, "Web doğrulama: ayar okunamadı");
-            None
+            let body = "<p>Şu an doğrulanamadı. Biraz sonra Discord'da <b>Doğrula</b> butonuna tekrar bas.</p>";
+            return (StatusCode::SERVICE_UNAVAILABLE, Html(page("Doğrulanamadı", body))).into_response();
         }
     };
     let Some(role) = role else {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Mentionable as _, MessageId, UserId};
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use super::extra::punish;
 use super::rules::{scan, ModSettings};
@@ -144,14 +144,16 @@ pub async fn check(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, se
     if !targets.contains(&(msg.channel_id, msg.message_id)) {
         targets.push((msg.channel_id, msg.message_id));
     }
+    let mut deleted = 0;
     for (channel, message) in &targets {
-        if let Err(e) = ctx.http.delete_message(*channel, *message, Some(reason)).await {
-            debug!(guild = %msg.guild_id, error = %e, "Kalkan: mesaj silinemedi");
+        match crate::net::twice(|| ctx.http.delete_message(*channel, *message, Some(reason))).await {
+            Err(e) if !crate::net::missing(&e) => warn!(guild = %msg.guild_id, error = %e, "Kalkan: mesaj silinemedi"),
+            _ => deleted += 1,
         }
     }
     RECENT.remove(&(msg.guild_id, msg.author.id));
     let action = settings.hijack_action;
-    punish(ctx, data, msg, settings, action, reason, reason).await;
+    let outcome = punish(ctx, data, msg, settings, action, reason, reason).await;
     info!(guild = %msg.guild_id, user = %msg.author.id, sign = ?sign, action = action.code(), "Ele geçirilmiş hesap kalkanı tetiklendi");
     data.modlog
         .automod(
@@ -166,7 +168,7 @@ pub async fn check(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, se
         data,
         msg.guild_id,
         "🛡️ Ele geçirilmiş hesap kalkanı",
-        format!("{} {}; {} mesaj silindi, uygulanan: **{}**.", msg.author.id.mention(), reason, targets.len(), action.label()),
+        format!("{} {}; {deleted}/{} mesaj silindi, {outcome}.", msg.author.id.mention(), reason, targets.len()),
     )
     .await;
     true

@@ -281,6 +281,18 @@ fn safe_role(ctx: &serenity::Context, guild_id: GuildId, role_id: RoleId) -> Res
     }
 }
 
+/// Ödül rollerinden hâlâ güvenle verilebilenler: rol sonradan yönetici yetkisi almış olabilir.
+pub fn safe_roles(ctx: &serenity::Context, guild_id: GuildId, mut roles: Vec<RoleId>) -> Vec<RoleId> {
+    roles.retain(|role| match safe_role(ctx, guild_id, *role) {
+        Ok(()) => true,
+        Err(reason) => {
+            warn!(guild = %guild_id, role = %role, reason, "Ödül rolü verilmedi");
+            false
+        }
+    });
+    roles
+}
+
 /// Rolü verir; tek seçimli menüde üyenin öbür menü rollerini alır.
 async fn grant(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: UserId, menu: &Menu, role: RoleId, current: &[RoleId]) -> Result<(), String> {
     give(ctx, data, guild_id, user, menu, role).await?;

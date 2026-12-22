@@ -1608,7 +1608,8 @@ async fn member_actions(ctx: &serenity::Context, tools: Tools<'_>, event: &Event
     }
     let current = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&user).and_then(|m| m.nick.clone()));
     if let Some(nick) = nickname(current.as_deref(), event.user.global_name.as_deref().unwrap_or(&event.user.name), automation.nick_add.as_deref(), automation.nick_remove.as_deref()) {
-        if let Err(e) = guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().nickname(nick).audit_log_reason("Otomasyon")).await {
+        let edit = || guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().nickname(&nick).audit_log_reason("Otomasyon"));
+        if let Err(e) = crate::net::twice(edit).await {
             quiet("takma ad", &e);
         }
     }

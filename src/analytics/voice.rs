@@ -226,13 +226,13 @@ async fn handle_level_up(
         }
     };
 
-    for role in earned {
-        if let Err(e) = ctx.http.add_member_role(event.guild_id, event.user_id, role, Some("Ses seviyesi atlama")).await {
-            tracing::debug!(guild = %event.guild_id, role = %role, error = %e, "Ödül rolü verilemedi");
+    for role in crate::reaction_roles::safe_roles(ctx, event.guild_id, earned) {
+        if let Err(e) = crate::net::twice(|| ctx.http.add_member_role(event.guild_id, event.user_id, role, Some("Ses seviyesi atlama"))).await {
+            tracing::warn!(guild = %event.guild_id, role = %role, error = %e, "Ödül rolü verilemedi");
         }
     }
     for role in outdated {
-        if let Err(e) = ctx.http.remove_member_role(event.guild_id, event.user_id, role, Some("Eski seviye ödülü")).await {
+        if let Err(e) = crate::net::twice(|| ctx.http.remove_member_role(event.guild_id, event.user_id, role, Some("Eski seviye ödülü"))).await {
             tracing::debug!(guild = %event.guild_id, role = %role, error = %e, "Eski ödül rolü geri alınamadı");
         }
     }

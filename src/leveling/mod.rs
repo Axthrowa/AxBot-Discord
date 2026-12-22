@@ -253,25 +253,24 @@ impl Leveling {
         self.ensure_loaded(db, redis, guild_id).await?;
         let key = xp_key(guild_id.get());
         let mut conn = redis.clone();
-        let current: Option<f64> = redis::cmd("ZSCORE").arg(&key).arg(user_id.get()).query_async(&mut conn).await?;
-        let old = current.map_or(0, score_to_xp);
-        let new = if delta >= 0 {
-            old.saturating_add(delta.unsigned_abs())
-        } else {
-            old.saturating_sub(delta.unsigned_abs())
-        };
-        let _: () = redis::pipe()
-            .cmd("ZADD")
+        // Artırma tek adımda: okuyup yazılsaydı o anda mesajdan kazanılan XP silinirdi.
+        let change = redis::pipe()
+            .cmd("ZINCRBY")
             .arg(&key)
-            .arg(new)
+            .arg(delta)
             .arg(user_id.get())
-            .ignore()
             .cmd("SADD")
             .arg(DIRTY_KEY)
             .arg(format!("{guild_id}:{user_id}"))
             .ignore()
-            .query_async(&mut conn)
+            .query_async::<(f64,)>(&mut conn)
             .await?;
+        let (total,) = change;
+        if total < 0.0 {
+            // Sıfırın altına inmez.
+            redis::cmd("ZINCRBY").arg(&key).arg(-total).arg(user_id.get()).query_async::<f64>(&mut conn).await?;
+        }
+        let (old, new) = (score_to_xp(total - delta as f64), score_to_xp(total));
         Ok((old, new))
     }
 
@@ -657,6 +656,29 @@ fn random_xp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_xp_gains -- --ignored` (önizleme veritabanı ve Redis bölmesi).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_xp_gains_are_all_kept() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, user) = (GuildId::new(9501), UserId::new(71));
+        let leveling = Arc::new(Leveling::new());
+        leveling.reset_member(&db, &redis, guild, user).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let (leveling, db, redis) = (Arc::clone(&leveling), db.clone(), redis.clone());
+            tasks.spawn(async move { leveling.add_xp(&db, &redis, guild, user, 5).await });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, 10).await?, (100, 110));
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, -1_000).await?, (110, 0));
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, 7).await?, (0, 7), "eksiye inmez");
+        leveling.reset_member(&db, &redis, guild, user).await
+    }
 
     #[test]
     fn random_xp_stays_in_range() {

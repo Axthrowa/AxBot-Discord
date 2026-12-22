@@ -239,11 +239,11 @@ async fn toplu(
     let reason = format!("Toplu rol işlemi — {}", ctx.author().name);
     tokio::spawn(async move {
         use poise::futures_util::StreamExt;
-        let (mut changed, mut failed) = (0u32, 0u32);
+        let (mut changed, mut failed, mut stopped) = (0u32, 0u32, false);
         let mut members = guild.members_iter(&http).boxed();
         while let Some(member) = members.next().await {
             let Ok(member) = member else {
-                failed += 1;
+                stopped = true;
                 break;
             };
             let has_filter = filter.is_some_and(|f| member.roles.contains(&f));
@@ -252,8 +252,8 @@ async fn toplu(
             }
             // Discord'un hız sınırlarını serenity bekletir; istekler sırayla gider.
             let result = match action {
-                BulkAction::Give => http.add_member_role(guild, member.user.id, role_id, Some(&reason)).await,
-                BulkAction::Take => http.remove_member_role(guild, member.user.id, role_id, Some(&reason)).await,
+                BulkAction::Give => crate::net::twice(|| http.add_member_role(guild, member.user.id, role_id, Some(&reason))).await,
+                BulkAction::Take => crate::net::twice(|| http.remove_member_role(guild, member.user.id, role_id, Some(&reason))).await,
             };
             match result {
                 Ok(()) => changed += 1,
@@ -265,6 +265,9 @@ async fn toplu(
         let mut text = format!("{} toplu rol işlemi bitti: {} rolü **{changed}** üyeye {verb}.", author_id.mention(), role_id.mention());
         if failed > 0 {
             text.push_str(&format!(" {failed} üyede hata oldu (botun rol sırası / izinleri)."));
+        }
+        if stopped {
+            text.push_str("\n⚠️ Üye listesinin kalanı okunamadı, işlem **yarıda kaldı**. Komutu yeniden çalıştır; tamamlanan üyeler atlanır.");
         }
         let message = serenity::CreateMessage::new().content(text).allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![author_id]));
         if let Err(e) = channel.send_message(&http, message).await {

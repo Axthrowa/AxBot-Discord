@@ -49,7 +49,7 @@ pub async fn on_boost(ctx: &serenity::Context, data: &Data, guild_id: GuildId, u
         let safe = ctx.cache.guild(guild_id).and_then(|g| g.roles.get(&role).cloned());
         match safe.map(|r| crate::reaction_roles::check_role(ctx, guild_id, &r)) {
             Some(Ok(())) => {
-                if let Err(e) = ctx.http.add_member_role(guild_id, user.id, role, Some("Sunucu takviyesi")).await {
+                if let Err(e) = crate::net::twice(|| ctx.http.add_member_role(guild_id, user.id, role, Some("Sunucu takviyesi"))).await {
                     warn!(guild = %guild_id, error = %e, "Takviye rolü verilemedi");
                 }
             }

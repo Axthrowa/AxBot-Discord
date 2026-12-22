@@ -352,7 +352,14 @@ pub async fn move_weekly_role(ctx: &serenity::Context, redis: &ConnectionManager
     }
     let key = format!("haftanin-uyesi:{guild_id}");
     let mut conn = redis.clone();
-    let previous: Option<String> = redis::cmd("GET").arg(&key).query_async(&mut conn).await.unwrap_or(None);
+    let previous: Option<String> = match redis::cmd("GET").arg(&key).query_async(&mut conn).await {
+        Ok(previous) => previous,
+        Err(e) => {
+            // Öncekiler bilinmeden geçilseydi rol onlarda kalırdı.
+            warn!(guild = %guild_id, error = %e, "Haftanın üyesi okunamadı, rol devredilmedi");
+            return false;
+        }
+    };
     // Rolü alınamayanlar listede kalır, haftaya yeniden denenir; yoksa rol onlarda sonsuza dek kalırdı.
     let mut holders = Vec::new();
     for previous in previous.unwrap_or_default().split(',').filter_map(|p| p.parse::<u64>().ok()).filter(|p| *p != 0 && *p != winner.get()) {

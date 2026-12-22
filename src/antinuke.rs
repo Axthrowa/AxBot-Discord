@@ -368,7 +368,7 @@ pub async fn on_webhook(ctx: &serenity::Context, data: &Data, guild_id: GuildId)
     let mut undone = None;
     if settings.guard_webhooks {
         if let Some(id) = target.filter(|id| *id != 0) {
-            undone = Some(match ctx.http.delete_webhook(WebhookId::new(id), Some("Yıkım koruması: izinsiz webhook")).await {
+            undone = Some(match crate::net::twice(|| ctx.http.delete_webhook(WebhookId::new(id), Some("Yıkım koruması: izinsiz webhook"))).await {
                 Ok(()) => "webhook silindi.".to_owned(),
                 Err(e) => format!("webhook SİLİNEMEDİ ({e}); botun 'Webhook'ları Yönet' izni olmalı."),
             });
@@ -385,7 +385,7 @@ pub async fn on_bot_join(ctx: &serenity::Context, data: &Data, guild_id: GuildId
     };
     let mut undone = None;
     if settings.guard_bots {
-        undone = Some(match guild_id.kick_with_reason(&ctx.http, bot, "Yıkım koruması: güvenilmeyen bir üyenin eklediği bot").await {
+        undone = Some(match crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, bot, "Yıkım koruması: güvenilmeyen bir üyenin eklediği bot")).await {
             Ok(()) => format!("eklenen bot (<@{bot}>) atıldı."),
             Err(e) => format!("eklenen bot (<@{bot}>) ATILAMADI ({e})."),
         });
@@ -413,7 +413,7 @@ pub async fn on_role_permissions(ctx: &serenity::Context, data: &Data, guild_id:
     if settings.guard_permissions {
         let restored = role.permissions & !gained;
         let edit = EditRole::new().permissions(restored).audit_log_reason("Yıkım koruması: izinsiz yetki");
-        undone = Some(match guild_id.edit_role(&ctx.http, role.id, edit).await {
+        undone = Some(match crate::net::twice(|| guild_id.edit_role(&ctx.http, role.id, edit.clone())).await {
             Ok(_) => format!("“{}” rolüne verilen yetki geri alındı.", role.name),
             Err(e) => format!("“{}” rolüne verilen yetki GERİ ALINAMADI ({e}); botun rolü bu rolün üstünde olmalı.", role.name),
         });
@@ -445,7 +445,7 @@ pub async fn on_member_roles_added(ctx: &serenity::Context, data: &Data, guild_i
     if settings.guard_permissions {
         let mut failed = 0;
         for role in &dangerous {
-            if ctx.http.remove_member_role(guild_id, member, *role, Some("Yıkım koruması: izinsiz yetkili rol")).await.is_err() {
+            if crate::net::twice(|| ctx.http.remove_member_role(guild_id, member, *role, Some("Yıkım koruması: izinsiz yetkili rol"))).await.is_err() {
                 failed += 1;
             }
         }
@@ -460,8 +460,8 @@ pub async fn on_member_roles_added(ctx: &serenity::Context, data: &Data, guild_i
 
 async fn punish(ctx: &serenity::Context, guild_id: GuildId, user: UserId, roles: &[RoleId], punishment: Punishment, reason: &str) -> &'static str {
     let result = match punishment {
-        Punishment::Ban => guild_id.ban_with_reason(&ctx.http, user, 0, reason).await.map(|()| "Yasaklandı."),
-        Punishment::Kick => guild_id.kick_with_reason(&ctx.http, user, reason).await.map(|()| "Sunucudan atıldı."),
+        Punishment::Ban => crate::net::twice(|| guild_id.ban_with_reason(&ctx.http, user, 0, reason)).await.map(|()| "Yasaklandı."),
+        Punishment::Kick => crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user, reason)).await.map(|()| "Sunucudan atıldı."),
         Punishment::Strip => {
             // Yetki içeren roller (önbellekten); kilit `await`'ten önce bırakılır.
             let dangerous: Vec<RoleId> = ctx
@@ -469,16 +469,23 @@ async fn punish(ctx: &serenity::Context, guild_id: GuildId, user: UserId, roles:
                 .guild(guild_id)
                 .map(|g| roles.iter().copied().filter(|id| g.roles.get(id).is_some_and(|r| r.permissions.intersects(crate::reaction_roles::dangerous()))).collect())
                 .unwrap_or_default();
-            match guild_id.member(&ctx.http, user).await {
-                Ok(member) => member.remove_roles(&ctx.http, &dangerous).await.map(|_| "Yetki içeren rolleri alındı."),
-                Err(e) => Err(e),
+            // Tek tek alınır: biri alınamazsa öbürleri yine alınsın.
+            let mut result = Ok("Yetki içeren rolleri alındı.");
+            for role in dangerous {
+                if let Err(e) = crate::net::twice(|| ctx.http.remove_member_role(guild_id, user, role, Some(reason))).await {
+                    result = Err(e);
+                }
             }
+            result
         }
     };
     match result {
         Ok(text) => text,
         Err(e) => {
             warn!(guild = %guild_id, user = %user, error = %e, "Yıkım koruması cezayı uygulayamadı");
+            if !crate::net::refused(&e) {
+                return "⚠️ Ceza UYGULANAMADI: Discord'a ulaşılamadı. Hemen elle müdahale edin.";
+            }
             "⚠️ Ceza UYGULANAMADI: botun rolü bu üyenin rollerinin üstünde olmalı. Hemen elle müdahale edin."
         }
     }

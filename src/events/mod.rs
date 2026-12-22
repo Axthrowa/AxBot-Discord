@@ -751,37 +751,16 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     };
     // "Sadece en yüksek ödül" ayarında eski ödül rolleri geri alınır.
     for role in outdated.into_iter().filter(|r| roles.contains(r)) {
-        if let Err(e) = ctx.http.remove_member_role(guild_id, msg.author.id, role, Some("Daha yüksek seviye ödülü kazanıldı")).await {
+        if let Err(e) = crate::net::twice(|| ctx.http.remove_member_role(guild_id, msg.author.id, role, Some("Daha yüksek seviye ödülü kazanıldı"))).await {
             warn!(guild = %guild_id, role = %role, error = %e, "Eski seviye ödül rolü alınamadı");
         }
     }
 
-    // Rol sonradan yönetici yetkisi almış olabilir: verirken yeniden denetlenir (önbellek kilidi `await`'ten önce bırakılır).
-    let earned: Vec<RoleId> = {
-        let roles: Vec<serenity::Role> = ctx
-            .cache
-            .guild(guild_id)
-            .map(|g| earned.iter().filter_map(|r| g.roles.get(r).cloned()).collect())
-            .unwrap_or_default();
-        roles
-            .into_iter()
-            .filter(|role| match crate::reaction_roles::check_role(ctx, guild_id, role) {
-                Ok(()) => true,
-                Err(reason) => {
-                    warn!(guild = %guild_id, role = %role.id, reason, "Seviye ödülü verilmedi");
-                    false
-                }
-            })
-            .map(|role| role.id)
-            .collect()
-    };
+    let earned = reaction_roles::safe_roles(ctx, guild_id, earned);
     let mut granted = Vec::new();
     for role in earned {
-        match ctx
-            .http
-            .add_member_role(guild_id, msg.author.id, role, Some("Seviye ödülü"))
-            .await
-        {
+        // Seviye bir kez atlanır: geçici hatada rol sonsuza dek verilmemiş kalırdı.
+        match crate::net::twice(|| ctx.http.add_member_role(guild_id, msg.author.id, role, Some("Seviye ödülü"))).await {
             Ok(()) => granted.push(role),
             Err(e) => warn!(
                 guild = %guild_id,

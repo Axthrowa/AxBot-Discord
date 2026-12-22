@@ -101,7 +101,15 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
             let _ = press.create_response(ctx, note("Zaten ekiptesin.".to_owned())).await;
             continue;
         }
-        let hold = if press.user.bot { None } else { data.scheduler.place_bet(guild_id, press.user.id, STAKE).await? };
+        let hold = match data.scheduler.place_bet(guild_id, press.user.id, STAKE).await {
+            Ok(hold) => hold,
+            // Bir üye katılamadı diye soygun bitmez.
+            Err(e) => {
+                tracing::warn!(guild = %guild_id, error = ?e, "Soygun payı alınamadı");
+                let _ = press.create_response(ctx, note("Şu an katılamadın; butona tekrar bas.".to_owned())).await;
+                continue;
+            }
+        };
         let Some(hold) = hold else {
             let _ = press.create_response(ctx, note(format!("Katılmak için cüzdanında {} olmalı.", cash(guild_id, STAKE)))).await;
             continue;

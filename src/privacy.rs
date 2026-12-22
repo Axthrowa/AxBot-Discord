@@ -60,8 +60,8 @@ const USER_SQL: &[&str] = &[
     // Şablon sunucunun yapısıdır, sunucuya kalır; yalnızca oluşturanın kimliği silinir.
     "UPDATE server_templates SET creator_id = NULL WHERE creator_id = $1",
     "UPDATE settings_history SET user_id = NULL WHERE user_id = $1",
-    // Bekletilen otomasyon üyenin mesajını taşır.
-    "DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'automation' AND (payload->>'user_id')::BIGINT = $1",
+    // Bekletilen otomasyon üyenin mesajını, hatırlatıcılar kendi yazdığı metni taşır.
+    "DELETE FROM scheduled_tasks WHERE payload->>'kind' IN ('automation', 'reminder', 'direct_message') AND (payload->>'user_id')::BIGINT = $1",
 ];
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.

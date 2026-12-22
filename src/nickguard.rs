@@ -60,7 +60,8 @@ pub async fn check(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user
         return;
     }
     let reason = if profane { "Takma ad denetimi: uygunsuz ad" } else { "Takma ad denetimi: üste çıkarma işareti" };
-    if let Err(e) = guild_id.edit_member(&ctx.http, user.id, EditMember::new().nickname(&new_name).audit_log_reason(reason)).await {
+    let edit = || guild_id.edit_member(&ctx.http, user.id, EditMember::new().nickname(&new_name).audit_log_reason(reason));
+    if let Err(e) = crate::net::twice(edit).await {
         // Sunucu sahibi / bottan yüksek üye ya da izin yok: sessizce geç.
         debug!(guild = %guild_id, user = %user.id, error = %e, "Takma ad değiştirilemedi");
     }

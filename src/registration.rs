@@ -180,7 +180,7 @@ pub async fn register(ctx: &serenity::Context, data: &Data, guild_id: GuildId, r
     if !is_owner {
         edit = edit.nickname(&nick);
     }
-    guild_id.edit_member(ctx, target, edit).await.map_err(|e| {
+    crate::net::twice(|| guild_id.edit_member(ctx, target, edit.clone())).await.map_err(|e| {
         warn!(guild = %guild_id, user = %target, error = %e, "Üye kaydı uygulanamadı");
         why(&e, "Kayıt uygulanamadı: botun rolü üyenin ve kayıt rolünün üstünde olmalı, 'Rolleri Yönet' ve 'Kullanıcı Adlarını Yönet' izni olmalı.")
     })?;
@@ -235,7 +235,7 @@ pub async fn unregister(ctx: &serenity::Context, data: &Data, guild_id: GuildId,
     }
     let reason = format!("Kayıt geri alındı ({staff})");
     let edit = EditMember::new().roles(roles).nickname("").audit_log_reason(&reason);
-    guild_id.edit_member(ctx, target, edit).await.map_err(|e| {
+    crate::net::twice(|| guild_id.edit_member(ctx, target, edit.clone())).await.map_err(|e| {
         warn!(guild = %guild_id, user = %target, error = %e, "Kayıt geri alınamadı");
         why(&e, "Kayıt geri alınamadı: botun rolü üyenin üstünde olmalı.")
     })?;
@@ -308,9 +308,7 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &serenity::Me
         return;
     }
     if let Some(role) = settings.unregistered_role.map(RoleId::new) {
-        if let Err(e) = member.add_role(&ctx.http, role).await {
-            warn!(guild = %guild_id, error = %e, "Kayıtsız rolü verilemedi");
-        }
+        crate::members::give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &[role]).await;
     }
     let Some(channel) = settings.channel.map(ChannelId::new) else {
         return;

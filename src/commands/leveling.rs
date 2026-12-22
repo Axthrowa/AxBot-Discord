@@ -418,15 +418,19 @@ async fn apply_xp_change(ctx: Context<'_>, user: &serenity::User, delta: i64) ->
         (Vec::new(), Vec::new())
     };
     let mut notes = Vec::new();
-    for role in grant {
-        match ctx.http().add_member_role(guild_id, user.id, role, Some("Seviye ödülü")).await {
+    let safe = crate::reaction_roles::safe_roles(ctx.serenity_context(), guild_id, grant.clone());
+    for role in grant.iter().filter(|r| !safe.contains(r)) {
+        notes.push(format!("⚠️ {} verilmedi (rol silinmiş, yetki içeriyor ya da botun rolünün üstünde)", role.mention()));
+    }
+    for role in safe {
+        match crate::net::twice(|| ctx.http().add_member_role(guild_id, user.id, role, Some("Seviye ödülü"))).await {
             Ok(()) => notes.push(format!("➕ {}", role.mention())),
             Err(e) => notes.push(format!("⚠️ {} verilemedi ({e})", role.mention())),
         }
     }
     for role in revoke {
         // Üyede olmayan rolü almak hata değildir; Discord sessizce kabul eder.
-        match ctx.http().remove_member_role(guild_id, user.id, role, Some("Seviye düştü")).await {
+        match crate::net::twice(|| ctx.http().remove_member_role(guild_id, user.id, role, Some("Seviye düştü"))).await {
             Ok(()) => notes.push(format!("➖ {}", role.mention())),
             Err(e) => notes.push(format!("⚠️ {} alınamadı ({e})", role.mention())),
         }

@@ -201,13 +201,18 @@ async fn sync_wealth_roles(ctx: &serenity::Context, db: &PgPool, guild_id: Guild
             .collect(),
         None => return Ok(()),
     };
+    let safe = crate::reaction_roles::safe_roles(ctx, guild_id, managed.iter().map(|r| RoleId::new((*r).max(1))).collect());
+    let mut failed = None;
     for (user, add, remove) in changes {
-        for role in add {
-            let _ = ctx.http.add_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await;
+        for role in add.into_iter().map(|r| RoleId::new(r.max(1))).filter(|r| safe.contains(r)) {
+            failed = ctx.http.add_member_role(guild_id, user, role, Some("Servet rolü")).await.err().or(failed);
         }
         for role in remove {
-            let _ = ctx.http.remove_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await;
+            failed = ctx.http.remove_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await.err().or(failed);
         }
+    }
+    if let Some(e) = failed {
+        warn!(guild = %guild_id, error = %e, "Bazı servet rolleri güncellenemedi; sonraki turda yeniden denenecek");
     }
     Ok(())
 }
