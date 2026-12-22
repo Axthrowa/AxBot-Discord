@@ -32,9 +32,11 @@ pub struct Link {
     pub target: Target,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Problem {
     pub slug: &'static str,
+    /// Sorunlu kanal: satırda Discord'daki yerine bağlantı verilir.
+    pub channel: Option<u64>,
     pub text: String,
     pub fix: String,
 }
@@ -56,6 +58,7 @@ pub fn dangling(links: &[Link], channels: &HashSet<u64>, roles: &HashSet<u64>) -
                 slug: l.slug,
                 text: format!("{}: ayarlı {kind} silinmiş.", l.what),
                 fix: format!("Eklenti sayfasından yeni bir {kind} seç ya da ayarı kapat."),
+                ..Problem::default()
             })
         })
         .collect()
@@ -65,6 +68,8 @@ pub fn dangling(links: &[Link], channels: &HashSet<u64>, roles: &HashSet<u64>) -
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelAccess {
     pub name: String,
+    /// Discord adını gizledi (bot kanalı göremiyor).
+    pub hidden: bool,
     pub kind: ChannelType,
     pub perms: Permissions,
 }
@@ -105,10 +110,15 @@ pub fn access_gaps(links: &[Link], access: &HashMap<u64, ChannelAccess>) -> Vec<
             let channel = access.get(&id)?;
             let (slug, whats) = uses.get(&id)?;
             let missing = needed_in(channel.kind) - channel.perms;
+            let mut fix = "Kanalı düzenle → İzinler: botun rolüne bu izinleri ver ya da bota engel koyan izin üzerine yazmasını kaldır. Yoksa bu kanala yazılanlar sessizce kaybolur.".to_owned();
+            if channel.hidden {
+                fix.insert_str(0, "Discord, botun göremediği kanalın adını gizler; hangisi olduğunu “Kanala git” gösterir. ");
+            }
             Some(Problem {
                 slug,
+                channel: Some(id),
                 text: format!("#{} kanalında botun izni eksik ({}): {}.", channel.name, whats.join(", "), crate::error::permission_names(missing)),
-                fix: "Kanalı düzenle → İzinler: botun rolüne bu izinleri ver ya da bota engel koyan izin üzerine yazmasını kaldır. Yoksa bu kanala yazılanlar sessizce kaybolur.".to_owned(),
+                fix,
             })
         })
         .collect()
@@ -136,7 +146,7 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
         links.extend(roles.into_iter().filter_map(|(slug, what, id)| Some(link(slug, what, Role(id?.get())))));
     }
     if let Ok(Some(c)) = state.modlog.channel(db, guild_id).await {
-        links.push(link("moderasyon", "Mod kayıt kanalı", Channel(c.get())));
+        links.push(link("kayitlar", "Mod kayıt kanalı", Channel(c.get())));
     }
     if let Ok(s) = settings.get::<crate::cards::WelcomeSettings>(db, guild_id).await {
         links.extend(s.extra_roles.iter().map(|r| link("karsilama", "Karşılamadaki ek rol", Role(*r))));
@@ -249,7 +259,7 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
 async fn other_problems(state: &WebState, guild_id: GuildId) -> Vec<Problem> {
     let db = &state.db;
     let mut problems = Vec::new();
-    let mut add = |slug: &'static str, text: &str, fix: &str| problems.push(Problem { slug, text: text.to_owned(), fix: fix.to_owned() });
+    let mut add = |slug: &'static str, text: &str, fix: &str| problems.push(Problem { slug, text: text.to_owned(), fix: fix.to_owned(), ..Problem::default() });
 
     if state.panel.ai.is_none() && state.ai.channels(db, guild_id).await.is_ok_and(|c| !c.is_empty()) {
         add("yz", "Yapay zekâ kanalı ayarlı ama yapay zekâ anahtarı yok; bot bu kanallarda cevap vermez.", "Bot sahibi .env dosyasına NVIDIA_API_KEY ya da GEMINI_API_KEY yazıp botu yeniden başlatmalı.");
@@ -312,7 +322,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
         let access: HashMap<u64, ChannelAccess> = g.members.get(&bot_id).map_or_else(HashMap::new, |me| {
             g.channels
                 .values()
-                .map(|c| (c.id.get(), ChannelAccess { name: c.name.clone(), kind: c.kind, perms: g.user_permissions_in(c, me) }))
+                .map(|c| (c.id.get(), ChannelAccess { name: crate::backup::shown_name(c), hidden: crate::backup::is_hidden(c), kind: c.kind, perms: g.user_permissions_in(c, me) }))
                 .collect()
         });
         (g.name.clone(), channels, roles, access)
@@ -326,6 +336,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
             slug: "ayarlar",
             text: format!("Discord'daki slash komutlarından {count} tanesi olması gerekenden farklı ya da eksik / fazladan."),
             fix: "Panel ayarları → Slash komut tanısı sayfasından yeniden eşitle.".to_owned(),
+            ..Problem::default()
         });
     }
     match setup_report::build(&state.http, &state.cache, &state.db, &state.configs, guild_id).await {
@@ -335,6 +346,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
                     slug: "",
                     text: format!("Botun eksik izinleri: {}.", crate::error::permission_names(report.missing)),
                     fix: "Sunucu Ayarları → Roller → botun rolü → bu izinleri aç. Sayaç kanalları, geçici odalar ve moderasyon bu izinler olmadan sessizce çalışmaz.".to_owned(),
+                    ..Problem::default()
                 });
             }
             if !report.role_on_top {
@@ -342,10 +354,11 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
                     slug: "",
                     text: "Botun rolü en üstte değil.".to_owned(),
                     fix: "Sunucu Ayarları → Roller → botun rolünü en üste sürükle; yoksa altındaki rolleri veremez, üstündekileri cezalandıramaz.".to_owned(),
+                    ..Problem::default()
                 });
             }
             for feature in report.features.iter().filter(|f| matches!(f.state, FeatureState::Broken)) {
-                problems.push(Problem { slug: "", text: format!("{}: ayarlı kanal ya da rol silinmiş.", feature.name), fix: format!("Yeniden ayarla: {}", feature.command) });
+                problems.push(Problem { slug: "", text: format!("{}: ayarlı kanal ya da rol silinmiş.", feature.name), fix: format!("Yeniden ayarla: {}", feature.command), ..Problem::default() });
             }
         }
         Err(e) => warn!(guild = %guild_id, error = ?e, "Sağlık kontrolü: sunucu raporu alınamadı"),
@@ -371,7 +384,10 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
         let _ = write!(body, "<div class=\"box warn\">⚠️ <b>{}</b> sorun bulundu. Düzelttikten sonra bu sayfayı yenile.</div><div style=\"height:14px\"></div>", problems.len());
         body.push_str("<table><tr><th>Sorun</th><th>Ne yapmalı</th><th></th></tr>");
         for problem in &problems {
-            let open = if problem.slug.is_empty() { String::new() } else { format!("<a href=\"/panel/sunucu/{guild_id}/eklenti/{}\">Aç →</a>", problem.slug) };
+            let mut open = if problem.slug.is_empty() { String::new() } else { format!("<a href=\"/panel/sunucu/{guild_id}/eklenti/{}\">Aç →</a>", problem.slug) };
+            if let Some(channel) = problem.channel {
+                let _ = write!(open, "<br><a href=\"https://discord.com/channels/{guild_id}/{channel}\" target=\"_blank\" rel=\"noopener\">Kanala git</a>");
+            }
             let _ = write!(body, "<tr><td>{}</td><td>{}</td><td style=\"white-space:nowrap\">{open}</td></tr>", escape(&problem.text), escape(&problem.fix));
         }
         body.push_str("</table>");
@@ -502,10 +518,10 @@ mod tests {
     fn finds_channels_the_bot_cannot_use() {
         let text = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS | Permissions::ATTACH_FILES;
         let access: HashMap<u64, ChannelAccess> = [
-            (1, ChannelAccess { name: "mod-log".into(), kind: ChannelType::Text, perms: Permissions::empty() }),
-            (2, ChannelAccess { name: "genel".into(), kind: ChannelType::Text, perms: text }),
-            (3, ChannelAccess { name: "Biletler".into(), kind: ChannelType::Category, perms: Permissions::VIEW_CHANNEL }),
-            (4, ChannelAccess { name: "Sohbet".into(), kind: ChannelType::Voice, perms: Permissions::VIEW_CHANNEL | Permissions::CONNECT }),
+            (1, ChannelAccess { name: "mod-log".into(), hidden: true, kind: ChannelType::Text, perms: Permissions::empty() }),
+            (2, ChannelAccess { name: "genel".into(), hidden: false, kind: ChannelType::Text, perms: text }),
+            (3, ChannelAccess { name: "Biletler".into(), hidden: false, kind: ChannelType::Category, perms: Permissions::VIEW_CHANNEL }),
+            (4, ChannelAccess { name: "Sohbet".into(), hidden: false, kind: ChannelType::Voice, perms: Permissions::VIEW_CHANNEL | Permissions::CONNECT }),
         ]
         .into();
         let links = vec![
@@ -524,6 +540,9 @@ mod tests {
         assert!(found[0].text.starts_with("#mod-log kanalında botun izni eksik (Mod log kanalı, Bilet kayıt kanalı): "), "{}", found[0].text);
         assert!(found[0].text.contains("Kanalı Görüntüle") && found[0].text.contains("Mesaj Gönder"), "{}", found[0].text);
         assert!(found[1].text.starts_with("#Biletler") && found[1].text.contains("Kanalları Yönet") && !found[1].text.contains("Kanalı Görüntüle"), "{}", found[1].text);
+        // Adı gizlenen kanalda ad işe yaramaz: hangisi olduğu bağlantıyla bulunur.
+        assert_eq!(found[0].channel, Some(1));
+        assert!(found[0].fix.contains("Kanala git") && !found[1].fix.contains("Kanala git"));
         // Bağlantı yoksa sorun yok.
         assert!(access_gaps(&[], &access).is_empty());
     }

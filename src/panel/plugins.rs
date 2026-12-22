@@ -271,11 +271,12 @@ impl Options {
             me.roles.iter().filter_map(|r| guild.roles.get(r)).map(|r| r.position).max().unwrap_or(0)
         });
 
-        let mut channels: Vec<(u16, u64, String)> = guild
+        // Botun göremediği kanallar da listelenir (sonda): yoksa onu seçmiş ayar "Kapalı" görünür, sayfa kaydedilince silinirdi.
+        let mut channels: Vec<(bool, u16, u64, String)> = guild
             .channels
             .values()
-            .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !crate::backup::is_hidden(c))
-            .map(|c| (c.position, c.id.get(), c.name.clone()))
+            .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News))
+            .map(|c| (crate::backup::is_hidden(c), c.position, c.id.get(), crate::backup::shown_name(c)))
             .collect();
         channels.sort();
 
@@ -297,7 +298,7 @@ impl Options {
             .channels
             .values()
             .filter(|c| c.kind == ChannelType::Category)
-            .map(|c| (c.position, c.id.get(), c.name.clone()))
+            .map(|c| (c.position, c.id.get(), crate::backup::shown_name(c)))
             .collect();
         categories.sort();
         let mut all_roles: Vec<(u16, u64, String)> = guild
@@ -310,7 +311,7 @@ impl Options {
 
         Some(Self {
             guild_name: guild.name.clone(),
-            channels: channels.into_iter().map(|(_, id, name)| (id, name)).collect(),
+            channels: channels.into_iter().map(|(_, _, id, name)| (id, name)).collect(),
             categories: categories.into_iter().map(|(_, id, name)| (id, name)).collect(),
             roles: roles.into_iter().map(|(_, id, name)| (id, name)).collect(),
             all_roles: all_roles.into_iter().map(|(_, id, name)| (id, name)).collect(),

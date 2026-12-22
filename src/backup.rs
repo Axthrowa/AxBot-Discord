@@ -270,6 +270,11 @@ pub fn is_hidden(channel: &serenity::GuildChannel) -> bool {
     channel.name == "___hidden___"
 }
 
+/// Kanalın panelde görünen adı. Botun göremediği kanalın adı bilinmez, kimliğinin son hanesiyle ayırt edilir.
+pub fn shown_name(channel: &serenity::GuildChannel) -> String {
+    if is_hidden(channel) { format!("gizli-kanal-{:04}", channel.id.get() % 10_000) } else { channel.name.clone() }
+}
+
 /// Yedeklenecek yapı: geçici odalar, biletler ve sayaç kanalları alınmaz; geri kurulsalar bot onları tanımaz,
 /// ortada kalırlardı.
 pub async fn take_lasting(cache: &serenity::Cache, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<Snapshot>> {

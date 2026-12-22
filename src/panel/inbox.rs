@@ -237,7 +237,7 @@ async fn lists(state: &WebState, guild_id: GuildId) -> anyhow::Result<Lists> {
     .into_iter()
     .collect::<HashMap<i64, String>>();
     let channels: HashMap<i64, String> = state.cache.guild(guild_id).map_or_else(HashMap::new, |g| {
-        g.channels.values().filter_map(|c| Some((i64::try_from(c.id.get()).ok()?, c.name.clone()))).collect()
+        g.channels.values().filter_map(|c| Some((i64::try_from(c.id.get()).ok()?, crate::backup::shown_name(c)))).collect()
     });
 
     let pending = |kind: &'static str, icon: &str, p: Pending| Card {

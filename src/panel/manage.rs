@@ -73,13 +73,13 @@ fn lines(raw: &str, max_items: usize, max_len: usize) -> Result<Vec<String>, &'s
 
 /// Sunucunun ses kanalları (önbellekten; kilit hemen bırakılır).
 fn voice_channels(state: &WebState, guild_id: GuildId) -> Vec<(u64, String)> {
-    let mut found: Vec<(u16, u64, String)> = state
+    let mut found: Vec<(bool, u16, u64, String)> = state
         .cache
         .guild(guild_id)
-        .map(|g| g.channels.values().filter(|c| c.kind == ChannelType::Voice && !crate::backup::is_hidden(c)).map(|c| (c.position, c.id.get(), c.name.clone())).collect())
+        .map(|g| g.channels.values().filter(|c| c.kind == ChannelType::Voice).map(|c| (crate::backup::is_hidden(c), c.position, c.id.get(), crate::backup::shown_name(c))).collect())
         .unwrap_or_default();
     found.sort();
-    found.into_iter().map(|(_, id, name)| (id, name)).collect()
+    found.into_iter().map(|(_, _, id, name)| (id, name)).collect()
 }
 
 // ---------------------------------------------------------------- Etiketler
@@ -553,7 +553,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
         // Kanal adları önbellekten; kilit hemen bırakılır.
         let names: Vec<String> = {
             let guild = state.cache.guild(guild_id);
-            current.iter().map(|(id, ..)| guild.as_ref().and_then(|g| g.channels.get(id).map(|c| c.name.clone())).unwrap_or_else(|| "(silinmiş kanal)".to_owned())).collect()
+            current.iter().map(|(id, ..)| guild.as_ref().and_then(|g| g.channels.get(id).map(crate::backup::shown_name)).unwrap_or_else(|| "(silinmiş kanal)".to_owned())).collect()
         };
         list.push_str("<table><tr><th>Kanal</th><th>Tür</th><th>Sil</th></tr>");
         for ((id, kind, _), name) in current.iter().zip(names) {

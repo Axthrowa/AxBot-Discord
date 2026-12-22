@@ -553,7 +553,7 @@ pub async fn log_fields(state: &WebState, guild_id: GuildId, options: &Options) 
 fn mod_channels(state: &WebState, guild_id: GuildId, options: &Options) -> Vec<(u64, String)> {
     let mut list = options.channels.clone();
     if let Some(guild) = state.cache.guild(guild_id) {
-        list.extend(guild.channels.values().filter(|c| c.kind == ChannelType::Forum).map(|c| (c.id.get(), c.name.clone())));
+        list.extend(guild.channels.values().filter(|c| c.kind == ChannelType::Forum).map(|c| (c.id.get(), crate::backup::shown_name(c))));
     }
     list
 }

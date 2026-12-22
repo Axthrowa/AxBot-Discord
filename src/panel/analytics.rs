@@ -218,7 +218,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
         .cache
         .guild(guild_id)
         .map(|g| {
-            let ch: std::collections::HashMap<u64, String> = g.channels.iter().map(|(&id, c)| (id.get(), c.name.clone())).collect();
+            let ch: std::collections::HashMap<u64, String> = g.channels.iter().map(|(&id, c)| (id.get(), crate::backup::shown_name(c))).collect();
             let me: std::collections::HashMap<u64, String> = g.members.iter().map(|(&id, m)| (id.get(), m.display_name().to_owned())).collect();
             (ch, me)
         })

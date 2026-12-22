@@ -426,7 +426,7 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
             .map(|f| {
                 let state_html = match &f.state {
                     FeatureState::On(Target::Channel(c)) => {
-                        let name = g.as_ref().and_then(|g| g.channels.get(c).map(|c| c.name.clone())).unwrap_or_default();
+                        let name = g.as_ref().and_then(|g| g.channels.get(c).map(crate::backup::shown_name)).unwrap_or_default();
                         format!("<span class=\"badge b-ok\">AÇIK</span> #{}", escape(&name))
                     }
                     FeatureState::On(Target::Role(r)) => {
