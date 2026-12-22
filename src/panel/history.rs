@@ -243,7 +243,7 @@ async fn revert(state: &WebState, guild_id: GuildId, id: i64) -> Result<(), &'st
     }
     if let Some(settings) = automod {
         crate::automod::config::save_settings(&state.db, guild_id, &settings).await.map_err(failed)?;
-        state.automod.refresh(&state.db, &state.redis, guild_id).await.map_err(failed)?;
+        state.automod.refresh(guild_id);
     }
     for (key, value) in &plugins {
         super::transfer::apply(state, guild_id, key, value, true).await?;

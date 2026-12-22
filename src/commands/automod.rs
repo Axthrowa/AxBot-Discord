@@ -129,7 +129,7 @@ async fn ayarla(
     let mut settings = config::load_settings(&data.db, guild_id).await?;
     feature.apply(&mut settings, on);
     config::save_settings(&data.db, guild_id, &settings).await?;
-    data.automod.refresh(&data.db, &data.redis, guild_id).await?;
+    data.automod.refresh(guild_id);
 
     let state = if on { "açıldı ✅" } else { "kapatıldı ❌" };
     reply(ctx, format!("**{}** {state}", feature.name())).await
@@ -187,7 +187,7 @@ async fn add_to_list(ctx: Context<'_>, list: WordList, raw: &str) -> Result<(), 
     if !config::add_word(&data.db, guild_id, list, &word).await? {
         return reply(ctx, format!("ℹ️ ||{word}|| zaten {}.", list_name(list))).await;
     }
-    data.automod.refresh(&data.db, &data.redis, guild_id).await?;
+    data.automod.refresh(guild_id);
     reply(ctx, format!("✅ ||{word}|| {} eklendi.", list_dative(list))).await
 }
 
@@ -199,7 +199,7 @@ async fn remove_from_list(ctx: Context<'_>, list: WordList, raw: &str) -> Result
     if !config::remove_word(&data.db, guild_id, list, &word).await? {
         return reply(ctx, format!("ℹ️ ||{word}|| {} yok.", list_name(list))).await;
     }
-    data.automod.refresh(&data.db, &data.redis, guild_id).await?;
+    data.automod.refresh(guild_id);
     reply(ctx, format!("✅ ||{word}|| {} kaldırıldı.", list_ablative(list))).await
 }
 
@@ -245,7 +245,7 @@ async fn spam_limiti(
     settings.spam_max_messages = mesaj;
     settings.spam_window_secs = saniye;
     config::save_settings(&data.db, guild_id, &settings).await?;
-    data.automod.refresh(&data.db, &data.redis, guild_id).await?;
+    data.automod.refresh(guild_id);
 
     reply(
         ctx,

@@ -1,11 +1,6 @@
 //! Gecikmesiz auto-mod: davet/link/küfür filtresi ve spam koruması.
 //!
-//! Önbellek katmanları:
-//! - **L1 (bellek):** sunucu başına derlenmiş regex filtresi (`DashMap<GuildId, Arc<GuildFilter>>`).
-//!   Mesaj başına kontrol tamamen bellekte ve senkron, I/O yok.
-//! - **L2 (Redis):** serileştirilmiş ayarlar; bot yeniden başladığında PostgreSQL'e gitmeden doldurur.
-//! - **L3 (PostgreSQL):** kalıcı kaynak.
-//!
+//! Ayarlar PostgreSQL'dedir; sunucu başına derlenmiş regex filtresi bellekte tutulur, mesaj başına kontrolde I/O yok.
 //! Spam sayaçları doğrudan Redis'te tutulur.
 
 pub mod config;
@@ -21,10 +16,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Mentionable, MessageId, RoleId, User};
-use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use crate::cache::GuildCache;
 pub use config::AutoModSettings;
 use filter::{BasePatterns, GuildFilter, Violation};
 use rules::{scan, Media, ModSettings, RestrictKind, Rule, RuleAction, RulePatterns};
@@ -43,7 +38,7 @@ const REPEAT_MIN_CHARS: usize = 5;
 pub struct AutoMod {
     base: Arc<BasePatterns>,
     rules: Arc<RulePatterns>,
-    filters: DashMap<GuildId, Arc<GuildFilter>>,
+    filters: GuildCache<Arc<GuildFilter>>,
     /// Auto-mod'un yeni sildiği mesajlar; olay logu bunları tekrar "silindi" diye loglamasın.
     recently_deleted: DashMap<MessageId, Instant>,
 }
@@ -55,7 +50,7 @@ impl AutoMod {
         Ok(Self {
             base: Arc::new(base),
             rules: Arc::new(rules),
-            filters: DashMap::new(),
+            filters: GuildCache::default(),
             recently_deleted: DashMap::new(),
         })
     }
@@ -74,8 +69,8 @@ impl AutoMod {
     }
 
     /// Metin sunucunun yasaklı kelime filtresine takılıyor mu? (resim isteği gibi mesaj dışı girdiler için)
-    pub async fn has_profanity(&self, db: &PgPool, redis: &ConnectionManager, guild_id: GuildId, text: &str) -> bool {
-        match self.filter_for(db, redis, guild_id).await {
+    pub async fn has_profanity(&self, db: &PgPool, guild_id: GuildId, text: &str) -> bool {
+        match self.filter_for(db, guild_id).await {
             Ok(filter) => filter.has_profanity(&self.base, text),
             Err(_) => false,
         }
@@ -86,42 +81,24 @@ impl AutoMod {
         self.recently_deleted.remove(&id).is_some()
     }
 
-    /// L1'de varsa anında döner; yoksa L2/L3'ten yükleyip derler.
-    async fn filter_for(
-        &self,
-        db: &PgPool,
-        redis: &ConnectionManager,
-        guild_id: GuildId,
-    ) -> anyhow::Result<Arc<GuildFilter>> {
-        if let Some(filter) = self.filters.get(&guild_id) {
-            return Ok(Arc::clone(filter.value()));
-        }
-
-        let config = config::load(db, redis, guild_id).await?;
-        // Uzun kelime listelerinde derleme birkaç ms sürebilir; async thread'leri bloklamasın.
-        let filter = tokio::task::spawn_blocking(move || GuildFilter::compile(config))
-            .await
-            .context("filtre derleme görevi çöktü")?
-            .context("auto-mod kelime filtresi derlenemedi")?;
-
-        let filter = Arc::new(filter);
-        self.filters.insert(guild_id, Arc::clone(&filter));
-        debug!(guild = %guild_id, "Auto-mod filtresi derlendi ve önbelleğe alındı");
-        Ok(filter)
+    /// Bellekte varsa anında döner; yoksa ayarları okuyup derler.
+    async fn filter_for(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<GuildFilter>> {
+        let load = async {
+            let config = config::load_from_db(db, guild_id).await?;
+            // Uzun kelime listelerinde derleme birkaç ms sürebilir; async thread'leri bloklamasın.
+            let filter = tokio::task::spawn_blocking(move || GuildFilter::compile(config))
+                .await
+                .context("filtre derleme görevi çöktü")?
+                .context("auto-mod kelime filtresi derlenemedi")?;
+            debug!(guild = %guild_id, "Auto-mod filtresi derlendi ve önbelleğe alındı");
+            Ok(Arc::new(filter))
+        };
+        self.filters.get_or_load(guild_id, load).await
     }
 
-    /// Ayarlar değiştiğinde çağrılır: Redis güncellenir, L1 kopyası düşürülür
-    /// (bir sonraki mesajda yeni ayarlarla derlenir).
-    pub async fn refresh(
-        &self,
-        db: &PgPool,
-        redis: &ConnectionManager,
-        guild_id: GuildId,
-    ) -> anyhow::Result<()> {
-        let config = config::load_from_db(db, guild_id).await?;
-        config::cache_in_redis(redis, guild_id, &config).await;
-        self.filters.remove(&guild_id);
-        Ok(())
+    /// Ayarlar değiştiğinde çağrılır; bir sonraki mesajda yeni ayarlarla derlenir.
+    pub fn refresh(&self, guild_id: GuildId) {
+        self.filters.forget(guild_id);
     }
 }
 
@@ -148,7 +125,7 @@ pub async fn inspect(ctx: &serenity::Context, data: &Data, msg: Candidate<'_>) -
     }
 
     let automod = &data.automod;
-    let filter = automod.filter_for(&data.db, &data.redis, msg.guild_id).await?;
+    let filter = automod.filter_for(&data.db, msg.guild_id).await?;
     let legacy = &filter.settings;
     if !legacy.enabled {
         return Ok(false);

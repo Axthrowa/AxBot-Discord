@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashSet;
 use poise::serenity_prelude::{ChannelId, GuildId, RoleId, UserId};
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 
 /// Bir üye en fazla bu aralıkla XP kazanır (spam ile XP kasılmasın).
@@ -122,8 +123,8 @@ pub struct Leveling {
     award: redis::Script,
     /// Bu süreçte Redis'e yüklendiği doğrulanmış sunucular.
     loaded: DashSet<GuildId>,
-    rewards: DashMap<GuildId, Arc<Vec<Reward>>>,
-    exclusions: DashMap<GuildId, Arc<Exclusions>>,
+    rewards: GuildCache<Arc<Vec<Reward>>>,
+    exclusions: GuildCache<Arc<Exclusions>>,
 }
 
 impl Leveling {
@@ -131,8 +132,8 @@ impl Leveling {
         Self {
             award: redis::Script::new(AWARD_SCRIPT),
             loaded: DashSet::new(),
-            rewards: DashMap::new(),
-            exclusions: DashMap::new(),
+            rewards: GuildCache::default(),
+            exclusions: GuildCache::default(),
         }
     }
 
@@ -362,32 +363,28 @@ impl Leveling {
     }
 
     pub async fn rewards(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<Vec<Reward>>> {
-        if let Some(rewards) = self.rewards.get(&guild_id) {
-            return Ok(Arc::clone(rewards.value()));
-        }
+        let load = async {
+            let rows: Vec<(i32, i64)> = sqlx::query_as(
+                "SELECT level, role_id FROM level_rewards WHERE guild_id = $1 ORDER BY level",
+            )
+            .bind(snowflake(guild_id.get())?)
+            .fetch_all(db)
+            .await?;
 
-        let rows: Vec<(i32, i64)> = sqlx::query_as(
-            "SELECT level, role_id FROM level_rewards WHERE guild_id = $1 ORDER BY level",
-        )
-        .bind(snowflake(guild_id.get())?)
-        .fetch_all(db)
-        .await?;
-
-        let rewards: Vec<Reward> = rows
-            .into_iter()
-            .filter_map(|(level, role)| {
-                let level = u32::try_from(level).ok()?;
-                let role = u64::try_from(role).ok().filter(|r| *r != 0)?;
-                Some(Reward {
-                    level,
-                    role_id: RoleId::new(role),
+            let rewards: Vec<Reward> = rows
+                .into_iter()
+                .filter_map(|(level, role)| {
+                    let level = u32::try_from(level).ok()?;
+                    let role = u64::try_from(role).ok().filter(|r| *r != 0)?;
+                    Some(Reward {
+                        level,
+                        role_id: RoleId::new(role),
+                    })
                 })
-            })
-            .collect();
-
-        let rewards = Arc::new(rewards);
-        self.rewards.insert(guild_id, Arc::clone(&rewards));
-        Ok(rewards)
+                .collect();
+            Ok(Arc::new(rewards))
+        };
+        self.rewards.get_or_load(guild_id, load).await
     }
 
     pub async fn set_reward(
@@ -406,7 +403,7 @@ impl Leveling {
         .bind(snowflake(role_id.get())?)
         .execute(db)
         .await?;
-        self.rewards.remove(&guild_id);
+        self.rewards.forget(guild_id);
         Ok(())
     }
 
@@ -417,29 +414,27 @@ impl Leveling {
             .bind(i32::try_from(level)?)
             .execute(db)
             .await?;
-        self.rewards.remove(&guild_id);
+        self.rewards.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 
     pub async fn exclusions(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<Exclusions>> {
-        if let Some(found) = self.exclusions.get(&guild_id) {
-            return Ok(Arc::clone(found.value()));
-        }
-        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT target_id, kind FROM xp_exclusions WHERE guild_id = $1")
-            .bind(snowflake(guild_id.get())?)
-            .fetch_all(db)
-            .await?;
-        let map: Exclusions = rows
-            .into_iter()
-            .filter_map(|(id, kind)| {
-                let id = u64::try_from(id).ok().filter(|id| *id != 0)?;
-                let kind = if kind == "role" { ExclusionKind::Role } else { ExclusionKind::Channel };
-                Some((id, kind))
-            })
-            .collect();
-        let map = Arc::new(map);
-        self.exclusions.insert(guild_id, Arc::clone(&map));
-        Ok(map)
+        let load = async {
+            let rows: Vec<(i64, String)> = sqlx::query_as("SELECT target_id, kind FROM xp_exclusions WHERE guild_id = $1")
+                .bind(snowflake(guild_id.get())?)
+                .fetch_all(db)
+                .await?;
+            let map: Exclusions = rows
+                .into_iter()
+                .filter_map(|(id, kind)| {
+                    let id = u64::try_from(id).ok().filter(|id| *id != 0)?;
+                    let kind = if kind == "role" { ExclusionKind::Role } else { ExclusionKind::Channel };
+                    Some((id, kind))
+                })
+                .collect();
+            Ok(Arc::new(map))
+        };
+        self.exclusions.get_or_load(guild_id, load).await
     }
 
     /// Mesaj bu kanalda/kategoride veya bu rollerle XP kazandırmıyorsa `true`.
@@ -478,7 +473,7 @@ impl Leveling {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.exclusions.remove(&guild_id);
+        self.exclusions.forget(guild_id);
         Ok(())
     }
 
@@ -499,7 +494,7 @@ impl Leveling {
                 .execute(db)
                 .await?;
         }
-        self.exclusions.remove(&guild_id);
+        self.exclusions.forget(guild_id);
         Ok(!removed)
     }
 }

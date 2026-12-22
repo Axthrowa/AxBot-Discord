@@ -86,7 +86,7 @@ pub async fn hayal_et(
     };
     // Sunucunun yasaklı kelimeleri resim isteğinde de geçerlidir.
     if let Some(guild_id) = ctx.guild_id() {
-        if ctx.data().automod.has_profanity(&ctx.data().db, &ctx.data().redis, guild_id, &istek).await {
+        if ctx.data().automod.has_profanity(&ctx.data().db, guild_id, &istek).await {
             return reply_private(ctx, "Bu istek sunucunun yasaklı kelimelerini içeriyor.").await;
         }
     }

@@ -13,6 +13,7 @@ use poise::serenity_prelude::{self as serenity, ChannelId, CreateEmbed, CreateEm
 use sqlx::PgPool;
 use tracing::{debug, warn};
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 use crate::guild_config::to_id;
 
@@ -24,9 +25,9 @@ const ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// Aynı üyeye en fazla bu aralıkla bildirim.
 const COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// Sunucu başına (kelime, üye) listesi; `None` = henüz okunmadı.
+/// Sunucu başına (kelime, üye) listesi.
 type WordList = Arc<Vec<(String, UserId)>>;
-static WORDS: LazyLock<DashMap<GuildId, WordList>> = LazyLock::new(DashMap::new);
+static WORDS: LazyLock<GuildCache<WordList>> = LazyLock::new(GuildCache::default);
 /// (kanal, üye) → üyenin o kanaldaki son mesajı.
 static LAST_SEEN: LazyLock<DashMap<(ChannelId, UserId), Instant>> = LazyLock::new(DashMap::new);
 /// (sunucu, üye) → son bildirim.
@@ -85,7 +86,7 @@ pub async fn add(db: &PgPool, guild_id: GuildId, user: UserId, word: &str) -> an
         .bind(word)
         .execute(db)
         .await?;
-    WORDS.remove(&guild_id);
+    WORDS.forget(guild_id);
     Ok(true)
 }
 
@@ -97,21 +98,19 @@ pub async fn remove(db: &PgPool, guild_id: GuildId, user: UserId, word: Option<&
         .bind(word)
         .execute(db)
         .await?;
-    WORDS.remove(&guild_id);
+    WORDS.forget(guild_id);
     Ok(done.rows_affected())
 }
 
 async fn words(db: &PgPool, guild_id: GuildId) -> anyhow::Result<WordList> {
-    if let Some(words) = WORDS.get(&guild_id) {
-        return Ok(Arc::clone(&words));
-    }
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT word, user_id FROM highlights WHERE guild_id = $1")
-        .bind(snowflake(guild_id.get())?)
-        .fetch_all(db)
-        .await?;
-    let words = Arc::new(rows.into_iter().filter_map(|(w, u)| to_id(Some(u)).map(|u| (w, UserId::new(u)))).collect::<Vec<_>>());
-    WORDS.insert(guild_id, Arc::clone(&words));
-    Ok(words)
+    let load = async {
+        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT word, user_id FROM highlights WHERE guild_id = $1")
+            .bind(snowflake(guild_id.get())?)
+            .fetch_all(db)
+            .await?;
+        Ok(Arc::new(rows.into_iter().filter_map(|(w, u)| to_id(Some(u)).map(|u| (w, UserId::new(u)))).collect::<Vec<_>>()))
+    };
+    WORDS.get_or_load(guild_id, load).await
 }
 
 /// Mesaj sayacı (temizliğin periyodik ve seyrek yapılması için).

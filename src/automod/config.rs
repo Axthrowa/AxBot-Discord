@@ -1,19 +1,10 @@
-//! Auto-mod ayarlarının okunup yazılması.
-//!
-//! Kaynak gerçek PostgreSQL'dedir; Redis paylaşımlı ikinci seviye önbellektir.
-//! Okuma sırası: Redis → (yoksa) PostgreSQL → Redis'e geri yazılır.
+//! Auto-mod ayarlarının PostgreSQL'den okunup yazılması. Bellekteki derlenmiş kopya `AutoMod` içindedir.
 
 use poise::serenity_prelude::GuildId;
-use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::warn;
 
 use crate::db::snowflake;
-
-/// Redis'teki ayar kopyasının yaşam süresi. Yazma işlemleri anahtarı zaten günceller;
-/// bu süre sadece unutulan sunucuların bellekte birikmemesi için.
-const REDIS_TTL_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AutoModSettings {
@@ -43,12 +34,10 @@ impl Default for AutoModSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct AutoModConfig {
     pub settings: AutoModSettings,
     pub custom_words: Vec<String>,
-    /// Eski sürümün Redis'e yazdığı kayıtlarda bu alan yok.
-    #[serde(default)]
     pub allowed_words: Vec<String>,
 }
 
@@ -68,36 +57,6 @@ macro_rules! word_list_sql {
             WordList::Allowed => concat!($before, "automod_allowed_words", $after),
         }
     };
-}
-
-fn redis_key(guild_id: GuildId) -> String {
-    format!("automod:config:{guild_id}")
-}
-
-/// Önce Redis'e bakar; yoksa ya da Redis erişilemiyorsa PostgreSQL'den okur.
-pub async fn load(
-    db: &PgPool,
-    redis: &ConnectionManager,
-    guild_id: GuildId,
-) -> anyhow::Result<AutoModConfig> {
-    let mut conn = redis.clone();
-    let cached: redis::RedisResult<Option<String>> = redis::cmd("GET")
-        .arg(redis_key(guild_id))
-        .query_async(&mut conn)
-        .await;
-
-    match cached {
-        Ok(Some(json)) => match serde_json::from_str(&json) {
-            Ok(config) => return Ok(config),
-            Err(e) => warn!(guild = %guild_id, error = %e, "Redis'teki auto-mod ayarı bozuk, yeniden yükleniyor"),
-        },
-        Ok(None) => {}
-        Err(e) => warn!(guild = %guild_id, error = %e, "Redis okunamadı, PostgreSQL kullanılıyor"),
-    }
-
-    let config = load_from_db(db, guild_id).await?;
-    cache_in_redis(redis, guild_id, &config).await;
-    Ok(config)
 }
 
 pub async fn load_from_db(db: &PgPool, guild_id: GuildId) -> anyhow::Result<AutoModConfig> {
@@ -222,30 +181,6 @@ pub async fn remove_word(
         .execute(db)
         .await?;
     Ok(result.rows_affected() > 0)
-}
-
-/// Redis'e yazma hatası kritik değildir: sadece loglanır, bir sonraki okuma PostgreSQL'e düşer.
-pub async fn cache_in_redis(redis: &ConnectionManager, guild_id: GuildId, config: &AutoModConfig) {
-    let json = match serde_json::to_string(config) {
-        Ok(json) => json,
-        Err(e) => {
-            warn!(guild = %guild_id, error = %e, "Auto-mod ayarı serileştirilemedi");
-            return;
-        }
-    };
-
-    let mut conn = redis.clone();
-    let result: redis::RedisResult<()> = redis::cmd("SET")
-        .arg(redis_key(guild_id))
-        .arg(json)
-        .arg("EX")
-        .arg(REDIS_TTL_SECS)
-        .query_async(&mut conn)
-        .await;
-
-    if let Err(e) = result {
-        warn!(guild = %guild_id, error = %e, "Auto-mod ayarı Redis'e yazılamadı");
-    }
 }
 
 /// Sunucu başına her kelime listesinin en fazla uzunluğu.

@@ -77,7 +77,7 @@ async fn etkinlik_olustur(
     // Başlık ve açıklama herkese gösterileceği için sunucunun kelime filtresinden geçer.
     let slot_names: Vec<&str> = slots.iter().map(|s| s.name.as_str()).collect();
     let text = format!("{title} {} {}", description.as_deref().unwrap_or_default(), slot_names.join(" "));
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &text).await {
+    if data.automod.has_profanity(&data.db, guild_id, &text).await {
         return reply_private(ctx, "Başlık ya da açıklama sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     ctx.defer_ephemeral().await?;
@@ -161,7 +161,7 @@ async fn etkinlik_zaman_bul(
         Ok(_) => return reply_private(ctx, "2 ile 10 arasında farklı zaman yaz.").await,
         Err(bad) => return reply_private(ctx, format!("`{bad}` okunamadı ya da geçmiş/bir yıldan uzak. Biçim: `25.12 20:00, 26.12 21:00`")).await,
     };
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &title).await {
+    if data.automod.has_profanity(&data.db, guild_id, &title).await {
         return reply_private(ctx, "Başlık sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     ctx.defer_ephemeral().await?;

@@ -140,7 +140,10 @@ impl Scheduler {
             // Kalıcı yasak veritabanını beklemez.
             let banned = ban.await;
             if banned.is_ok() {
-                self.cancel_unban(guild, user).await?;
+                // Yasak uygulandı; hata dönmek "yasaklanamadı" anlamına gelirdi.
+                if let Err(e) = self.cancel_unban(guild, user).await {
+                    warn!(guild = %guild, user = %user, error = ?e, "Eski süreli yasağın bitişi silinemedi; o tarihte yasak kalkabilir");
+                }
             }
             return Ok(banned);
         };
@@ -493,7 +496,8 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
                 }
                 return Ok(());
             }
-            let case = moderation::record_case(db, guild, ModAction::Unban, user, ex.bot_id, Some(reason), None).await?;
+            let new = moderation::NewCase { action: ModAction::Unban, target: user, moderator: ex.bot_id, reason: Some(reason), duration: None, points: 1 };
+            let case_number = moderation::record_applied(db, guild, new).await;
             if let Ok(target) = user.to_user(&ex.http).await {
                 ex.modlog
                     .case(
@@ -502,7 +506,7 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
                         guild,
                         CaseLog {
                             action: ModAction::Unban,
-                            case_number: case.number,
+                            case_number,
                             target: &target,
                             moderator: ex.bot_id,
                             reason: Some(reason),

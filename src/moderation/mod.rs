@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use poise::serenity_prelude::{Colour, GuildId, UserId};
 use sqlx::PgPool;
+use tracing::warn;
 
 use crate::db::snowflake;
 
@@ -79,26 +80,47 @@ impl ModAction {
     }
 }
 
-/// Kaydedilmiş bir vaka.
-pub struct Case {
-    pub number: i32,
+/// Kaydedilecek vaka.
+#[derive(Debug, Clone, Copy)]
+pub struct NewCase<'a> {
+    pub action: ModAction,
+    pub target: UserId,
+    pub moderator: UserId,
+    pub reason: Option<&'a str>,
+    pub duration: Option<Duration>,
+    /// Uyarı puanı; öbür işlemlerde 1.
+    pub points: i32,
 }
 
-/// Vakayı kaydeder ve sunucuya özel artan numarasını döner.
+/// Vakayı kaydeder ve sunucuya özel artan numarasını döner. Geçici hatada 2 saniye sonra bir kez daha dener.
+pub async fn record_case(db: &PgPool, guild_id: GuildId, case: NewCase<'_>) -> anyhow::Result<i32> {
+    match insert_case(db, guild_id, case).await {
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Vaka kaydedilemedi, yeniden denenecek");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            insert_case(db, guild_id, case).await
+        }
+        number => number,
+    }
+}
+
+/// Discord'da uygulanmış bir işlemin vakasını kaydeder. Kaydedilemezse `None`: işlem yine de yapılmıştır, hata sayılmaz.
+pub async fn record_applied(db: &PgPool, guild_id: GuildId, case: NewCase<'_>) -> Option<i32> {
+    record_case(db, guild_id, case)
+        .await
+        .inspect_err(|e| warn!(guild = %guild_id, user = %case.target, action = case.action.as_str(), error = ?e, "Uygulanan işlemin vakası kaydedilemedi"))
+        .ok()
+}
+
+/// "Vaka #12"; kaydedilemediyse bunu söyler.
+pub fn case_label(number: Option<i32>) -> String {
+    number.map_or_else(|| "⚠️ vaka kaydedilemedi".to_owned(), |n| format!("Vaka #{n}"))
+}
+
 /// Numara artırma ve kayıt tek transaction'dadır; aynı anda gelen iki işlem aynı numarayı alamaz.
-pub async fn record_case(
-    db: &PgPool,
-    guild_id: GuildId,
-    action: ModAction,
-    target: UserId,
-    moderator: UserId,
-    reason: Option<&str>,
-    duration: Option<Duration>,
-) -> anyhow::Result<Case> {
+async fn insert_case(db: &PgPool, guild_id: GuildId, case: NewCase<'_>) -> anyhow::Result<i32> {
     let gid = snowflake(guild_id.get())?;
-    let duration_secs = duration
-        .map(|d| i64::try_from(d.as_secs()))
-        .transpose()?;
+    let duration_secs = case.duration.map(|d| i64::try_from(d.as_secs())).transpose()?;
 
     let mut tx = db.begin().await?;
 
@@ -113,21 +135,22 @@ pub async fn record_case(
 
     sqlx::query(
         "INSERT INTO mod_cases
-             (guild_id, case_number, action, target_id, moderator_id, reason, duration_secs)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (guild_id, case_number, action, target_id, moderator_id, reason, duration_secs, points)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(gid)
     .bind(number)
-    .bind(action.as_str())
-    .bind(snowflake(target.get())?)
-    .bind(snowflake(moderator.get())?)
-    .bind(reason)
+    .bind(case.action.as_str())
+    .bind(snowflake(case.target.get())?)
+    .bind(snowflake(case.moderator.get())?)
+    .bind(case.reason)
     .bind(duration_secs)
+    .bind(case.points)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
-    Ok(Case { number })
+    Ok(number)
 }
 
 #[derive(sqlx::FromRow)]
@@ -138,17 +161,6 @@ pub struct WarningRow {
     pub created_unix: i64,
     /// Uyarı puanı (varsayılan 1); otomatik cezalar puan toplamına bakar.
     pub points: i32,
-}
-
-/// Uyarıya 1 dışında bir puan verir (kayıt `record_case` ile 1 puanla açılır).
-pub async fn set_points(db: &PgPool, guild_id: GuildId, case_number: i32, points: i32) -> anyhow::Result<()> {
-    sqlx::query("UPDATE mod_cases SET points = $3 WHERE guild_id = $1 AND case_number = $2")
-        .bind(snowflake(guild_id.get())?)
-        .bind(case_number)
-        .bind(points)
-        .execute(db)
-        .await?;
-    Ok(())
 }
 
 /// Üyenin aktif uyarıları, en yeniden eskiye.

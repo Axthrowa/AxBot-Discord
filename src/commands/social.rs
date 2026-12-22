@@ -18,7 +18,7 @@ pub async fn afk(ctx: Context<'_>, #[description = "Neden AFK'sın? (isteğe ba�
     };
     let reason = sebep.unwrap_or_default();
     // Sebep başkalarına gösterileceği için sunucunun kelime filtresinden geçer.
-    if ctx.data().automod.has_profanity(&ctx.data().db, &ctx.data().redis, guild_id, &reason).await {
+    if ctx.data().automod.has_profanity(&ctx.data().db, guild_id, &reason).await {
         return reply_private(ctx, "Bu sebep sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     community::set_afk(&ctx.data().redis, guild_id, ctx.author().id, &reason).await;
@@ -36,7 +36,7 @@ pub async fn itiraf(ctx: Context<'_>, #[description = "İtirafın"] #[min_length
     let Some(channel) = settings.confession_channel.filter(|c| *c != 0).map(ChannelId::new) else {
         return reply_private(ctx, "Bu sunucuda itiraf kanalı ayarlanmamış (yöneticiler panelden açabilir).").await;
     };
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &metin).await || data.automod.has_invite(&metin) {
+    if data.automod.has_profanity(&data.db, guild_id, &metin).await || data.automod.has_invite(&metin) {
         return reply_private(ctx, "İtirafın sunucu kurallarına takıldı (yasaklı kelime ya da davet bağlantısı).").await;
     }
     ctx.defer_ephemeral().await?;

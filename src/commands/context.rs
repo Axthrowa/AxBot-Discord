@@ -365,7 +365,8 @@ async fn quick_punish(ctx: AppContext<'_>, user: serenity::User) -> Result<(), E
     }
     let member = match guild_id.member(ctx.serenity_context(), user.id).await {
         Ok(member) => member,
-        Err(_) => return reply_private(pctx, "Bu kullanıcı sunucuda değil.").await,
+        Err(e) if crate::net::missing(&e) => return reply_private(pctx, "Bu kullanıcı sunucuda değil.").await,
+        Err(e) => return reply_private(pctx, super::moderation::discord_error(&e)).await,
     };
     let hours = |h: u64| Duration::from_secs(h * 3600);
     match key.as_str() {

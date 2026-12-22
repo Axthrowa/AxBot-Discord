@@ -149,8 +149,7 @@ pub struct TicketSettings {
     pub support_role_id: Option<RoleId>,
 }
 
-static SETTINGS_CACHE: std::sync::LazyLock<dashmap::DashMap<GuildId, Option<TicketSettings>>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+static SETTINGS_CACHE: std::sync::LazyLock<crate::cache::GuildCache<Option<TicketSettings>>> = std::sync::LazyLock::new(crate::cache::GuildCache::default);
 
 pub async fn save_settings(db: &PgPool, guild_id: GuildId, settings: &TicketSettings) -> anyhow::Result<()> {
     sqlx::query(
@@ -164,27 +163,25 @@ pub async fn save_settings(db: &PgPool, guild_id: GuildId, settings: &TicketSett
     .bind(settings.support_role_id.map(|r| snowflake(r.get())).transpose()?)
     .execute(db)
     .await?;
-    SETTINGS_CACHE.insert(guild_id, Some(settings.clone()));
+    SETTINGS_CACHE.forget(guild_id);
     Ok(())
 }
 
 pub async fn load_settings(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<TicketSettings>> {
-    if let Some(cached) = SETTINGS_CACHE.get(&guild_id) {
-        return Ok(cached.value().clone());
-    }
-    let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT category_id, support_role_id FROM ticket_settings WHERE guild_id = $1",
-    )
-    .bind(snowflake(guild_id.get())?)
-    .fetch_optional(db)
-    .await?;
+    let load = async {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT category_id, support_role_id FROM ticket_settings WHERE guild_id = $1",
+        )
+        .bind(snowflake(guild_id.get())?)
+        .fetch_optional(db)
+        .await?;
 
-    let settings = row.map(|(category, role)| TicketSettings {
-        category_id: to_id(category).map(ChannelId::new),
-        support_role_id: to_id(role).map(RoleId::new),
-    });
-    SETTINGS_CACHE.insert(guild_id, settings.clone());
-    Ok(settings)
+        Ok(row.map(|(category, role)| TicketSettings {
+            category_id: to_id(category).map(ChannelId::new),
+            support_role_id: to_id(role).map(RoleId::new),
+        }))
+    };
+    SETTINGS_CACHE.get_or_load(guild_id, load).await
 }
 
 #[derive(Debug, Clone)]

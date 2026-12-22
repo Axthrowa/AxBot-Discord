@@ -183,6 +183,7 @@ pub async fn delete_guild(db: &PgPool, redis: &ConnectionManager, settings: &cra
     crate::recording::forget_guild(guild).await;
     tx.commit().await?;
     settings.forget_guild(guild);
+    crate::cache::guild_purged();
 
     // Sunucu kimliği 17-20 haneli; başka bir kimliğin parçası olarak geçme ihtimali yok sayılır.
     let mut conn = redis.clone();

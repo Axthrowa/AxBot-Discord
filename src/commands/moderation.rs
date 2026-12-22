@@ -15,8 +15,9 @@ use tracing::debug;
 use crate::data::Context;
 use crate::error::Error;
 use crate::guild_config::Setting;
-use crate::moderation::{self, duration, hierarchy, ModAction};
+use crate::moderation::{self, duration, hierarchy, ModAction, NewCase};
 use crate::modlog::CaseLog;
+use crate::net::twice;
 
 const DEFAULT_REASON: &str = "Sebep belirtilmedi";
 
@@ -68,7 +69,9 @@ pub(super) async fn do_ban(ctx: Context<'_>, user: User, reason: Option<String>,
             }
             true
         }
-        Err(_) => false,
+        Err(e) if crate::net::missing(&e) => false,
+        // Üyelik bilinmeden yasaklanırsa rol sırası denetlenmemiş olur.
+        Err(e) => return reply_private(ctx, discord_error(&e)).await,
     };
     // Buradan sonra birkaç Discord isteği yapılır (DM, işlem, log); 3 sn sınırını aşmamak için erteleriz.
     ctx.defer().await?;
@@ -77,12 +80,12 @@ pub(super) async fn do_ban(ctx: Context<'_>, user: User, reason: Option<String>,
     }
 
     let until = length.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
-    let ban = guild_id.ban_with_reason(ctx.http(), user.id, delete_days, reason.as_deref().unwrap_or(DEFAULT_REASON));
+    let ban = twice(|| guild_id.ban_with_reason(ctx.http(), user.id, delete_days, reason.as_deref().unwrap_or(DEFAULT_REASON)));
     if let Err(e) = ctx.data().scheduler.ban_until(guild_id, user.id, until, ban).await? {
         return reply_private(ctx, discord_error(&e)).await;
     }
 
-    finish(ctx, guild_id, ModAction::Ban, &user, reason, length, 1).await
+    finish(ctx, guild_id, ModAction::Ban, &user, reason, length).await
 }
 
 /// Bir kullanıcının yasağını kaldırır.
@@ -108,19 +111,12 @@ pub async fn unban(
 
     // Buradan sonra birkaç Discord isteği yapılır (DM, işlem, log); 3 sn sınırını aşmamak için erteleriz.
     ctx.defer().await?;
-    let result = ctx
-        .http()
-        .remove_ban(
-            guild_id,
-            user.id,
-            Some(reason.as_deref().unwrap_or(DEFAULT_REASON)),
-        )
-        .await;
+    let result = twice(|| ctx.http().remove_ban(guild_id, user.id, Some(reason.as_deref().unwrap_or(DEFAULT_REASON)))).await;
     if let Err(e) = result {
         return reply_private(ctx, discord_error(&e)).await;
     }
 
-    finish(ctx, guild_id, ModAction::Unban, &user, reason, None, 1).await
+    finish(ctx, guild_id, ModAction::Unban, &user, reason, None).await
 }
 
 /// Bir üyeyi sunucudan atar.
@@ -156,18 +152,12 @@ pub(super) async fn do_kick(ctx: Context<'_>, member: Member, reason: Option<Str
     ctx.defer().await?;
     notify(ctx, &member.user, ModAction::Kick, reason.as_deref(), None).await;
 
-    let result = guild_id
-        .kick_with_reason(
-            ctx.http(),
-            member.user.id,
-            reason.as_deref().unwrap_or(DEFAULT_REASON),
-        )
-        .await;
+    let result = twice(|| guild_id.kick_with_reason(ctx.http(), member.user.id, reason.as_deref().unwrap_or(DEFAULT_REASON))).await;
     if let Err(e) = result {
         return reply_private(ctx, discord_error(&e)).await;
     }
 
-    finish(ctx, guild_id, ModAction::Kick, &member.user, reason, None, 1).await
+    finish(ctx, guild_id, ModAction::Kick, &member.user, reason, None).await
 }
 
 /// Bir üyeyi belirli bir süre susturur (Discord timeout, en fazla 28 gün).
@@ -220,15 +210,12 @@ pub(super) async fn do_timeout(ctx: Context<'_>, member: Member, length: Duratio
     let edit = EditMember::new()
         .disable_communication_until_datetime(until)
         .audit_log_reason(reason.as_deref().unwrap_or(DEFAULT_REASON));
-    if let Err(e) = guild_id
-        .edit_member(ctx.serenity_context(), member.user.id, edit)
-        .await
-    {
+    if let Err(e) = twice(|| guild_id.edit_member(ctx.serenity_context(), member.user.id, edit.clone())).await {
         return reply_private(ctx, discord_error(&e)).await;
     }
 
     notify(ctx, &member.user, ModAction::Timeout, reason.as_deref(), Some(length)).await;
-    finish(ctx, guild_id, ModAction::Timeout, &member.user, reason, Some(length), 1).await
+    finish(ctx, guild_id, ModAction::Timeout, &member.user, reason, Some(length)).await
 }
 
 /// Bir üyenin susturmasını kaldırır.
@@ -264,14 +251,11 @@ pub async fn untimeout(
     let edit = EditMember::new()
         .enable_communication()
         .audit_log_reason(reason.as_deref().unwrap_or(DEFAULT_REASON));
-    if let Err(e) = guild_id
-        .edit_member(ctx.serenity_context(), member.user.id, edit)
-        .await
-    {
+    if let Err(e) = twice(|| guild_id.edit_member(ctx.serenity_context(), member.user.id, edit.clone())).await {
         return reply_private(ctx, discord_error(&e)).await;
     }
 
-    finish(ctx, guild_id, ModAction::Untimeout, &member.user, reason, None, 1).await
+    finish(ctx, guild_id, ModAction::Untimeout, &member.user, reason, None).await
 }
 
 /// Bir üyeyi karantinaya alır: rolleri saklanıp alınır, yalnızca karantina rolü kalır.
@@ -314,7 +298,7 @@ pub(super) async fn do_quarantine(ctx: Context<'_>, member: Member, reason: Opti
         Err(e) => return reply_private(ctx, quarantine_error(&e)).await,
     }
     notify(ctx, &member.user, ModAction::Quarantine, reason.as_deref(), None).await;
-    finish(ctx, guild_id, ModAction::Quarantine, &member.user, reason, None, 1).await
+    finish(ctx, guild_id, ModAction::Quarantine, &member.user, reason, None).await
 }
 
 /// Karantinayı kaldırır ve üyenin eski rollerini geri verir.
@@ -346,7 +330,7 @@ pub async fn karantina_kaldir(
         Ok(false) => return reply_private(ctx, "Bu üye karantinada değil.").await,
         Err(e) => return reply_private(ctx, quarantine_error(&e)).await,
     }
-    finish(ctx, guild_id, ModAction::Unquarantine, &member.user, reason, None, 1).await
+    finish(ctx, guild_id, ModAction::Unquarantine, &member.user, reason, None).await
 }
 
 async fn quarantine_role(ctx: Context<'_>, guild_id: GuildId) -> Result<Option<serenity::RoleId>, Error> {
@@ -412,15 +396,24 @@ pub(super) async fn do_warn(ctx: Context<'_>, guild_id: GuildId, member: Member,
     // Buradan sonra birkaç Discord isteği yapılır (DM, işlem, log); 3 sn sınırını aşmamak için erteleriz.
     ctx.defer().await?;
 
+    // Önce kayıt: kaydedilemeyen uyarı üyeye haber verilmez.
+    let new = NewCase { action: ModAction::Warn, target: member.user.id, moderator: ctx.author().id, reason: Some(&reason), duration: None, points };
+    let case = match moderation::record_case(&ctx.data().db, guild_id, new).await {
+        Ok(case) => case,
+        Err(e) => {
+            tracing::warn!(guild = %guild_id, user = %member.user.id, error = ?e, "Uyarı kaydedilemedi");
+            return reply_private(ctx, "❌ Uyarı kaydedilemedi, üyeye de haber verilmedi; biraz sonra tekrar dene.").await;
+        }
+    };
     notify(ctx, &member.user, ModAction::Warn, Some(&reason), None).await;
-    finish(ctx, guild_id, ModAction::Warn, &member.user, Some(reason), None, points).await?;
-    auto_punish(ctx, guild_id, &member).await
+    announce(ctx, guild_id, ModAction::Warn, &member.user, Some(reason), None, Some(case)).await?;
+    auto_punish(ctx, guild_id, &member, case).await
 }
 
 /// Uyarı sayısı tanımlı bir eşiğe ulaştıysa cezayı bot adına uygular.
-async fn auto_punish(ctx: Context<'_>, guild_id: GuildId, member: &Member) -> Result<(), Error> {
+async fn auto_punish(ctx: Context<'_>, guild_id: GuildId, member: &Member, case: i32) -> Result<(), Error> {
     let data = ctx.data();
-    let Some((rule, count)) = moderation::auto::due_punishment(data, guild_id, &member.user).await? else {
+    let Some((rule, count)) = moderation::auto::due_punishment(&data.db, guild_id, member.user.id, case).await? else {
         return Ok(());
     };
     let reason = moderation::auto::punishment_reason(count);
@@ -591,54 +584,27 @@ pub async fn log_kanali(
 }
 
 /// İşlem başarılıysa: vaka kaydı, log kanalı ve herkese açık onay mesajı.
-async fn finish(
+async fn finish(ctx: Context<'_>, guild_id: GuildId, action: ModAction, target: &User, reason: Option<String>, length: Option<Duration>) -> Result<(), Error> {
+    let new = NewCase { action, target: target.id, moderator: ctx.author().id, reason: reason.as_deref(), duration: length, points: 1 };
+    let case = moderation::record_applied(&ctx.data().db, guild_id, new).await;
+    announce(ctx, guild_id, action, target, reason, length, case).await
+}
+
+/// Kaydedilmiş işlemi log kanalına ve komutun kullanıldığı kanala yazar.
+async fn announce(
     ctx: Context<'_>,
     guild_id: GuildId,
     action: ModAction,
     target: &User,
     reason: Option<String>,
     length: Option<Duration>,
-    points: i32,
+    case_number: Option<i32>,
 ) -> Result<(), Error> {
     let data = ctx.data();
-    let moderator = ctx.author().id;
+    let log = CaseLog { action, case_number, target, moderator: ctx.author().id, reason: reason.as_deref(), duration: length };
+    data.modlog.case(ctx.http(), &data.db, guild_id, log).await;
 
-    let case = moderation::record_case(
-        &data.db,
-        guild_id,
-        action,
-        target.id,
-        moderator,
-        reason.as_deref(),
-        length,
-    )
-    .await?;
-    if points != 1 {
-        moderation::set_points(&data.db, guild_id, case.number, points).await?;
-    }
-
-    data.modlog
-        .case(
-            ctx.http(),
-            &data.db,
-            guild_id,
-            CaseLog {
-                action,
-                case_number: case.number,
-                target,
-                moderator,
-                reason: reason.as_deref(),
-                duration: length,
-            },
-        )
-        .await;
-
-    let mut text = format!(
-        "✅ **{}** {} | Vaka #{}",
-        target.tag(),
-        action.past_tense(),
-        case.number
-    );
+    let mut text = format!("✅ **{}** {} | {}", target.tag(), action.past_tense(), moderation::case_label(case_number));
     if let Some(d) = length {
         text.push_str(&format!(" | {}", duration::format(d)));
     }
@@ -748,6 +714,8 @@ pub(super) fn discord_error(e: &serenity::Error) -> String {
         "Discord izin vermedi: yetkim ya da rol sıralamam yetersiz".to_owned()
     } else if text.contains("Unknown Ban") {
         "bu kullanıcı yasaklı değil".to_owned()
+    } else if matches!(e, serenity::Error::Http(_)) && !crate::net::refused(e) {
+        crate::net::OFFLINE.to_owned()
     } else {
         format!("Discord hatası: {text}")
     }

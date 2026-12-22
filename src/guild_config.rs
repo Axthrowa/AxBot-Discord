@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use poise::serenity_prelude::{ChannelId, GuildId, RoleId};
 use sqlx::PgPool;
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 
 #[derive(Debug, Clone, Default)]
@@ -91,36 +91,32 @@ pub enum Setting {
 /// Klonlanabilir: bot ve web paneli aynı önbelleği paylaşır (panelden yapılan ayar bota anında yansır).
 #[derive(Default, Clone)]
 pub struct GuildConfigs {
-    cache: Arc<DashMap<GuildId, Arc<GuildConfig>>>,
+    cache: Arc<GuildCache<Arc<GuildConfig>>>,
 }
 
 impl GuildConfigs {
     pub async fn get(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<GuildConfig>> {
-        if let Some(cfg) = self.cache.get(&guild_id) {
-            return Ok(Arc::clone(cfg.value()));
-        }
-
-        let row: Option<Row> = sqlx::query_as(
-            "SELECT event_log_channel_id, welcome_channel_id, welcome_message, goodbye_channel_id,
-                    goodbye_message, autorole_id, min_account_age_days, raid_join_threshold,
-                    starboard_channel_id, starboard_threshold, suggestion_channel_id,
-                    birthday_channel_id, birthday_role_id, tempvoice_hub_id,
-                    verify_role_id, verify_math, appeal_channel_id, animal_channel_id, appeal_invite,
-                    appeal_guild_id
-             FROM guild_settings WHERE guild_id = $1",
-        )
-        .bind(snowflake(guild_id.get())?)
-        .fetch_optional(db)
-        .await?;
-
-        let cfg = Arc::new(row.map(GuildConfig::from).unwrap_or_default());
-        self.cache.insert(guild_id, Arc::clone(&cfg));
-        Ok(cfg)
+        let load = async {
+            let row: Option<Row> = sqlx::query_as(
+                "SELECT event_log_channel_id, welcome_channel_id, welcome_message, goodbye_channel_id,
+                        goodbye_message, autorole_id, min_account_age_days, raid_join_threshold,
+                        starboard_channel_id, starboard_threshold, suggestion_channel_id,
+                        birthday_channel_id, birthday_role_id, tempvoice_hub_id,
+                        verify_role_id, verify_math, appeal_channel_id, animal_channel_id, appeal_invite,
+                        appeal_guild_id
+                 FROM guild_settings WHERE guild_id = $1",
+            )
+            .bind(snowflake(guild_id.get())?)
+            .fetch_optional(db)
+            .await?;
+            Ok(Arc::new(row.map(GuildConfig::from).unwrap_or_default()))
+        };
+        self.cache.get_or_load(guild_id, load).await
     }
 
     /// Satır doğrudan değiştirildiğinde bellekteki kopyayı düşürür.
     pub fn forget(&self, guild_id: GuildId) {
-        self.cache.remove(&guild_id);
+        self.cache.forget(guild_id);
     }
 
     pub async fn set(&self, db: &PgPool, guild_id: GuildId, setting: Setting) -> anyhow::Result<()> {
@@ -284,7 +280,7 @@ impl GuildConfigs {
             }
         }
 
-        self.cache.remove(&guild_id);
+        self.cache.forget(guild_id);
         Ok(())
     }
 }

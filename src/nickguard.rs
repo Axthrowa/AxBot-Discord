@@ -52,7 +52,7 @@ pub async fn check(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user
         return;
     }
     let display = nick.or(user.global_name.as_deref()).unwrap_or(&user.name).to_owned();
-    let profane = settings.nick_filter && data.automod.has_profanity(&data.db, &data.redis, guild_id, &display).await;
+    let profane = settings.nick_filter && data.automod.has_profanity(&data.db, guild_id, &display).await;
     let Some(new_name) = decide(&display, &settings, profane) else {
         return;
     };

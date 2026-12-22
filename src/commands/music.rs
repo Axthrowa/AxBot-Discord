@@ -1043,7 +1043,7 @@ async fn m_soyle(ctx: Context<'_>, #[description = "Okunacak metin (en fazla 200
     };
     let data = ctx.data();
     // Sesli okunacağı için sunucunun kelime filtresinden geçer.
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &metin).await {
+    if data.automod.has_profanity(&data.db, guild_id, &metin).await {
         return private(ctx, "Bu metin sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     let name = ctx.author().global_name.clone().unwrap_or_else(|| ctx.author().name.clone());

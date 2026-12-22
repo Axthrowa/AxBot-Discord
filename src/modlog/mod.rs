@@ -14,11 +14,13 @@ use poise::serenity_prelude::{
 use sqlx::PgPool;
 use tracing::warn;
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
-use crate::moderation::{duration, ModAction};
+use crate::net::twice;
+use crate::moderation::{case_label, duration, ModAction};
 
 pub struct ModLog {
-    channels: DashMap<GuildId, Option<ChannelId>>,
+    channels: GuildCache<Option<ChannelId>>,
     /// Kanal forum mu (forumda her kayıt ayrı gönderi açar). Kanal türü değişmediği için bir kez sorulur.
     forums: DashMap<ChannelId, bool>,
     /// Hangi moderatör olaylarının yazılacağı (denetim kaydı ayarları).
@@ -28,7 +30,8 @@ pub struct ModLog {
 /// Log embed'inde gösterilecek vaka bilgisi.
 pub struct CaseLog<'a> {
     pub action: ModAction,
-    pub case_number: i32,
+    /// `None`: işlem uygulandı ama vaka kaydedilemedi.
+    pub case_number: Option<i32>,
     pub target: &'a User,
     pub moderator: UserId,
     pub reason: Option<&'a str>,
@@ -47,32 +50,28 @@ pub struct AutoModLog<'a> {
 
 impl ModLog {
     pub fn new(settings: crate::settings::PluginSettings) -> Self {
-        Self { channels: DashMap::new(), forums: DashMap::new(), settings }
+        Self { channels: GuildCache::default(), forums: DashMap::new(), settings }
     }
 
     pub async fn channel(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<ChannelId>> {
-        if let Some(entry) = self.channels.get(&guild_id) {
-            return Ok(*entry.value());
-        }
-
-        let id: Option<i64> =
-            sqlx::query_scalar("SELECT log_channel_id FROM guild_settings WHERE guild_id = $1")
-                .bind(snowflake(guild_id.get())?)
-                .fetch_optional(db)
-                .await?
-                .flatten();
-        let channel = id
-            .and_then(|id| u64::try_from(id).ok())
-            .filter(|id| *id != 0)
-            .map(ChannelId::new);
-
-        self.channels.insert(guild_id, channel);
-        Ok(channel)
+        let load = async {
+            let id: Option<i64> =
+                sqlx::query_scalar("SELECT log_channel_id FROM guild_settings WHERE guild_id = $1")
+                    .bind(snowflake(guild_id.get())?)
+                    .fetch_optional(db)
+                    .await?
+                    .flatten();
+            Ok(id
+                .and_then(|id| u64::try_from(id).ok())
+                .filter(|id| *id != 0)
+                .map(ChannelId::new))
+        };
+        self.channels.get_or_load(guild_id, load).await
     }
 
     /// Kanal veritabanında doğrudan değiştirildiğinde bellekteki kopyayı düşürür.
     pub fn forget(&self, guild_id: GuildId) {
-        self.channels.remove(&guild_id);
+        self.channels.forget(guild_id);
     }
 
     pub async fn set_channel(
@@ -92,7 +91,7 @@ impl ModLog {
         .execute(db)
         .await?;
 
-        self.channels.insert(guild_id, channel);
+        self.channels.forget(guild_id);
         Ok(())
     }
 
@@ -117,7 +116,7 @@ impl ModLog {
             return;
         }
         let mut embed = CreateEmbed::new()
-            .title(format!("{} | Vaka #{}", log.action.title(), log.case_number))
+            .title(format!("{} | {}", log.action.title(), case_label(log.case_number)))
             .colour(log.action.colour())
             .field("Üye", user_line(log.target), true)
             .field("Yetkili", log.moderator.mention().to_string(), true);
@@ -129,7 +128,7 @@ impl ModLog {
             .footer(CreateEmbedFooter::new(format!("Kullanıcı ID: {}", log.target.id)))
             .timestamp(serenity::Timestamp::now());
 
-        let title = format!("Vaka #{} | {} | {}", log.case_number, log.action.title(), log.target.tag());
+        let title = format!("{} | {} | {}", case_label(log.case_number), log.action.title(), log.target.tag());
         self.send(http, db, guild_id, &title, CreateMessage::new().embed(embed)).await;
     }
 
@@ -193,7 +192,7 @@ impl ModLog {
         if let Some(known) = self.forums.get(&channel) {
             return *known;
         }
-        let Ok(serenity::Channel::Guild(c)) = http.get_channel(channel).await else {
+        let Ok(serenity::Channel::Guild(c)) = twice(|| http.get_channel(channel)).await else {
             return false;
         };
         let forum = c.kind == ChannelType::Forum;
@@ -201,7 +200,8 @@ impl ModLog {
         forum
     }
 
-    /// Log gönderilemezse moderasyon işlemi başarısız sayılmaz; sadece loglanır.
+    /// Log gönderilemezse moderasyon işlemi başarısız sayılmaz; sadece loglanır. Geçici hatada bir kez daha denenir:
+    /// kaydın iki kez düşmesi, hiç düşmemesinden iyidir.
     /// Kanal forumsa kayıt `title` adlı yeni bir gönderi olarak açılır.
     async fn send(&self, http: &Http, db: &PgPool, guild_id: GuildId, title: &str, message: CreateMessage) {
         let channel = match self.channel(db, guild_id).await {
@@ -215,9 +215,9 @@ impl ModLog {
 
         let sent = if self.is_forum(http, channel).await {
             let name: String = title.chars().take(100).collect();
-            channel.create_forum_post(http, CreateForumPost::new(name, message)).await.map(|_| ())
+            twice(|| channel.create_forum_post(http, CreateForumPost::new(name.clone(), message.clone()))).await.map(|_| ())
         } else {
-            channel.send_message(http, message).await.map(|_| ())
+            twice(|| channel.send_message(http, message.clone())).await.map(|_| ())
         };
         if let Err(e) = sent {
             warn!(

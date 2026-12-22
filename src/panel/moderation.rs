@@ -462,7 +462,7 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     config::save_settings(&state.db, guild_id, &auto).await.map_err(failed)?;
     sync_words(state, guild_id, WordList::Blocked, &legacy.custom_words, &blocked).await.map_err(failed)?;
     sync_words(state, guild_id, WordList::Allowed, &legacy.allowed_words, &allowed).await.map_err(failed)?;
-    state.automod.refresh(&state.db, &state.redis, guild_id).await.map_err(failed)?;
+    state.automod.refresh(guild_id);
     let phishing_on = settings.actions.get(Rule::Phishing) != RuleAction::Off;
     // Olay kayıtları kendi sayfasından, kara listedeki resimler komutla da değişir: ikisi güncel hâlinden alınır.
     let images_removed = input.all("image_del");
