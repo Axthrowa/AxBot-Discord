@@ -98,8 +98,12 @@ async fn send(ctx: &serenity::Context, channel: ChannelId, embed: CreateEmbed) {
     }
     let http = Arc::clone(&ctx.http);
     tokio::spawn(async move {
-        let embed = embed.timestamp(serenity::Timestamp::now());
-        if let Err(e) = channel.send_message(&http, CreateMessage::new().embed(embed)).await {
+        // Kayıt başka yerde tutulmaz; ağ hatasında bir kez daha denenir. Aynı `nonce` ile ikinci istek kaydı iki kez yazmaz.
+        let message = CreateMessage::new()
+            .embed(embed.timestamp(serenity::Timestamp::now()))
+            .nonce(serenity::Nonce::String(crate::rand_util::random_u64().to_string()))
+            .enforce_nonce(true);
+        if let Err(e) = crate::net::twice(|| channel.send_message(&http, message.clone())).await {
             let err_str = e.to_string();
             if err_str.contains("50001")
                 || err_str.contains("Missing Access")

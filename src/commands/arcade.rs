@@ -6,25 +6,18 @@ use std::time::Duration;
 use poise::futures_util::StreamExt;
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind, CreateActionRow, CreateButton,
-    CreateInteractionResponse, CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, Mentionable,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, Mentionable,
     MessageCollector, UserId,
 };
 use poise::CreateReply;
 
-use super::fun::{game_embed, lock_channel, opponent, reject, reward};
+use super::fun::{finish, game_embed, lock_channel, opponent, reject, reward, update};
 use super::moderation::reply_private;
 use crate::data::Context;
 use crate::error::Error;
 use crate::games::arcade::{self, Dir, Flip, Memory, Minefield, Sweep};
 
 const IDLE: Duration = Duration::from_secs(120);
-
-async fn update(ctx: Context<'_>, press: &ComponentInteraction, embed: serenity::CreateEmbed, rows: Vec<CreateActionRow>) -> Result<(), Error> {
-    press
-        .create_response(ctx, CreateInteractionResponse::UpdateMessage(CreateInteractionResponseMessage::new().embed(embed).components(rows)))
-        .await?;
-    Ok(())
-}
 
 /// Mesajdaki düğmelere basılmasını bekler (süre dolunca `None`).
 async fn next_press(ctx: Context<'_>, message: serenity::MessageId, wait: Duration) -> Option<ComponentInteraction> {
@@ -70,11 +63,10 @@ pub async fn mayin(ctx: Context<'_>) -> Result<(), Error> {
     let message = reply.message().await?.id;
     loop {
         let Some(press) = next_press(ctx, message, IDLE).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(rows(&field, true))).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(rows(&field, true))).await;
         };
         if press.user.id != ctx.author().id {
-            reject(ctx, &press, "Bu oyun senin değil; kendi oyununu `/oyun mayın-tarlası` ile başlat.").await?;
+            reject(ctx, &press, "Bu oyun senin değil; kendi oyununu `/oyun mayın-tarlası` ile başlat.").await;
             continue;
         }
         let Some(cell) = index_of(&press) else { continue };
@@ -83,7 +75,7 @@ pub async fn mayin(ctx: Context<'_>) -> Result<(), Error> {
             Sweep::Won => (format!("🏆 Bütün mayınları atlattın!{}", reward(ctx, ctx.author().id, 40).await), true),
             _ => (start.clone(), false),
         };
-        update(ctx, &press, game_embed(title, text), rows(&field, done)).await?;
+        update(ctx, &press, game_embed(title, text), rows(&field, done)).await;
         if done {
             return Ok(());
         }
@@ -200,21 +192,20 @@ pub async fn tkm(
     let mut last = None;
     while a.is_none() || b.is_none() {
         let Some(press) = next_press(ctx, message, IDLE).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(buttons(true))).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(buttons(true))).await;
         };
         let Some(pick) = index_of(&press).and_then(|i| u8::try_from(i).ok()).filter(|i| *i < 3) else { continue };
         let slot = if press.user.id == p1 { &mut a } else if Some(press.user.id) == p2 { &mut b } else {
-            reject(ctx, &press, "Bu oyunda değilsin.").await?;
+            reject(ctx, &press, "Bu oyunda değilsin.").await;
             continue;
         };
         if slot.is_some() {
-            reject(ctx, &press, "Seçimini zaten yaptın.").await?;
+            reject(ctx, &press, "Seçimini zaten yaptın.").await;
             continue;
         }
         *slot = Some(pick);
         if a.is_none() || b.is_none() {
-            press.create_response(ctx, CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content("✅ Seçimin alındı, rakibini bekliyoruz.").ephemeral(true))).await?;
+            reject(ctx, &press, "✅ Seçimin alındı, rakibini bekliyoruz.").await;
         } else {
             last = Some(press);
         }
@@ -232,8 +223,9 @@ pub async fn tkm(
     let text = format!("{}: {}\n{vs}: {}\n\n{result}", p1.mention(), show(x), show(y));
     match last {
         Some(press) => update(ctx, &press, game_embed(title, text), buttons(true)).await,
-        None => reply.edit(ctx, CreateReply::default().embed(game_embed(title, text)).components(buttons(true))).await.map_err(Into::into),
+        None => finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, text)).components(buttons(true))).await?,
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Sayı tahmini
@@ -307,11 +299,10 @@ pub async fn hafiza(ctx: Context<'_>) -> Result<(), Error> {
     let message = reply.message().await?.id;
     loop {
         let Some(press) = next_press(ctx, message, IDLE).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(rows(&game, true))).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, "⏰ Süre doldu.")).components(rows(&game, true))).await;
         };
         if press.user.id != ctx.author().id {
-            reject(ctx, &press, "Bu oyun senin değil.").await?;
+            reject(ctx, &press, "Bu oyun senin değil.").await;
             continue;
         }
         let Some(cell) = index_of(&press) else { continue };
@@ -323,7 +314,7 @@ pub async fn hafiza(ctx: Context<'_>) -> Result<(), Error> {
             }
             _ => (line(&game), false),
         };
-        update(ctx, &press, game_embed(title, text), rows(&game, done)).await?;
+        update(ctx, &press, game_embed(title, text), rows(&game, done)).await;
         if done {
             return Ok(());
         }
@@ -365,7 +356,7 @@ pub async fn oyun_2048(ctx: Context<'_>) -> Result<(), Error> {
     let end = loop {
         let Some(press) = next_press(ctx, message, IDLE).await else { break (None, "⏰ Süre doldu.") };
         if press.user.id != ctx.author().id {
-            reject(ctx, &press, "Bu oyun senin değil.").await?;
+            reject(ctx, &press, "Bu oyun senin değil.").await;
             continue;
         }
         let dir = match press.data.custom_id.rsplit(':').next() {
@@ -386,7 +377,7 @@ pub async fn oyun_2048(ctx: Context<'_>) -> Result<(), Error> {
         if !arcade::can_move(&board) {
             break (Some(press), "🧱 Hamle kalmadı.");
         }
-        update(ctx, &press, game_embed(title, text(&board, score, "")), rows(false)).await?;
+        update(ctx, &press, game_embed(title, text(&board, score, "")), rows(false)).await;
     };
     let (press, why) = end;
     let prize = i64::from(score / 40).min(100);
@@ -394,8 +385,9 @@ pub async fn oyun_2048(ctx: Context<'_>) -> Result<(), Error> {
     let embed = game_embed(title, text(&board, score, &format!("{why}{bonus}")));
     match press {
         Some(p) => update(ctx, &p, embed, rows(true)).await,
-        None => reply.edit(ctx, CreateReply::default().embed(embed).components(rows(true))).await.map_err(Into::into),
+        None => finish(ctx, &reply, message, CreateReply::default().embed(embed).components(rows(true))).await?,
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Othello
@@ -436,17 +428,16 @@ pub async fn othello(ctx: Context<'_>) -> Result<(), Error> {
     let message = reply.message().await?.id;
     loop {
         let Some(press) = next_press(ctx, message, Duration::from_secs(180)).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(title, othello_text(&board, "⏰ Süre doldu."))).components(Vec::new())).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, othello_text(&board, "⏰ Süre doldu."))).components(Vec::new())).await;
         };
         if press.user.id != ctx.author().id {
-            reject(ctx, &press, "Bu oyun senin değil.").await?;
+            reject(ctx, &press, "Bu oyun senin değil.").await;
             continue;
         }
         let ComponentInteractionDataKind::StringSelect { values } = &press.data.kind else { continue };
         let Some((r, c)) = values.first().and_then(|v| v.split_once('-')).and_then(|(r, c)| Some((r.parse::<usize>().ok()?, c.parse::<usize>().ok()?))) else { continue };
         if r >= 8 || c >= 8 || !arcade::play(&mut board, r, c, 1) {
-            reject(ctx, &press, "Bu hamle geçersiz.").await?;
+            reject(ctx, &press, "Bu hamle geçersiz.").await;
             continue;
         }
         // Bot oynar; oyuncunun hamlesi yoksa bot hamle yapabildiği sürece devam eder.
@@ -471,10 +462,10 @@ pub async fn othello(ctx: Context<'_>) -> Result<(), Error> {
                 std::cmp::Ordering::Less => "🤖 Ben kazandım!".to_owned(),
                 std::cmp::Ordering::Equal => "🤝 Berabere!".to_owned(),
             };
-            update(ctx, &press, game_embed(title, othello_text(&board, &format!("{note}\n{result}"))), Vec::new()).await?;
+            update(ctx, &press, game_embed(title, othello_text(&board, &format!("{note}\n{result}"))), Vec::new()).await;
             return Ok(());
         }
-        update(ctx, &press, game_embed(title, othello_text(&board, &format!("{note}\nSıra sende (⚫)."))), menu(&board, false)).await?;
+        update(ctx, &press, game_embed(title, othello_text(&board, &format!("{note}\nSıra sende (⚫)."))), menu(&board, false)).await;
     }
 }
 
@@ -496,13 +487,14 @@ async fn gather<'a>(ctx: Context<'a>, title: &str, about: &str, secs: u64, max: 
         }
         let Some(press) = next_press(ctx, message, left).await else { break };
         if players.contains(&press.user.id) {
-            reject(ctx, &press, "Zaten katıldın.").await?;
+            reject(ctx, &press, "Zaten katıldın.").await;
             continue;
         }
         players.push(press.user.id);
-        update(ctx, &press, game_embed(title, body(&players)), join(false)).await?;
+        update(ctx, &press, game_embed(title, body(&players)), join(false)).await;
     }
-    reply.edit(ctx, CreateReply::default().embed(game_embed(title, body(&players))).components(join(true))).await?;
+    // Ekran yenilenemese de toplanan oyuncularla oyun başlar.
+    let _ = reply.edit(ctx, CreateReply::default().embed(game_embed(title, body(&players))).components(join(true))).await;
     Ok((reply, players))
 }
 
@@ -529,7 +521,7 @@ pub async fn rulet(ctx: Context<'_>) -> Result<(), Error> {
             return Ok(());
         }
         log.push(format!("😮‍💨 {} — *klik*", who.mention()));
-        reply.edit(ctx, CreateReply::default().embed(game_embed(title, log.join("\n")))).await?;
+        let _ = reply.edit(ctx, CreateReply::default().embed(game_embed(title, log.join("\n")))).await;
     }
     Ok(())
 }
@@ -551,7 +543,8 @@ pub async fn rumble(ctx: Context<'_>) -> Result<(), Error> {
         let shown: Vec<&String> = log.iter().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect();
         let body = format!("{}\n\nKalan: **{}**", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"), alive.len());
         tokio::time::sleep(Duration::from_millis(1800)).await;
-        reply.edit(ctx, CreateReply::default().embed(game_embed(title, body))).await?;
+        // Bir tur gösterilemese de kazanan belirlenir ve ödülünü alır.
+        let _ = reply.edit(ctx, CreateReply::default().embed(game_embed(title, body))).await;
     }
     let Some(winner) = alive.first().copied() else { return Ok(()) };
     let bonus = reward(ctx, winner, 80).await;
@@ -659,20 +652,19 @@ pub async fn macera(ctx: Context<'_>) -> Result<(), Error> {
     let message = reply.message().await?.id;
     loop {
         let Some(press) = next_press(ctx, message, Duration::from_secs(300)).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(arcade::STORY_TITLE, format!("{}\n\n⏰ Macera yarım kaldı.", scene.text))).components(Vec::new())).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(arcade::STORY_TITLE, format!("{}\n\n⏰ Macera yarım kaldı.", scene.text))).components(Vec::new())).await;
         };
         if press.user.id != ctx.author().id {
-            reject(ctx, &press, "Bu macera senin değil; kendininkini `/oyun macera` ile başlat.").await?;
+            reject(ctx, &press, "Bu macera senin değil; kendininkini `/oyun macera` ile başlat.").await;
             continue;
         }
         let Some(next) = press.data.custom_id.rsplit(':').next().and_then(arcade::scene) else { continue };
         scene = next;
         if scene.choices.is_empty() {
             let end = if scene.reward > 0 { format!("\n\n🏁 **Mutlu son!**{}", reward(ctx, ctx.author().id, scene.reward).await) } else { "\n\n🏁 **Son.** Başka bir yol denemek için `/oyun macera`.".to_owned() };
-            update(ctx, &press, game_embed(arcade::STORY_TITLE, format!("{}{end}", scene.text)), Vec::new()).await?;
+            update(ctx, &press, game_embed(arcade::STORY_TITLE, format!("{}{end}", scene.text)), Vec::new()).await;
             return Ok(());
         }
-        update(ctx, &press, game_embed(arcade::STORY_TITLE, scene.text), rows(scene)).await?;
+        update(ctx, &press, game_embed(arcade::STORY_TITLE, scene.text), rows(scene)).await;
     }
 }

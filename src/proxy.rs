@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
 use poise::serenity_prelude::{
-    self as serenity, ChannelId, CreateAllowedMentions, CreateWebhook, ExecuteWebhook, GuildId, Message, UserId, Webhook,
+    self as serenity, ChannelId, CreateAllowedMentions, CreateAttachment, CreateWebhook, ExecuteWebhook, GuildId, Message, UserId, Webhook,
 };
 use sqlx::PgPool;
 use tracing::{debug, warn};
@@ -20,6 +20,8 @@ use crate::db::snowflake;
 pub const MAX_CHARACTERS: usize = 10;
 pub const MODULE: &str = "rol-yapma";
 const WEBHOOK_NAME: &str = "AxBot RP";
+/// Discord'un botlara tanıdığı yükleme sınırının (10 MB) altında.
+const MAX_FILES_BYTES: u32 = 9 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Character {
@@ -165,6 +167,17 @@ async fn webhook(http: &serenity::Http, channel: ChannelId, bot: UserId) -> anyh
     Ok(hook)
 }
 
+/// Mesajın dosyalarını yeniden yüklemek için indirir: asıl mesaj silinince Discord dosyaların bağlantılarını da kapatır.
+async fn copy_files(client: &reqwest::Client, files: &[&serenity::Attachment]) -> anyhow::Result<Vec<CreateAttachment>> {
+    anyhow::ensure!(files.iter().fold(0_u32, |sum, f| sum.saturating_add(f.size)) <= MAX_FILES_BYTES, "dosyalar çok büyük");
+    let mut copies = Vec::with_capacity(files.len());
+    for file in files {
+        let bytes = client.get(&file.url).timeout(std::time::Duration::from_secs(30)).send().await?.error_for_status()?.bytes().await?;
+        copies.push(CreateAttachment::bytes(bytes.to_vec(), file.filename.clone()));
+    }
+    Ok(copies)
+}
+
 /// Mesaj bir karakter öneki ile başlıyorsa karakter adıyla yeniden gönderir; gönderildiyse `true`.
 pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) -> bool {
     if !msg.content.contains(':') {
@@ -189,15 +202,20 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
             return false;
         }
     };
-    let mut content = replace_dice(text);
     // İşaretli medya karakter adına yeniden paylaşılmaz.
-    for file in msg.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags)) {
-        content.push('\n');
-        content.push_str(&file.url);
-    }
-    let content: String = content.chars().take(2000).collect();
+    let files: Vec<_> = msg.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags)).collect();
+    let files = match copy_files(&data.http_client, &files).await {
+        Ok(files) => files,
+        Err(e) => {
+            // Dosyası taşınamayan mesaj silinmez; olduğu gibi kalır.
+            debug!(channel = %parent, error = %e, "RP mesajının dosyaları kopyalanamadı");
+            return false;
+        }
+    };
+    let content: String = replace_dice(text).chars().take(2000).collect();
     let mut builder = ExecuteWebhook::new()
         .content(content)
+        .add_files(files)
         .username(character.name.chars().take(80).collect::<String>())
         // Rol / @everyone etiketi webhook üzerinden kimseyi bildirmez; üye etiketleri bildirir.
         .allowed_mentions(CreateAllowedMentions::new().all_users(true));
@@ -213,7 +231,7 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
         warn!(channel = %parent, error = %e, "RP mesajı gönderilemedi");
         return false;
     }
-    if let Err(e) = msg.delete(&ctx.http).await {
+    if let Err(e) = crate::net::twice(|| msg.delete(&ctx.http)).await {
         debug!(error = %e, "RP: asıl mesaj silinemedi (Mesajları Yönet izni?)");
     }
     true

@@ -60,13 +60,31 @@ pub(super) async fn lock_channel(ctx: Context<'_>) -> Result<Option<ChannelLock<
     Ok(Some(ChannelLock { ctx }))
 }
 
-pub(super) async fn reject(ctx: Context<'_>, press: &ComponentInteraction, text: &str) -> Result<(), Error> {
-    press
-        .create_response(
-            ctx,
-            CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true)),
-        )
-        .await?;
+/// Düğmeye basana yalnız onun göreceği cevabı verir. Cevap gidemezse oyun bozulmaz: bir üyenin tıklaması herkesin oyununu
+/// (ve ödülünü) bitirmemeli.
+pub(super) async fn reject(ctx: Context<'_>, press: &ComponentInteraction, text: &str) {
+    let reply = CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true));
+    if let Err(e) = press.create_response(ctx, reply).await {
+        tracing::debug!(error = %e, "Düğme cevabı gönderilemedi");
+    }
+}
+
+/// Oyun ekranını düğme cevabı olarak yeniler. Cevap gidemezse mesaj kanal üzerinden düzenlenir; oyun her durumda sürer.
+pub(super) async fn update(ctx: Context<'_>, press: &ComponentInteraction, embed: CreateEmbed, rows: Vec<CreateActionRow>) {
+    let reply = CreateInteractionResponseMessage::new().embed(embed.clone()).components(rows.clone());
+    let Err(e) = press.create_response(ctx, CreateInteractionResponse::UpdateMessage(reply)).await else { return };
+    let edit = serenity::EditMessage::new().embed(embed).components(rows);
+    if let Err(second) = press.channel_id.edit_message(ctx, press.message.id, edit).await {
+        tracing::warn!(error = %e, %second, "Oyun ekranı yenilenemedi");
+    }
+}
+
+/// Komutun gönderdiği mesajı son hâline getirir. Discord, komut cevabını 15 dakika sonra bu yolla düzenletmez;
+/// uzun süren oyun ve anketlerde mesaj kanal üzerinden düzenlenir.
+pub(super) async fn finish(ctx: Context<'_>, reply: &poise::ReplyHandle<'_>, message: serenity::MessageId, edit: CreateReply) -> Result<(), Error> {
+    if reply.edit(ctx, edit.clone()).await.is_err() {
+        ctx.channel_id().edit_message(ctx, message, edit.to_prefix_edit(serenity::EditMessage::new())).await?;
+    }
     Ok(())
 }
 
@@ -209,14 +227,14 @@ async fn xox(
         };
         if Some(press.user.id) != players.of(turn) {
             let text = if press.user.id == players.p1 || Some(press.user.id) == players.p2 { "Sıra sende değil." } else { "Bu oyunda değilsin." };
-            reject(ctx, &press, text).await?;
+            reject(ctx, &press, text).await;
             continue;
         }
         let Some(cell) = press.data.custom_id.rsplit(':').next().and_then(|s| s.parse::<usize>().ok()).filter(|i| *i < 9) else {
             continue;
         };
         if board[cell] != EMPTY {
-            reject(ctx, &press, "Bu kare dolu.").await?;
+            reject(ctx, &press, "Bu kare dolu.").await;
             continue;
         }
         board[cell] = turn;
@@ -240,22 +258,12 @@ async fn xox(
             }
             None => (status(turn), false),
         };
-        press
-            .create_response(
-                ctx,
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new().embed(game_embed("❌⭕ XOX", &text)).components(render(&board, done)),
-                ),
-            )
-            .await?;
+        update(ctx, &press, game_embed("❌⭕ XOX", &text), render(&board, done)).await;
         if done {
             return Ok(());
         }
     };
-    reply
-        .edit(ctx, CreateReply::default().embed(game_embed("❌⭕ XOX", result)).components(render(&board, true)))
-        .await?;
-    Ok(())
+    finish(ctx, &reply, message, CreateReply::default().embed(game_embed("❌⭕ XOX", result)).components(render(&board, true))).await
 }
 
 pub(super) fn game_embed(title: &str, description: impl Into<String>) -> CreateEmbed {
@@ -324,14 +332,14 @@ async fn dort_bagla(
         };
         if Some(press.user.id) != players.of(turn) {
             let text = if press.user.id == players.p1 || Some(press.user.id) == players.p2 { "Sıra sende değil." } else { "Bu oyunda değilsin." };
-            reject(ctx, &press, text).await?;
+            reject(ctx, &press, text).await;
             continue;
         }
         let Some(col) = press.data.custom_id.rsplit(':').next().and_then(|s| s.parse::<usize>().ok()) else {
             continue;
         };
         if boards::drop_piece(&mut grid, col, turn).is_none() {
-            reject(ctx, &press, "Bu sütun dolu.").await?;
+            reject(ctx, &press, "Bu sütun dolu.").await;
             continue;
         }
         turn = boards::other(turn);
@@ -352,24 +360,12 @@ async fn dort_bagla(
             (None, true) => ("🤝 Berabere!".to_owned(), true),
             (None, false) => (format!("Sıra: {}", players.name(turn)), false),
         };
-        press
-            .create_response(
-                ctx,
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new()
-                        .embed(game_embed("🔴🟡 Dört Bağla", text(&grid, &line)))
-                        .components(buttons(&grid, done)),
-                ),
-            )
-            .await?;
+        update(ctx, &press, game_embed("🔴🟡 Dört Bağla", text(&grid, &line)), buttons(&grid, done)).await;
         if done {
             return Ok(());
         }
     };
-    reply
-        .edit(ctx, CreateReply::default().embed(game_embed("🔴🟡 Dört Bağla", text(&grid, &timeout_line))).components(buttons(&grid, true)))
-        .await?;
-    Ok(())
+    finish(ctx, &reply, message, CreateReply::default().embed(game_embed("🔴🟡 Dört Bağla", text(&grid, &timeout_line))).components(buttons(&grid, true))).await
 }
 
 /// Adam asmaca: kanaldaki herkes harf veya kelime yazarak tahmin eder.
@@ -569,6 +565,7 @@ async fn muzik_yarismasi(
     .await?;
 
     let http = std::sync::Arc::clone(&ctx.serenity_context().http);
+    // Duyurulardan biri gidemezse yarışma sürer; yoksa müzik açık kalır, puanlar da yanardı.
     let mut scores: HashMap<UserId, u32> = HashMap::new();
     let mut played = 0;
     for index in order {
@@ -582,11 +579,11 @@ async fn muzik_yarismasi(
         };
         if let Err(e) = data.music.enqueue(std::sync::Arc::clone(&http), guild_id, voice, ctx.channel_id(), input, info).await {
             tracing::warn!(guild = %guild_id, error = ?e, "Müzik yarışması: şarkı çalınamadı");
-            ctx.channel_id().say(&http, "⚠️ Ses kanalına bağlanamadım; yarışma bitti.").await?;
+            let _ = ctx.channel_id().say(&http, "⚠️ Ses kanalına bağlanamadım; yarışma bitti.").await;
             break;
         }
         played += 1;
-        ctx.channel_id().say(&http, format!("🎵 **{played}. şarkı çalıyor…** Adını ya da sanatçısını yaz!")).await?;
+        let _ = ctx.channel_id().say(&http, format!("🎵 **{played}. şarkı çalıyor…** Adını ya da sanatçısını yaz!")).await;
 
         let deadline = Instant::now() + QUIZ_ROUND;
         let mut winner = None;
@@ -615,7 +612,7 @@ async fn muzik_yarismasi(
             }
             None => format!("⌛ Bilen çıkmadı: **{artist} — {title}**"),
         };
-        ctx.channel_id().send_message(&http, serenity::CreateMessage::new().content(text).allowed_mentions(serenity::CreateAllowedMentions::new())).await?;
+        let _ = ctx.channel_id().send_message(&http, serenity::CreateMessage::new().content(text).allowed_mentions(serenity::CreateAllowedMentions::new())).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     data.music.stop_and_leave(guild_id).await;
@@ -697,7 +694,7 @@ async fn bilgi_yarismasi(ctx: Context<'_>) -> Result<(), Error> {
             break;
         };
         if answers.contains_key(&press.user.id) {
-            reject(ctx, &press, "Zaten cevap verdin.").await?;
+            reject(ctx, &press, "Zaten cevap verdin.").await;
             continue;
         }
         let Some(slot) = press.data.custom_id.rsplit(':').next().and_then(|s| s.parse::<usize>().ok()) else {
@@ -707,7 +704,7 @@ async fn bilgi_yarismasi(ctx: Context<'_>) -> Result<(), Error> {
         if slot == correct_slot {
             correct_order.push(press.user.id);
         }
-        reject(ctx, &press, &format!("Cevabın alındı: **{}**", letters.get(slot).copied().unwrap_or('?'))).await?;
+        reject(ctx, &press, &format!("Cevabın alındı: **{}**", letters.get(slot).copied().unwrap_or('?'))).await;
     }
 
     let right = options.get(correct_slot).copied().unwrap_or_default();
@@ -1129,14 +1126,7 @@ async fn button_poll(ctx: Context<'_>, question: &str, options: &[String], lengt
         } else {
             votes.insert(press.user.id, choice);
         }
-        press
-            .create_response(
-                ctx,
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new().embed(render(&votes, open_footer(votes.len()))),
-                ),
-            )
-            .await?;
+        update(ctx, &press, render(&votes, open_footer(votes.len())), buttons(false)).await;
     }
 
     // Sonuç: en çok oy alan(lar).
@@ -1157,16 +1147,11 @@ async fn button_poll(ctx: Context<'_>, question: &str, options: &[String], lengt
             format!("🤝 Berabere: **{}** ({best}'er oy)", winners.join("**, **"))
         }
     };
-    reply
-        .edit(
-            ctx,
-            CreateReply::default()
-                .content(format!("✅ Anket bitti. {summary}"))
-                .embed(render(&votes, format!("Toplam {} oy · Anket sona erdi", votes.len())))
-                .components(buttons(true)),
-        )
-        .await?;
-    Ok(())
+    let closed = CreateReply::default()
+        .content(format!("✅ Anket bitti. {summary}"))
+        .embed(render(&votes, format!("Toplam {} oy · Anket sona erdi", votes.len())))
+        .components(buttons(true));
+    finish(ctx, &reply, message, closed).await
 }
 
 // ===================== /hayvan =====================
