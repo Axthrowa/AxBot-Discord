@@ -12,6 +12,7 @@ use poise::serenity_prelude::GuildId;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::db::snowflake;
@@ -28,6 +29,8 @@ type Cached = Arc<dyn Any + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct PluginSettings {
     cache: Arc<DashMap<(GuildId, TypeId), Cached>>,
+    /// Sunucu başına yazma sırası.
+    locks: Arc<DashMap<GuildId, Arc<Mutex<()>>>>,
 }
 
 impl PluginSettings {
@@ -50,12 +53,36 @@ impl PluginSettings {
                 T::default()
             })
         });
-        let value = Arc::new(value);
-        self.cache.insert(key, Arc::clone(&value) as Cached);
-        Ok(value)
+        // Okuma sürerken yeni ayar kaydedildiyse o geçerlidir; eskisi üstüne yazılmaz.
+        let current = Arc::clone(self.cache.entry(key).or_insert_with(|| Arc::new(value) as Cached).value());
+        current.downcast::<T>().map_err(|_| anyhow::anyhow!("ayar türü uyuşmuyor: {}", T::KEY))
+    }
+
+    /// Ayarı okuyup `change` ile değiştirir ve kaydeder (değişmediyse yazmaz). Aynı anda gelen değişiklikler sıraya girer:
+    /// `get` + `set` ile ikisi de eski hâli okur, biri kaybolurdu.
+    pub async fn update<T: PluginConfig + Clone + PartialEq, R>(&self, db: &PgPool, guild_id: GuildId, change: impl FnOnce(&mut T) -> R) -> anyhow::Result<R> {
+        let lock = self.lock(guild_id);
+        let _guard = lock.lock().await;
+        let before = self.get::<T>(db, guild_id).await?;
+        let mut value = (*before).clone();
+        let result = change(&mut value);
+        if value != *before {
+            self.write(db, guild_id, value).await?;
+        }
+        Ok(result)
+    }
+
+    fn lock(&self, guild_id: GuildId) -> Arc<Mutex<()>> {
+        Arc::clone(self.locks.entry(guild_id).or_default().value())
     }
 
     pub async fn set<T: PluginConfig>(&self, db: &PgPool, guild_id: GuildId, value: T) -> anyhow::Result<()> {
+        let lock = self.lock(guild_id);
+        let _guard = lock.lock().await;
+        self.write(db, guild_id, value).await
+    }
+
+    async fn write<T: PluginConfig>(&self, db: &PgPool, guild_id: GuildId, value: T) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO plugin_settings (guild_id, plugin, data) VALUES ($1, $2, $3)
              ON CONFLICT (guild_id, plugin) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
@@ -72,5 +99,40 @@ impl PluginSettings {
     /// Sunucu verisi silindiğinde bellekteki ayarları da unutur.
     pub fn forget_guild(&self, guild_id: GuildId) {
         self.cache.retain(|(guild, _), _| *guild != guild_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+    struct Votes(Vec<u32>);
+
+    impl PluginConfig for Votes {
+        const KEY: &'static str = "test-votes";
+    }
+
+    /// `cargo test live_simultaneous_changes -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_simultaneous_changes_are_all_kept() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 4 }).await?;
+        let (settings, guild) = (PluginSettings::default(), GuildId::new(9401));
+        settings.set(&db, guild, Votes::default()).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for user in 0..20 {
+            let (settings, db) = (settings.clone(), db.clone());
+            tasks.spawn(async move { settings.update(&db, guild, |v: &mut Votes| v.0.push(user)).await });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        // Bellekteki değil, veritabanındaki hâl.
+        let mut saved = PluginSettings::default().get::<Votes>(&db, guild).await?.0.clone();
+        saved.sort_unstable();
+        sqlx::query("DELETE FROM plugin_settings WHERE guild_id = 9401").execute(&db).await?;
+        assert_eq!(saved, (0..20).collect::<Vec<_>>());
+        Ok(())
     }
 }

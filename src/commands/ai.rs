@@ -525,13 +525,15 @@ async fn asistan(
             Approval::No => return Ok(()),
             Approval::Once => {}
             Approval::Always => {
-                let mut updated = (*settings).clone();
-                for step in &steps {
-                    if !updated.assistant_allowed.iter().any(|k| k == step.kind()) {
-                        updated.assistant_allowed.push(step.kind().to_owned());
-                    }
-                }
-                data.settings.set(&data.db, guild_id, updated).await?;
+                data.settings
+                    .update(&data.db, guild_id, |s: &mut AiSettings| {
+                        for step in &steps {
+                            if !s.assistant_allowed.iter().any(|k| k == step.kind()) {
+                                s.assistant_allowed.push(step.kind().to_owned());
+                            }
+                        }
+                    })
+                    .await?;
             }
         }
     }

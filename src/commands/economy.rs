@@ -679,24 +679,22 @@ pub async fn satin_al(
         }
     }
     let total = item.price.saturating_mul(i64::from(quantity));
-    let wallet = match economy::buy(db, guild, user, &item, quantity).await? {
+    let give = async {
+        let Some(role) = role_on_buy else { return Ok(()) };
+        ctx.defer().await?;
+        crate::net::twice(|| ctx.http().add_member_role(guild, user, role, Some("Mağaza satın alımı"))).await
+    };
+    let wallet = match economy::buy(db, guild, user, &item, quantity, give).await? {
         Buy::Ok { wallet } => wallet,
         Buy::NoMoney { wallet } => return reply_private(ctx, format!("❌ Yeterli paran yok. Tutar: {}, cüzdan: {}.", cash(guild, total), cash(guild, wallet))).await,
         Buy::NoStock { left: 0 } => return reply_private(ctx, format!("❌ **{}** tükendi.", item.name)).await,
         Buy::NoStock { left } => return reply_private(ctx, format!("❌ Stokta yalnız **{left}** tane **{}** kaldı.", item.name)).await,
         Buy::Limit { max, have } => return reply_private(ctx, format!("❌ Bu üründen en fazla **{max}** tane tutabilirsin (envanterinde {have} var).")).await,
-    };
-    if let Some(role) = role_on_buy {
-        if let Err(e) = ctx.http().add_member_role(guild, user, role, Some("Mağaza satın alımı")).await {
-            economy::add(db, guild, user, total).await?;
-            if item.stock.is_some() {
-                // Stok da geri verilir.
-                let _ = sqlx::query("UPDATE shop_items SET stock = stock + $2 WHERE id = $1").bind(item.id).bind(quantity).execute(db).await;
-            }
-            tracing::warn!(guild = %guild, role = %role, error = %e, "Mağaza rolü verilemedi");
-            return reply_private(ctx, "❌ Rol verilemedi, paran iade edildi. (Botun rolü bu rolün üstünde olmalı.)").await;
+        Buy::NoRole(e) => {
+            tracing::warn!(guild = %guild, item = %item.name, error = %e, "Mağaza rolü verilemedi");
+            return reply_private(ctx, format!("❌ Rol verilemedi, paran çekilmedi. {}", role_problem(&e))).await;
         }
-    }
+    };
     crate::achievements::bump(ctx.serenity_context(), ctx.data(), guild, ctx.author(), crate::achievements::Kind::Purchases, 1, Some(ctx.channel_id())).await;
     let done = quest(ctx, guild, Quest::Buy).await.unwrap_or_default();
     let what = role_on_buy.map_or_else(|| format!("**{}** ×{quantity}", item.name), |r| format!("**{}** ({})", item.name, r.mention()));
@@ -706,6 +704,10 @@ pub async fn satin_al(
         use_item(ctx, guild, &item).await?;
     }
     Ok(())
+}
+
+fn role_problem(error: &serenity::Error) -> &'static str {
+    if crate::net::refused(error) { "Botun rolü bu rolün üstünde olmalı." } else { crate::net::OFFLINE }
 }
 
 /// Envanterdeki ürünü kullanır: rolü varsa verilir, kullanma mesajı gönderilir, gerekirse ürün düşer.
@@ -718,7 +720,7 @@ async fn use_item(ctx: Context<'_>, guild: GuildId, item: &economy::ShopItem) ->
     if let Some(role) = item.role() {
         if let Err(e) = ctx.http().add_member_role(guild, user, role, Some("Mağaza ürünü kullanıldı")).await {
             tracing::warn!(guild = %guild, role = %role, error = %e, "Ürün rolü verilemedi");
-            return reply_private(ctx, "❌ Rol verilemedi, ürün envanterinde duruyor. (Botun rolü bu rolün üstünde olmalı.)").await;
+            return reply_private(ctx, format!("❌ Rol verilemedi, ürün envanterinde duruyor. {}", role_problem(&e))).await;
         }
     }
     // Ürün ve içinden çıkan ödül tek işlem: ödül verilemezse ürün envanterde kalır.

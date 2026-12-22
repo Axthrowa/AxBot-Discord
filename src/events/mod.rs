@@ -283,7 +283,7 @@ async fn handle_inner(
             } else if id.starts_with(giveaway::BUTTON_PREFIX) {
                 giveaway::handle_button(ctx, data, component).await?;
             } else if id.starts_with(suggestions::BUTTON_PREFIX) {
-                suggestions::handle_button(ctx, &data.db, component).await?;
+                crate::starboard::one_at_a_time(component.message.id.get(), suggestions::handle_button(ctx, &data.db, component)).await?;
             } else if id.starts_with(crate::registration::PREFIX) {
                 crate::registration::handle_component(ctx, data, component).await?;
             } else if id.starts_with(verification::PREFIX) {
@@ -312,9 +312,10 @@ async fn handle_inner(
             } else if id.starts_with(crate::voice_command::PREFIX) {
                 crate::voice_command::handle_button(ctx, component).await?;
             } else if id.starts_with(crate::rsvp::POLL_PREFIX) {
-                crate::rsvp::handle_poll(ctx, data, component).await?;
+                // Aynı mesaja sırayla: çift basış iki etkinlik açmaz, eski liste yeninin üstüne yazılmaz.
+                crate::starboard::one_at_a_time(component.message.id.get(), crate::rsvp::handle_poll(ctx, data, component)).await?;
             } else if id.starts_with(crate::rsvp::PREFIX) {
-                crate::rsvp::handle_component(ctx, data, component).await?;
+                crate::starboard::one_at_a_time(component.message.id.get(), crate::rsvp::handle_component(ctx, data, component)).await?;
             } else if id.starts_with(crate::tempvoice::PREFIX) {
                 crate::tempvoice::handle_component(ctx, data, component).await?;
             } else if id.starts_with(crate::commands::RECOMMEND_PREFIX) {

@@ -393,9 +393,7 @@ async fn celebrate_anniversaries(ctx: &serenity::Context, db: &PgPool, settings:
             None => continue,
         };
         // Önce "yapıldı" kaydedilir; yalnız geçici gönderim hatasında geri alınır.
-        let mut updated = (*current).clone();
-        updated.anniversary_done.clone_from(&day);
-        if let Err(e) = settings.set(db, guild_id, updated).await {
+        if let Err(e) = settings.update(db, guild_id, |s: &mut BirthdaySettings| s.anniversary_done.clone_from(&day)).await {
             warn!(guild = %guild_id, error = ?e, "Yıldönümü kaydı yazılamadı");
             continue;
         }
@@ -417,7 +415,7 @@ async fn celebrate_anniversaries(ctx: &serenity::Context, db: &PgPool, settings:
         if let Err(e) = ChannelId::new(channel.max(1)).send_message(&ctx.http, message).await {
             warn!(guild = %guild_id, error = %e, "Yıldönümü mesajı gönderilemedi");
             if !crate::net::refused(&e) {
-                if let Err(e) = settings.set(db, guild_id, (*current).clone()).await {
+                if let Err(e) = settings.update(db, guild_id, |s: &mut BirthdaySettings| s.anniversary_done.clone_from(&current.anniversary_done)).await {
                     warn!(guild = %guild_id, error = ?e, "Yıldönümü kaydı geri alınamadı");
                 }
             }

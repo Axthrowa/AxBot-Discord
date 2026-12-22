@@ -199,9 +199,9 @@ async fn change_role(ctx: &serenity::Context, guild_id: GuildId, msg: &Message, 
         return;
     }
     let result = if add {
-        ctx.http.add_member_role(guild_id, msg.author.id, role_id, Some("Özel komut")).await
+        crate::net::twice(|| ctx.http.add_member_role(guild_id, msg.author.id, role_id, Some("Özel komut"))).await
     } else {
-        ctx.http.remove_member_role(guild_id, msg.author.id, role_id, Some("Özel komut")).await
+        crate::net::twice(|| ctx.http.remove_member_role(guild_id, msg.author.id, role_id, Some("Özel komut"))).await
     };
     if let Err(e) = result {
         warn!(guild = %guild_id, role = %role_id, error = %e, "Özel komut rol değiştiremedi");

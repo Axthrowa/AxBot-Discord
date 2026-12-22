@@ -286,15 +286,12 @@ pub async fn keep_channel(ctx: &serenity::Context, data: &Data, channel: &sereni
     let line = match guild_id.create_channel(&ctx.http, create).await {
         Ok(new) => {
             info!(guild = %guild_id, old = %channel.id, new = %new.id, "Kanal koruyucu: kanal yeniden açıldı");
-            // Kanal açılırken panelden kaydedilen değişiklik ezilmesin: ayar yeniden okunur.
-            let latest = data.settings.get::<AntiNukeSettings>(&data.db, guild_id).await.unwrap_or(settings);
-            let mut updated = (*latest).clone();
-            for kept in &mut updated.kept_channels {
-                if kept.channel == channel.id.get() {
+            let moved = data.settings.update(&data.db, guild_id, |s: &mut AntiNukeSettings| {
+                for kept in s.kept_channels.iter_mut().filter(|k| k.channel == channel.id.get()) {
                     kept.channel = new.id.get();
                 }
-            }
-            if let Err(e) = data.settings.set(&data.db, guild_id, updated).await {
+            });
+            if let Err(e) = moved.await {
                 warn!(guild = %guild_id, error = ?e, "Kanal koruyucu: liste güncellenemedi");
             }
             format!(

@@ -280,13 +280,17 @@ async fn akis_sil(ctx: Context<'_>, #[description = "Akışın numarası (/akı�
         return Ok(());
     };
     let data = ctx.data();
-    let mut settings = (*data.settings.get::<FeedSettings>(&data.db, guild_id).await?).clone();
-    let before = settings.feeds.len();
-    settings.feeds.retain(|f| f.id != numara);
-    if settings.feeds.len() == before {
+    let removed = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut FeedSettings| {
+            let before = s.feeds.len();
+            s.feeds.retain(|f| f.id != numara);
+            s.feeds.len() < before
+        })
+        .await?;
+    if !removed {
         return reply_private(ctx, "Bu numarada bir akış yok. `/akış liste` ile bakabilirsin.").await;
     }
-    data.settings.set(&data.db, guild_id, settings).await?;
     reply_private(ctx, "🗑️ Akış kaldırıldı.").await
 }
 

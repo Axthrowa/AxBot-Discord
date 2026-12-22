@@ -5,6 +5,7 @@
 //! "Sunucuyu Yönet" izni olmalı. Aynı anda gelen girişler karışmasın diye girişler sıraya alınır.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, GuildId, Member, UserId};
@@ -86,7 +87,12 @@ impl InviteSettings {
 struct CachedInvite {
     uses: u64,
     inviter: Option<UserId>,
+    /// `uses` içinde olup henüz bir üyeye yazılmayan girişler (aynı anda birkaç kişi girince).
+    unclaimed: u64,
 }
+
+/// Son girişten bu kadar sonra yazılmamış kullanım başkasına sayılmaz (üyesi görülmemiştir).
+const BURST: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Girişte bulunan davet.
 #[derive(Debug, Clone)]
@@ -98,7 +104,8 @@ pub struct UsedInvite {
 #[derive(Default)]
 pub struct Invites {
     cache: DashMap<GuildId, HashMap<String, CachedInvite>>,
-    join_lock: Mutex<()>,
+    /// Sunucuların son giriş anı; kilidi girişleri sıraya da sokar.
+    joins: Mutex<HashMap<GuildId, Instant>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -116,7 +123,7 @@ impl Invites {
             Ok(list) => {
                 let map = list
                     .into_iter()
-                    .map(|i| (i.code, CachedInvite { uses: i.uses, inviter: i.inviter.map(|u| u.id) }))
+                    .map(|i| (i.code, CachedInvite { uses: i.uses, inviter: i.inviter.map(|u| u.id), unclaimed: 0 }))
                     .collect();
                 self.cache.insert(guild_id, map);
             }
@@ -125,10 +132,10 @@ impl Invites {
     }
 
     pub fn on_create(&self, guild_id: GuildId, code: &str, inviter: Option<UserId>, uses: u64) {
-        self.cache
-            .entry(guild_id)
-            .or_default()
-            .insert(code.to_owned(), CachedInvite { uses, inviter });
+        // Sunucunun davetleri okunamadıysa eklenmez: listede yalnız bu davet olur, öbür hepsi "yeni kullanılmış" görünürdü.
+        if let Some(mut map) = self.cache.get_mut(&guild_id) {
+            map.insert(code.to_owned(), CachedInvite { uses, inviter, unclaimed: 0 });
+        }
     }
 
     pub fn on_delete(&self, guild_id: GuildId, code: &str) {
@@ -147,21 +154,25 @@ impl Invites {
         account_age_days: i64,
     ) -> Option<UsedInvite> {
         let guild_id = member.guild_id;
-        let _guard = self.join_lock.lock().await;
+        let mut joins = self.joins.lock().await;
+        let burst = joins.insert(guild_id, Instant::now()).is_some_and(|last| last.elapsed() < BURST);
 
         let used = match guild_id.invites(http).await {
             Ok(list) => {
-                let now: HashMap<String, CachedInvite> = list
+                let mut now: HashMap<String, CachedInvite> = list
                     .into_iter()
-                    .map(|i| (i.code, CachedInvite { uses: i.uses, inviter: i.inviter.map(|u| u.id) }))
+                    .map(|i| (i.code, CachedInvite { uses: i.uses, inviter: i.inviter.map(|u| u.id), unclaimed: 0 }))
                     .collect();
-                let before = self.cache.get(&guild_id).map(|m| m.clone()).unwrap_or_default();
-                let used = find_used(&before, &now);
+                // Önceki sayılar bilinmiyorsa hangi davetin kullanıldığı da bilinemez.
+                let before = self.cache.get(&guild_id).map(|m| m.clone());
+                let used = before.and_then(|before| claim(before, &mut now, burst));
                 self.cache.insert(guild_id, now);
                 used
             }
             Err(e) => {
                 debug!(guild = %guild_id, error = %e, "Davetler okunamadı");
+                // Bu girişin kullanımı sonraki üyeye yazılmasın.
+                self.cache.remove(&guild_id);
                 None
             }
         };
@@ -173,6 +184,23 @@ impl Invites {
         }
         used
     }
+}
+
+/// Bu girişin davetini bulur. Aynı anda birkaç kişi girdiyse artışın kalanını sıradaki girişlere bırakır (`burst`: önceki giriş
+/// az önceydi, ondan kalan sayılır).
+fn claim(mut before: HashMap<String, CachedInvite>, now: &mut HashMap<String, CachedInvite>, burst: bool) -> Option<UsedInvite> {
+    if burst {
+        for invite in before.values_mut() {
+            invite.uses = invite.uses.saturating_sub(invite.unclaimed);
+        }
+    }
+    let used = find_used(&before, now);
+    for (code, invite) in now.iter_mut() {
+        let old = before.get(code).map_or(0, |b| b.uses);
+        let mine = used.as_ref().is_some_and(|u| u.code == *code);
+        invite.unclaimed = invite.uses.saturating_sub(old + u64::from(mine));
+    }
+    used
 }
 
 /// Kullanımı artan davet; yoksa (son kullanımla silinen tek kullanımlık davetler için)
@@ -414,7 +442,7 @@ mod tests {
     fn map(items: &[(&str, u64)]) -> HashMap<String, CachedInvite> {
         items
             .iter()
-            .map(|(c, u)| ((*c).to_owned(), CachedInvite { uses: *u, inviter: Some(UserId::new(7)) }))
+            .map(|(c, u)| ((*c).to_owned(), CachedInvite { uses: *u, inviter: Some(UserId::new(7)), unclaimed: 0 }))
             .collect()
     }
 
@@ -423,6 +451,20 @@ mod tests {
         let before = map(&[("a", 1), ("b", 5)]);
         let now = map(&[("a", 1), ("b", 6)]);
         assert_eq!(find_used(&before, &now).map(|u| u.code), Some("b".to_owned()));
+    }
+
+    #[test]
+    fn simultaneous_joins_share_the_increase() {
+        let code = |used: Option<UsedInvite>| used.map(|u| u.code);
+        let (before, latest) = (map(&[("a", 1), ("b", 5)]), map(&[("a", 1), ("b", 7)]));
+        let mut first = latest.clone();
+        assert_eq!(code(claim(before, &mut first, false)), Some("b".to_owned()));
+        // İkinci üye geldiğinde sayı değişmemiştir; kalan kullanım onundur.
+        let mut second = latest.clone();
+        assert_eq!(code(claim(first.clone(), &mut second, true)), Some("b".to_owned()));
+        assert_eq!(code(claim(second, &mut latest.clone(), true)), None);
+        // Çok sonra gelen üyeye yazılmaz.
+        assert_eq!(code(claim(first, &mut latest.clone(), false)), None);
     }
 
     #[test]

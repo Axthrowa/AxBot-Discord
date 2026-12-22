@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::bail;
 use chrono::{DateTime, Utc};
-use poise::serenity_prelude::{GuildId, RoleId, UserId};
+use poise::serenity_prelude::{self as serenity, GuildId, RoleId, UserId};
 use sqlx::PgPool;
 
 use crate::db::snowflake;
@@ -679,11 +679,20 @@ pub enum Buy {
     NoMoney { wallet: i64 },
     NoStock { left: i32 },
     Limit { max: i32, have: i32 },
+    /// Rol verilemedi; para çekilmedi, stok düşmedi.
+    NoRole(serenity::Error),
 }
 
 /// Satın alma tek işlemde: stok düşer, kişi başı sınıra bakılır, para çekilir, envantere eklenir.
-/// Rol ürünü (kullanılamaz) envantere girmez; rol verilemezse çağıran iade eder.
-pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, item: &ShopItem, quantity: i32) -> anyhow::Result<Buy> {
+/// Rol ürünü (kullanılamaz) envantere girmez: rolü `give` verir, veremezse satın alma geri alınır.
+pub async fn buy(
+    db: &PgPool,
+    guild_id: GuildId,
+    user: UserId,
+    item: &ShopItem,
+    quantity: i32,
+    give: impl std::future::Future<Output = serenity::Result<()>>,
+) -> anyhow::Result<Buy> {
     let (g, u) = ids(guild_id, user)?;
     ensure(db, g, u).await?;
     let mut tx = db.begin().await?;
@@ -718,6 +727,9 @@ pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, item: &ShopItem, 
     };
     if item.usable || item.role_id.is_none() {
         give_items(&mut *tx, guild_id, user, item.id, quantity).await?;
+    }
+    if let Err(e) = give.await {
+        return Ok(Buy::NoRole(e));
     }
     tx.commit().await?;
     Ok(Buy::Ok { wallet })
@@ -986,8 +998,14 @@ mod live_tests {
         // Stok 2, kişi başı 3: 2 tane varken 2 daha alınamaz; hediye ve kullanma.
         let tea = find_item(&db, guild, "çay").await?.ok_or_else(|| anyhow::anyhow!("ürün yok"))?;
         add(&db, guild, a, 1_000).await?;
-        assert!(matches!(buy(&db, guild, a, &tea, 2).await?, Buy::Limit { max: 3, have: 2 }));
-        assert!(matches!(buy(&db, guild, b, &tea, 3).await?, Buy::NoStock { left: 2 }));
+        assert!(matches!(buy(&db, guild, a, &tea, 2, async { Ok(()) }).await?, Buy::Limit { max: 3, have: 2 }));
+        assert!(matches!(buy(&db, guild, b, &tea, 3, async { Ok(()) }).await?, Buy::NoStock { left: 2 }));
+        // Rol verilemezse para ve stok yerinde kalır.
+        let wallet = account(&db, guild, a).await?.wallet;
+        assert!(matches!(buy(&db, guild, a, &tea, 1, async { Err(serenity::Error::Other("yetki yok")) }).await?, Buy::NoRole(_)));
+        assert_eq!(account(&db, guild, a).await?.wallet, wallet);
+        assert_eq!(find_item(&db, guild, "çay").await?.and_then(|t| t.stock), Some(2));
+        assert_eq!(owned(&db, guild, a, tea_id).await?, 2);
         assert!(gift(&db, guild, a, b, tea_id).await?);
         assert_eq!(owned(&db, guild, b, tea_id).await?, 1);
         assert_eq!(take_items(&mut *db.acquire().await?, guild, b, tea_id, 1).await?, Some(0));

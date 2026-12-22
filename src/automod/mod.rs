@@ -500,7 +500,9 @@ async fn notice(ctx: &serenity::Context, channel_id: ChannelId, text: String) {
 }
 
 async fn delete(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>) -> bool {
-    if let Err(e) = msg.channel_id.delete_message(&ctx.http, msg.message_id).await {
+    let deleted = crate::net::twice(|| msg.channel_id.delete_message(&ctx.http, msg.message_id)).await;
+    // Mesaj zaten yoksa (üye kendisi ya da başka bot sildi) uyarı ve ceza yine uygulanır.
+    if let Some(e) = deleted.err().filter(|e| !crate::net::missing(e)) {
         warn!(
             guild = %msg.guild_id,
             channel = %msg.channel_id,
@@ -642,7 +644,7 @@ async fn timeout_phisher(ctx: &serenity::Context, msg: &Candidate<'_>, minutes: 
     let edit = serenity::EditMember::new()
         .disable_communication_until_datetime(until)
         .audit_log_reason("Otomatik moderasyon: dolandırıcı bağlantı");
-    if let Err(e) = msg.guild_id.edit_member(ctx, msg.author.id, edit).await {
+    if let Err(e) = crate::net::twice(|| msg.guild_id.edit_member(ctx, msg.author.id, edit.clone())).await {
         warn!(guild = %msg.guild_id, user = %msg.author.id, error = %e, "Dolandırıcı bağlantı paylaşan üye susturulamadı (botun 'Üyelere Zaman Aşımı Uygula' izni var mı?)");
     }
 }

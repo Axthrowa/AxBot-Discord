@@ -82,12 +82,9 @@ pub async fn role_deleted(ctx: &serenity::Context, data: &Data, guild_id: GuildI
     let mut cleared = Vec::new();
     // Karşılamadaki ek roller.
     if let Ok(welcome) = data.settings.get::<WelcomeSettings>(&data.db, guild_id).await {
-        if welcome.extra_roles.contains(&role.get()) {
-            let mut updated = (*welcome).clone();
-            updated.extra_roles.retain(|id| *id != role.get());
-            if data.settings.set(&data.db, guild_id, updated).await.is_ok() {
-                cleared.push("karşılamadaki ek rol");
-            }
+        let remove = |s: &mut WelcomeSettings| s.extra_roles.retain(|id| *id != role.get());
+        if welcome.extra_roles.contains(&role.get()) && data.settings.update(&data.db, guild_id, remove).await.is_ok() {
+            cleared.push("karşılamadaki ek rol");
         }
     }
     apply(ctx, data, guild_id, "rol", changes, cleared, None).await;

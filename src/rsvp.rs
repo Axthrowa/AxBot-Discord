@@ -62,6 +62,8 @@ pub struct Event {
     pub limit: u32,
     pub waitlist: Vec<u64>,
     pub slots: Vec<Slot>,
+    /// Sonraki tarihe taşındı, yeni duyurusu henüz gönderilmedi.
+    pub unannounced: bool,
 }
 
 /// Rol slotu: "Tank:2" gibi adlandırılmış, sınırlı yer.
@@ -296,6 +298,15 @@ impl Event {
         promoted
     }
 
+    /// Hatırlatma zamanı geldi mi?
+    fn due(&self, now: i64) -> bool {
+        !self.reminded && self.start > now && self.start - now <= REMIND_BEFORE_SECS
+    }
+
+    fn old(&self, now: i64) -> bool {
+        now - self.start > FORGET_AFTER_SECS
+    }
+
     /// Katılanlar (slotlar dahil).
     pub fn attendees(&self) -> Vec<u64> {
         let mut all = self.going.clone();
@@ -313,6 +324,7 @@ impl Event {
         };
         self.start = next;
         self.reminded = false;
+        self.unannounced = true;
         self.going.clear();
         self.maybe.clear();
         self.declined.clear();
@@ -444,10 +456,14 @@ pub async fn create(
             }
         }
     }
-    // Gönderim sırasında liste değişmiş olabilir: güncel hâli alınır.
-    let mut updated = (*settings.get::<EventSettings>(db, guild_id).await.map_err(|_| "Etkinlik kaydedilemedi.")?).clone();
-    updated.events.push(event);
-    settings.set(db, guild_id, updated).await.map_err(|_| "Etkinlik kaydedilemedi.")?;
+    let discord = event.discord_event;
+    if let Err(e) = settings.update(db, guild_id, |s: &mut EventSettings| s.events.push(event)).await {
+        warn!(guild = %guild_id, error = ?e, "Etkinlik kaydedilemedi, duyurusu siliniyor");
+        // Kaydı olmayan duyurunun düğmeleri çalışmazdı.
+        crate::net::twice(|| sent.delete(http)).await.unwrap_or_else(|e| warn!(guild = %guild_id, error = %e, "Etkinlik duyurusu silinemedi"));
+        delete_discord_event(http, guild_id, discord).await;
+        return Err("Etkinlik kaydedilemedi; biraz sonra tekrar dene.");
+    }
     Ok((id, note))
 }
 
@@ -464,22 +480,24 @@ async fn create_discord_event(http: &serenity::Http, guild_id: GuildId, event: &
     Ok(guild_id.create_scheduled_event(http, builder).await?.id)
 }
 
+async fn delete_discord_event(http: &serenity::Http, guild_id: GuildId, event: Option<u64>) {
+    let Some(id) = event.filter(|id| *id != 0).map(ScheduledEventId::new) else { return };
+    if let Err(e) = crate::net::twice(|| guild_id.delete_scheduled_event(http, id)).await {
+        warn!(guild = %guild_id, error = %e, "Discord etkinliği silinemedi (elle silinmiş olabilir)");
+    }
+}
+
 /// Etkinliği iptal eder: kaydı siler, mesajı "iptal edildi" olarak günceller.
 pub async fn cancel(http: &serenity::Http, db: &PgPool, settings: &PluginSettings, guild_id: GuildId, id: u32) -> anyhow::Result<bool> {
-    let mut updated = (*settings.get::<EventSettings>(db, guild_id).await?).clone();
-    let Some(position) = updated.events.iter().position(|e| e.id == id) else {
-        return Ok(false);
-    };
-    let event = updated.events.remove(position);
-    settings.set(db, guild_id, updated).await?;
-    if let Some(discord) = event.discord_event.filter(|id| *id != 0) {
-        if let Err(e) = guild_id.delete_scheduled_event(http, ScheduledEventId::new(discord)).await {
-            warn!(guild = %guild_id, error = %e, "Discord etkinliği silinemedi (elle silinmiş olabilir)");
-        }
-    }
+    let removed = settings
+        .update(db, guild_id, |s: &mut EventSettings| s.events.iter().position(|e| e.id == id).map(|position| s.events.remove(position)))
+        .await?;
+    let Some(event) = removed else { return Ok(false) };
+    delete_discord_event(http, guild_id, event.discord_event).await;
     let embed = CreateEmbed::new().title(format!("🚫 İptal edildi: {}", event.title)).colour(serenity::Colour::DARK_GREY);
     let edit = EditMessage::new().embed(embed).components(Vec::new());
-    if let Err(e) = ChannelId::new(event.channel.max(1)).edit_message(http, MessageId::new(event.message.max(1)), edit).await {
+    let (channel, message) = (ChannelId::new(event.channel.max(1)), MessageId::new(event.message.max(1)));
+    if let Err(e) = crate::net::twice(|| channel.edit_message(http, message, edit.clone())).await {
         warn!(guild = %guild_id, error = %e, "Etkinlik mesajı güncellenemedi (silinmiş olabilir)");
     }
     Ok(true)
@@ -491,14 +509,18 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
     let (Some(guild_id), Some((id, answer))) = (interaction.guild_id, parsed) else {
         return Ok(());
     };
-    let mut updated = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
-    let Some(event) = updated.events.iter_mut().find(|e| e.id == id) else {
+    let saved = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut EventSettings| {
+            let event = s.events.iter_mut().find(|e| e.id == id)?;
+            Some((event.answer(interaction.user.id.get(), answer), event.clone()))
+        })
+        .await?;
+    let Some(((outcome, promoted), event)) = saved else {
         interaction.create_response(&ctx.http, reply("Bu etkinlik sona ermiş ya da iptal edilmiş.")).await?;
         return Ok(());
     };
-    let (outcome, promoted) = event.answer(interaction.user.id.get(), answer);
-    let (embed, buttons, title) = (event.embed(), event.buttons(), event.title.clone());
-    data.settings.set(&data.db, guild_id, updated).await?;
+    let (embed, buttons, title) = (event.embed(), event.buttons(), event.title);
     // Mesaj yerinde güncellenir; bekleme listesine girene ayrıca yalnızca ona görünen not gider.
     let update = CreateInteractionResponseMessage::new().embed(embed).components(buttons);
     interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update)).await?;
@@ -519,6 +541,10 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
 }
 
 impl TimePoll {
+    fn stale(&self, now: i64) -> bool {
+        now - self.created > POLL_TTL_SECS
+    }
+
     pub fn embed(&self) -> CreateEmbed {
         let lines: Vec<String> = self
             .options
@@ -575,9 +601,11 @@ pub async fn create_poll(http: &serenity::Http, db: &PgPool, settings: &PluginSe
     let sent = channel.send_message(http, message).await.map_err(|_| "Anket gönderilemedi; botun bu kanalda mesaj gönderme izni olmalı.")?;
     poll.message = sent.id.get();
     let id = poll.id;
-    let mut updated = (*settings.get::<EventSettings>(db, guild_id).await.map_err(|_| "Anket kaydedilemedi.")?).clone();
-    updated.polls.push(poll);
-    settings.set(db, guild_id, updated).await.map_err(|_| "Anket kaydedilemedi.")?;
+    if let Err(e) = settings.update(db, guild_id, |s: &mut EventSettings| s.polls.push(poll)).await {
+        warn!(guild = %guild_id, error = ?e, "Zaman anketi kaydedilemedi, mesajı siliniyor");
+        crate::net::twice(|| sent.delete(http)).await.unwrap_or_else(|e| warn!(guild = %guild_id, error = %e, "Anket mesajı silinemedi"));
+        return Err("Anket kaydedilemedi; biraz sonra tekrar dene.");
+    }
     Ok(id)
 }
 
@@ -587,25 +615,28 @@ pub async fn handle_poll(ctx: &serenity::Context, data: &Data, interaction: &Com
     let (Some(guild_id), Some((id, action))) = (interaction.guild_id, parsed) else {
         return Ok(());
     };
-    let mut updated = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
-    let Some(position) = updated.polls.iter().position(|p| p.id == id) else {
+    let user = interaction.user.id.get();
+    let option = action.parse::<usize>().ok();
+    let saved = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut EventSettings| {
+            let poll = s.polls.iter_mut().find(|p| p.id == id)?;
+            if let Some(option) = option {
+                poll.toggle(option, user);
+            }
+            Some(poll.clone())
+        })
+        .await?;
+    let Some(poll) = saved else {
         interaction.create_response(&ctx.http, private("Bu anket kapanmış.")).await?;
         return Ok(());
     };
-    let user = interaction.user.id.get();
     if action != "ok" {
-        let Ok(option) = action.parse::<usize>() else { return Ok(()) };
-        if !updated.polls[position].toggle(option, user) {
-            return Ok(());
-        }
-        let (embed, buttons) = (updated.polls[position].embed(), updated.polls[position].buttons());
-        data.settings.set(&data.db, guild_id, updated).await?;
-        let update = CreateInteractionResponseMessage::new().embed(embed).components(buttons);
+        let update = CreateInteractionResponseMessage::new().embed(poll.embed()).components(poll.buttons());
         interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update)).await?;
         return Ok(());
     }
     let manager = interaction.member.as_ref().and_then(|m| m.permissions).is_some_and(|p| p.manage_events());
-    let poll = updated.polls[position].clone();
     if poll.host != user && !manager {
         interaction.create_response(&ctx.http, private("Anketi yalnızca açan kişi ya da etkinlik yöneticileri etkinliğe çevirebilir.")).await?;
         return Ok(());
@@ -625,9 +656,7 @@ pub async fn handle_poll(ctx: &serenity::Context, data: &Data, interaction: &Com
     let event = Event { title: poll.title.clone(), start, host: poll.host, going, tz: crate::tz::DEFAULT.name().to_owned(), ..Event::default() };
     let text = match create(&ctx.http, &data.db, &data.settings, guild_id, ChannelId::new(poll.channel.max(1)), event, true).await {
         Ok((event_id, _)) => {
-            let mut latest = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
-            latest.polls.retain(|p| p.id != id);
-            data.settings.set(&data.db, guild_id, latest).await?;
+            data.settings.update(&data.db, guild_id, |s: &mut EventSettings| s.polls.retain(|p| p.id != id)).await?;
             let embed = poll.embed().title(format!("✅ Etkinliğe çevrildi: {}", poll.title)).colour(serenity::Colour::DARK_GREEN);
             let edit = EditMessage::new().embed(embed).components(Vec::new());
             if let Err(e) = ChannelId::new(poll.channel.max(1)).edit_message(&ctx.http, MessageId::new(poll.message.max(1)), edit).await {
@@ -641,34 +670,61 @@ pub async fn handle_poll(ctx: &serenity::Context, data: &Data, interaction: &Com
     Ok(())
 }
 
-/// Sonraki tarihe taşınan etkinliğin eski duyurusunu kapatır, yenisini gönderir; Discord kopyası varsa yenisini açar.
-async fn repost(http: &serenity::Http, db: &PgPool, settings: &PluginSettings, guild_id: GuildId, before: &Event) {
-    let channel = ChannelId::new(before.channel.max(1));
-    let closed = EditMessage::new().components(Vec::new());
-    if let Err(e) = channel.edit_message(http, MessageId::new(before.message.max(1)), closed).await {
-        warn!(guild = %guild_id, error = %e, "Eski etkinlik duyurusu kapatılamadı");
-    }
-    let Ok(current) = settings.get::<EventSettings>(db, guild_id).await else { return };
-    let Some(mut event) = current.events.iter().find(|e| e.id == before.id).cloned() else { return };
+/// Sonraki tarihe taşınan etkinliğin yeni duyurusunu gönderir, eskisini kapatır; Discord kopyası varsa yenisini açar.
+/// Geçici hatada etkinlik yeniden "duyurulmadı" sayılır ve sonraki turda denenir.
+async fn repost(http: &serenity::Http, db: &PgPool, settings: &PluginSettings, guild_id: GuildId, event: &Event) {
+    let channel = ChannelId::new(event.channel.max(1));
     let message = CreateMessage::new().embed(event.embed()).components(event.buttons()).allowed_mentions(CreateAllowedMentions::new());
-    let sent = match channel.send_message(http, message).await {
-        Ok(sent) => sent,
-        Err(e) => {
-            warn!(guild = %guild_id, event = event.id, error = %e, "Tekrarlanan etkinlik duyurusu gönderilemedi");
+    let sent = channel.send_message(http, message).await;
+    if let Err(e) = &sent {
+        warn!(guild = %guild_id, event = event.id, error = %e, "Tekrarlanan etkinlik duyurusu gönderilemedi");
+        if !crate::net::refused(e) {
+            change_event(db, settings, guild_id, event.id, |e| e.unannounced = true).await;
             return;
         }
-    };
-    event.message = sent.id.get();
-    if before.discord_event.is_some() {
-        event.discord_event = create_discord_event(http, guild_id, &event, &sent.link()).await.ok().map(|id| id.get());
     }
-    let mut updated = (*current).clone();
-    if let Some(slot) = updated.events.iter_mut().find(|e| e.id == event.id) {
-        *slot = event;
+    let closed = EditMessage::new().components(Vec::new());
+    if let Err(e) = crate::net::twice(|| channel.edit_message(http, MessageId::new(event.message.max(1)), closed.clone())).await {
+        warn!(guild = %guild_id, error = %e, "Eski etkinlik duyurusu kapatılamadı");
     }
-    if let Err(e) = settings.set(db, guild_id, updated).await {
-        warn!(guild = %guild_id, error = ?e, "Tekrarlanan etkinlik kaydedilemedi");
+    let Ok(sent) = sent else { return };
+    let mut copy = None;
+    if event.discord_event.is_some() {
+        match create_discord_event(http, guild_id, event, &sent.link()).await {
+            Ok(id) => copy = Some(id.get()),
+            Err(e) => warn!(guild = %guild_id, event = event.id, error = %e, "Tekrarlanan etkinliğin Discord kopyası açılamadı"),
+        }
     }
+    change_event(db, settings, guild_id, event.id, |e| {
+        e.message = sent.id.get();
+        e.discord_event = copy;
+    })
+    .await;
+}
+
+async fn change_event(db: &PgPool, settings: &PluginSettings, guild_id: GuildId, id: u32, change: impl FnOnce(&mut Event)) {
+    let done = settings.update(db, guild_id, |s: &mut EventSettings| s.events.iter_mut().find(|e| e.id == id).map(change)).await;
+    if let Err(e) = done {
+        warn!(guild = %guild_id, event = id, error = ?e, "Etkinlik kaydedilemedi");
+    }
+}
+
+/// Hatırlatması ve yeni duyurusu gönderilecek etkinlikler; ikisi de gönderilmiş sayılır. Eskiler silinir, tekrarlananlar
+/// sonraki tarihe taşınır.
+fn take_due(settings: &mut EventSettings, now: i64) -> (Vec<Event>, Vec<Event>) {
+    settings.polls.retain(|p| !p.stale(now));
+    settings.events.retain_mut(|e| !e.old(now) || e.roll_forward(now));
+    let (mut reminders, mut fresh) = (Vec::new(), Vec::new());
+    for event in &mut settings.events {
+        if event.due(now) {
+            event.reminded = true;
+            reminders.push(event.clone());
+        }
+        if std::mem::take(&mut event.unannounced) {
+            fresh.push(event.clone());
+        }
+    }
+    (reminders, fresh)
 }
 
 /// Hatırlatmaları gönderir ve geçmiş etkinlikleri temizler.
@@ -682,38 +738,19 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                 let now = serenity::Timestamp::now().unix_timestamp();
                 for guild_id in ctx.cache.guilds() {
                     let Ok(current) = settings.get::<EventSettings>(&db, guild_id).await else { continue };
-                    let due = |e: &Event| !e.reminded && e.start > now && e.start - now <= REMIND_BEFORE_SECS;
-                    let old = |e: &Event| now - e.start > FORGET_AFTER_SECS;
-                    let stale_poll = |p: &TimePoll| now - p.created > POLL_TTL_SECS;
-                    if !current.events.iter().any(|e| due(e) || old(e)) && !current.polls.iter().any(stale_poll) {
+                    if !current.events.iter().any(|e| e.due(now) || e.old(now) || e.unannounced) && !current.polls.iter().any(|p| p.stale(now)) {
                         continue;
                     }
-                    let mut updated = (*current).clone();
-                    let reminders: Vec<Event> = updated.events.iter().filter(|e| due(e)).cloned().collect();
-                    updated.polls.retain(|p| !stale_poll(p));
-                    // Tekrarlananlar silinmez, sonraki tarihe taşınır (eski duyuru ve kopya aşağıda yenilenir).
-                    let mut rolled: Vec<Event> = Vec::new();
-                    for event in &mut updated.events {
-                        if old(event) {
-                            let before = event.clone();
-                            if event.roll_forward(now) {
-                                rolled.push(before);
-                            }
+                    // Önce "gönderildi" yazılır: gönderim uzun sürse bile iki kez hatırlatılmaz.
+                    let (reminders, fresh) = match settings.update(&db, guild_id, |s: &mut EventSettings| take_due(s, now)).await {
+                        Ok(taken) => taken,
+                        Err(e) => {
+                            warn!(guild = %guild_id, error = ?e, "Etkinlik durumu kaydedilemedi");
+                            continue;
                         }
-                    }
-                    updated.events.retain(|e| !old(e));
-                    for event in &mut updated.events {
-                        if due(event) {
-                            event.reminded = true;
-                        }
-                    }
-                    // Önce "hatırlatıldı" yazılır: gönderim uzun sürse bile iki kez hatırlatılmaz.
-                    if let Err(e) = settings.set(&db, guild_id, updated).await {
-                        warn!(guild = %guild_id, error = ?e, "Etkinlik durumu kaydedilemedi");
-                        continue;
-                    }
-                    for before in rolled {
-                        repost(&ctx.http, &db, &settings, guild_id, &before).await;
+                    };
+                    for event in fresh {
+                        repost(&ctx.http, &db, &settings, guild_id, &event).await;
                     }
                     for event in reminders {
                         let users: Vec<UserId> = event.attendees().iter().take(MAX_PINGS).filter(|u| **u != 0).map(|u| UserId::new(*u)).collect();
@@ -722,7 +759,12 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                         let message = CreateMessage::new().content(text.chars().take(1900).collect::<String>()).allowed_mentions(CreateAllowedMentions::new().users(users));
                         match ChannelId::new(event.channel.max(1)).send_message(&ctx.http, message).await {
                             Ok(_) => info!(guild = %guild_id, event = event.id, "Etkinlik hatırlatıldı"),
-                            Err(e) => warn!(guild = %guild_id, event = event.id, error = %e, "Etkinlik hatırlatması gönderilemedi"),
+                            Err(e) => {
+                                warn!(guild = %guild_id, event = event.id, error = %e, "Etkinlik hatırlatması gönderilemedi");
+                                if !crate::net::refused(&e) {
+                                    change_event(&db, &settings, guild_id, event.id, |e| e.reminded = false).await;
+                                }
+                            }
                         }
                     }
                 }
@@ -887,6 +929,23 @@ mod tests {
         assert!(event.roll_forward(start + 10));
         assert!(event.going.is_empty() && !event.reminded);
         Ok(())
+    }
+
+    #[test]
+    fn due_events_are_taken_once() {
+        let now = 1_800_000_000;
+        let event = |id, start, repeat| Event { id, start, repeat, tz: "Europe/Istanbul".to_owned(), going: vec![5], ..Event::default() };
+        let old = now - FORGET_AFTER_SECS - 1;
+        let mut settings = EventSettings { events: vec![event(1, now + 60, Repeat::Never), event(2, old, Repeat::Never), event(3, old, Repeat::Daily)], ..EventSettings::default() };
+        let ids = |events: &[Event]| events.iter().map(|e| e.id).collect::<Vec<_>>();
+        let (reminders, fresh) = take_due(&mut settings, now);
+        assert_eq!((ids(&reminders), ids(&fresh), ids(&settings.events)), (vec![1], vec![3], vec![1, 3]));
+        assert!(settings.events[1].start > now && settings.events[1].going.is_empty());
+        let (reminders, fresh) = take_due(&mut settings, now);
+        assert!(reminders.is_empty() && fresh.is_empty());
+        // Gönderilemeyen duyuru sonraki turda yeniden alınır.
+        settings.events[1].unannounced = true;
+        assert_eq!(ids(&take_due(&mut settings, now).1), [3]);
     }
 
     #[test]

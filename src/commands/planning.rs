@@ -187,17 +187,21 @@ async fn etkinlik_takvim(
     let Some(base) = data.public_url.public() else {
         return reply_private(ctx, "Takvim bağlantısı için panelin internetten erişilen bir `https://` adresi olmalı (WEB_PUBLIC_URL).").await;
     };
-    let mut settings = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
-    if settings.ical_token.is_empty() || renew.unwrap_or(false) {
-        settings.ical_token = uuid::Uuid::new_v4().simple().to_string();
-        data.settings.set(&data.db, guild_id, settings.clone()).await?;
-    }
+    let token = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut EventSettings| {
+            if s.ical_token.is_empty() || renew.unwrap_or(false) {
+                s.ical_token = uuid::Uuid::new_v4().simple().to_string();
+            }
+            s.ical_token.clone()
+        })
+        .await?;
     reply_private(
         ctx,
         format!(
             "📆 Takvim bağlantısı (gizli tut; bilen herkes etkinlik listesini görür):\n<{base}/takvim/{guild_id}/{}.ics>\n\
              Google Takvim → Diğer takvimler → **URL ile** ekle. Sızdıysa `/etkinlik takvim yenile:True`.",
-            settings.ical_token
+            token
         ),
     )
     .await

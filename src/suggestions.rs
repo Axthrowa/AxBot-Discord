@@ -12,7 +12,7 @@ use poise::serenity_prelude::{
     EditMessage, GuildId, Http, MessageId, User, UserId,
 };
 use sqlx::PgPool;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::db::snowflake;
 use crate::guild_config::to_id;
@@ -78,7 +78,7 @@ struct Votes {
 
 /// Öneriyi kanala gönderir, tartışma alt başlığı açar ve öneri numarasını döner.
 pub async fn create(http: &Http, db: &PgPool, guild_id: GuildId, channel: ChannelId, author: &User, content: &str) -> anyhow::Result<i32> {
-    let (id, number): (i64, i32) = sqlx::query_as(
+    let insert = sqlx::query_as(
         "INSERT INTO suggestions (guild_id, number, channel_id, author_id, content)
          VALUES ($1, (SELECT COALESCE(MAX(number), 0) + 1 FROM suggestions WHERE guild_id = $1), $2, $3, $4)
          RETURNING id, number",
@@ -87,8 +87,9 @@ pub async fn create(http: &Http, db: &PgPool, guild_id: GuildId, channel: Channe
     .bind(snowflake(channel.get())?)
     .bind(snowflake(author.id.get())?)
     .bind(content)
-    .fetch_one(db)
-    .await?;
+    .fetch_one(db);
+    // Sırayla: aynı anda gelen iki öneri aynı numarayı almasın.
+    let (id, number): (i64, i32) = crate::starboard::one_at_a_time(guild_id.get(), insert).await?;
 
     let row = Row {
         id,
@@ -112,11 +113,12 @@ pub async fn create(http: &Http, db: &PgPool, guild_id: GuildId, channel: Channe
             return Err(e.into());
         }
     };
-    sqlx::query("UPDATE suggestions SET message_id = $2 WHERE id = $1")
-        .bind(id)
-        .bind(snowflake(message.id.get())?)
-        .execute(db)
-        .await?;
+    let saved = sqlx::query("UPDATE suggestions SET message_id = $2 WHERE id = $1").bind(id).bind(snowflake(message.id.get())?).execute(db).await;
+    if let Err(e) = saved {
+        // Mesajı bilinmeyen öneri sonuçlandırılamazdı; üye yeniden gönderir.
+        let _ = message.delete(http).await;
+        return Err(e.into());
+    }
 
     let thread = CreateThread::new(format!("Öneri #{number} — tartışma"))
         .auto_archive_duration(AutoArchiveDuration::OneWeek);
@@ -181,8 +183,8 @@ pub async fn handle_button(ctx: &serenity::Context, db: &PgPool, interaction: &C
 }
 
 pub enum ReviewOutcome {
-    /// Öneren kişiye DM gönderildiyse onun ID'si.
-    Done { notified: Option<UserId> },
+    /// `notified`: DM gönderildiyse öneren kişi. `shown`: kanaldaki öneri mesajı güncellendi mi?
+    Done { notified: Option<UserId>, shown: bool },
     NotFound,
 }
 
@@ -213,16 +215,20 @@ pub async fn review(
     };
 
     let author = match to_id(Some(row.author_id)) {
-        Some(id) => UserId::new(id).to_user(http).await.ok(),
+        Some(id) => crate::net::twice(|| UserId::new(id).to_user(http)).await.ok(),
         None => None,
     };
     let votes = votes(db, row.id).await?;
+    let mut shown = false;
     if let (Some(channel), Some(message)) = (to_id(Some(row.channel_id)), to_id(row.message_id)) {
         let fallback = User::default();
         let edit = EditMessage::new()
             .embed(embed(&row, author.as_ref().unwrap_or(&fallback)))
             .components(buttons(&row, &votes));
-        ChannelId::new(channel).edit_message(http, MessageId::new(message), edit).await?;
+        match crate::net::twice(|| ChannelId::new(channel).edit_message(http, MessageId::new(message), edit.clone())).await {
+            Ok(_) => shown = true,
+            Err(e) => warn!(guild = %guild_id, suggestion = row.number, error = %e, "Öneri mesajı güncellenemedi"),
+        }
     }
 
     let mut notified = None;
@@ -237,7 +243,7 @@ pub async fn review(
             Err(e) => debug!(user = %author.id, error = %e, "Öneri sonucu DM ile gönderilemedi"),
         }
     }
-    Ok(ReviewOutcome::Done { notified })
+    Ok(ReviewOutcome::Done { notified, shown })
 }
 
 async fn votes(db: &PgPool, id: i64) -> anyhow::Result<Votes> {

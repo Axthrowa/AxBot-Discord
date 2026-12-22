@@ -687,24 +687,19 @@ async fn poll_guild(
     }
 
     // İndirme sırasında panelden değişiklik yapılmış olabilir: güncel ayar yeniden okunur.
-    let mut updated = (*settings.get::<FeedSettings>(db, guild_id).await?).clone();
-    let mut announcements = Vec::new();
-    let mut changed = false;
-    for feed in &mut updated.feeds {
-        let Some(Some(items)) = fetched.get(&feed.url) else {
-            continue;
-        };
-        let before = feed.seen.len();
-        let last = feed.seen.last().cloned();
-        let fresh = take_new(&mut feed.seen, items);
-        changed |= feed.seen.len() != before || feed.seen.last() != last.as_ref();
-        announcements.extend(fresh.into_iter().map(|item| (feed.clone(), item)));
-    }
-    if !changed {
-        return Ok(());
-    }
     // Önce görülenler yazılır: gönderim uzun sürse bile aynı paylaşım iki kez duyurulmaz.
-    settings.set(db, guild_id, updated).await?;
+    let announcements = settings
+        .update(db, guild_id, |s: &mut FeedSettings| {
+            let mut announcements = Vec::new();
+            for feed in &mut s.feeds {
+                if let Some(Some(items)) = fetched.get(&feed.url) {
+                    let fresh = take_new(&mut feed.seen, items);
+                    announcements.extend(fresh.into_iter().map(|item| (feed.clone(), item)));
+                }
+            }
+            announcements
+        })
+        .await?;
 
     let mut unsent: Vec<(u32, String)> = Vec::new();
     for (feed, item) in announcements {
@@ -722,11 +717,13 @@ async fn poll_guild(
     }
     if !unsent.is_empty() {
         // Geçici hata: görülmemiş sayılır, sonraki kontrol yeniden duyurur.
-        let mut updated = (*settings.get::<FeedSettings>(db, guild_id).await?).clone();
-        for feed in &mut updated.feeds {
-            feed.seen.retain(|seen| !unsent.iter().any(|(id, item)| *id == feed.id && item == seen));
-        }
-        settings.set(db, guild_id, updated).await?;
+        settings
+            .update(db, guild_id, |s: &mut FeedSettings| {
+                for feed in &mut s.feeds {
+                    feed.seen.retain(|seen| !unsent.iter().any(|(id, item)| *id == feed.id && item == seen));
+                }
+            })
+            .await?;
     }
     Ok(())
 }

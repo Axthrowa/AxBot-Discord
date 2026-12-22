@@ -434,9 +434,7 @@ pub fn spawn_auto(ctx: serenity::Context, db: PgPool, settings: crate::settings:
                         // Zaman ancak yedek alınınca yazılır: kesintide yedek bir ay ertelenmez, bir saat sonra yeniden denenir.
                         Ok(()) => {
                             tracing::info!(guild = %guild_id, "Otomatik sunucu yedeği alındı");
-                            // Yedek alınırken panelden aralık değişmiş olabilir: ayar yeniden okunur.
-                            let latest = settings.get::<BackupSettings>(&db, guild_id).await.unwrap_or(current);
-                            if let Err(e) = settings.set(&db, guild_id, BackupSettings { last_unix: now, ..(*latest).clone() }).await {
+                            if let Err(e) = settings.update(&db, guild_id, |s: &mut BackupSettings| s.last_unix = now).await {
                                 warn!(guild = %guild_id, error = ?e, "Otomatik yedek zamanı kaydedilemedi");
                             }
                         }

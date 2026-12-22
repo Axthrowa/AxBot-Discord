@@ -248,14 +248,14 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                         continue;
                     }
 
-                    let mut updated = (*current).clone();
-                    let due = take_due(&mut updated, now);
-
                     // Önce yeni zaman yazılır: gönderim uzun sürse bile aynı mesaj iki kez gitmez.
-                    if let Err(e) = settings.set(&db, guild_id, updated).await {
-                        warn!(guild = %guild_id, error = ?e, "Zamanlayıcı zamanı kaydedilemedi");
-                        continue;
-                    }
+                    let due = match settings.update(&db, guild_id, |s: &mut TimerSettings| take_due(s, now)).await {
+                        Ok(due) => due,
+                        Err(e) => {
+                            warn!(guild = %guild_id, error = ?e, "Zamanlayıcı zamanı kaydedilemedi");
+                            continue;
+                        }
+                    };
 
                     let mut unsent = Vec::new();
                     for timer in due {
@@ -272,12 +272,7 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                         }
                     }
                     if !unsent.is_empty() {
-                        let postponed = async {
-                            let mut updated = (*settings.get::<TimerSettings>(&db, guild_id).await?).clone();
-                            postpone(&mut updated, &unsent, now + 60);
-                            settings.set(&db, guild_id, updated).await
-                        };
-                        if let Err(e) = postponed.await {
+                        if let Err(e) = settings.update(&db, guild_id, |s: &mut TimerSettings| postpone(s, &unsent, now + 60)).await {
                             warn!(guild = %guild_id, error = ?e, "Tekrarlı mesajın yeniden denemesi kaydedilemedi");
                         }
                     }
