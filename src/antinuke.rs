@@ -243,10 +243,12 @@ async fn count_and_punish(
             kind.label()
         ));
     }
-    if tripped && settings.restore_backup && matches!(kind, Kind::ChannelDelete | Kind::RoleDelete) {
-        lines.push(restore_latest(ctx, data, guild_id).await);
-    }
+    // Uyarı, dakikalar sürebilen geri kurmayı beklemez.
     send_lines(ctx, data, guild_id, &lines).await;
+    if tripped && settings.restore_backup && matches!(kind, Kind::ChannelDelete | Kind::RoleDelete) {
+        let line = restore_latest(ctx, data, guild_id).await;
+        send_lines(ctx, data, guild_id, &[line]).await;
+    }
     if tripped {
         crate::gate::panic(ctx, data, guild_id, "yıkım koruması tetiklendi").await;
     }
@@ -334,7 +336,7 @@ async fn restore_latest(ctx: &serenity::Context, data: &Data, guild_id: GuildId)
         let bot = ctx.cache.current_user().id;
         ctx.cache.guild(guild_id).and_then(|g| g.members.get(&bot).map(|me| g.member_permissions(me))).unwrap_or_else(Permissions::empty)
     };
-    match crate::backup::restore(&ctx.http, &ctx.cache, guild_id, &snapshot, bot_permissions).await {
+    match crate::backup::restore(&ctx.http, guild_id, &snapshot, bot_permissions).await {
         Some(done) => format!(
             "♻️ #{id} numaralı yedekten **{}** rol ve **{}** kanal geri kuruldu{}.",
             done.roles,

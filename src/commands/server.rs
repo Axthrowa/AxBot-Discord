@@ -526,6 +526,7 @@ async fn oda_panel(ctx: Context<'_>) -> Result<(), Error> {
         guild_id,
         channel,
         ctx.author().id,
+        None,
     )
     .await;
     ctx.send(
@@ -550,8 +551,11 @@ async fn oda_isim(
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    channel.edit(ctx, EditChannel::new().name(name.trim())).await?;
-    reply_private(ctx, "✅ Oda adı değiştirildi. _(Discord bir kanalın adını 10 dakikada en fazla 2 kez değiştirmeye izin verir.)_").await
+    ctx.defer_ephemeral().await?;
+    match crate::tempvoice::rename(ctx.serenity_context(), channel, name.trim()).await {
+        Ok(_) => reply_private(ctx, "✅ Oda adı değiştirildi. _(Discord bir kanalın adını 10 dakikada en fazla 2 kez değiştirmeye izin verir.)_").await,
+        Err(problem) => reply_private(ctx, problem).await,
+    }
 }
 
 /// Odaya girebilecek kişi sayısını ayarlar (0 = sınırsız).
@@ -579,12 +583,7 @@ async fn oda_kilitle(ctx: Context<'_>) -> Result<(), Error> {
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    let overwrite = PermissionOverwrite {
-        allow: Permissions::empty(),
-        deny: Permissions::CONNECT,
-        kind: PermissionOverwriteType::Role(guild_id.everyone_role()),
-    };
-    channel.create_permission(ctx, overwrite).await?;
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::CONNECT, true).await?;
     reply_private(ctx, "🔒 Oda kilitlendi.").await
 }
 
@@ -595,9 +594,7 @@ async fn oda_ac(ctx: Context<'_>) -> Result<(), Error> {
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    channel
-        .delete_permission(ctx, PermissionOverwriteType::Role(guild_id.everyone_role()))
-        .await?;
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::CONNECT, false).await?;
     reply_private(ctx, "🔓 Oda herkese açıldı.").await
 }
 
@@ -620,9 +617,8 @@ async fn oda_sahiplen(ctx: Context<'_>) -> Result<(), Error> {
         return reply_private(ctx, "Oda sahibi hâlâ odada; sahiplenemezsin.").await;
     }
     let user = ctx.author().id;
-    let manage = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK | Permissions::MANAGE_CHANNELS | Permissions::MOVE_MEMBERS;
     channel
-        .create_permission(ctx, PermissionOverwrite { allow: manage, deny: Permissions::empty(), kind: PermissionOverwriteType::Member(user) })
+        .create_permission(ctx, PermissionOverwrite { allow: ROOM_MANAGE, deny: Permissions::empty(), kind: PermissionOverwriteType::Member(user) })
         .await?;
     if let Some(old) = owner {
         let _ = channel.delete_permission(ctx, PermissionOverwriteType::Member(old)).await;
@@ -738,11 +734,7 @@ async fn yt_liste(ctx: Context<'_>) -> Result<(), Error> {
 
 // ===================== Geçici oda: ek komutlar =====================
 
-const ROOM_MANAGE: Permissions = Permissions::VIEW_CHANNEL
-    .union(Permissions::CONNECT)
-    .union(Permissions::SPEAK)
-    .union(Permissions::MANAGE_CHANNELS)
-    .union(Permissions::MOVE_MEMBERS);
+use crate::tempvoice::ROOM_MANAGE;
 
 /// Hedef, oda sahibinin işlem yapabileceği biri mi? Değilse açıklama döner.
 fn room_target_problem(ctx: Context<'_>, target: &serenity::User) -> Option<&'static str> {
@@ -817,27 +809,13 @@ async fn oda_goster(ctx: Context<'_>) -> Result<(), Error> {
     set_room_visibility(ctx, true).await
 }
 
-/// @everyone için "Kanalı Gör" iznini değiştirir; kilit (Bağlan yasağı) olduğu gibi korunur.
+/// "Kanalı Gör" iznini değiştirir; kilit (Bağlan yasağı) olduğu gibi korunur.
 async fn set_room_visibility(ctx: Context<'_>, visible: bool) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    let everyone = PermissionOverwriteType::Role(guild_id.everyone_role());
-    let locked = ctx.guild().is_some_and(|g| {
-        g.channels.get(&channel).is_some_and(|c| {
-            c.permission_overwrites.iter().any(|o| o.kind == everyone && o.deny.contains(Permissions::CONNECT))
-        })
-    });
-    let mut deny = if locked { Permissions::CONNECT } else { Permissions::empty() };
-    if !visible {
-        deny |= Permissions::VIEW_CHANNEL;
-    }
-    if deny.is_empty() {
-        channel.delete_permission(ctx, everyone).await?;
-    } else {
-        channel.create_permission(ctx, PermissionOverwrite { allow: Permissions::empty(), deny, kind: everyone }).await?;
-    }
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::VIEW_CHANNEL, !visible).await?;
     reply_private(ctx, if visible { "👁️ Oda yeniden herkese görünür." } else { "🙈 Oda gizlendi." }).await
 }
 

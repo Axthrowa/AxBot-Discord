@@ -369,7 +369,7 @@ async fn yedek_yukle(
         let bot = cache.current_user().id;
         cache.guild(guild_id).and_then(|g| g.members.get(&bot).map(|me| g.member_permissions(me))).unwrap_or_else(serenity::Permissions::empty)
     };
-    let Some(done) = backup::restore(ctx.http(), cache, guild_id, &snapshot, bot_permissions).await else {
+    let Some(done) = backup::restore(ctx.http(), guild_id, &snapshot, bot_permissions).await else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
     tracing::info!(guild = %guild_id, user = %ctx.author().id, backup = numara, roles = done.roles, channels = done.channels, failed = done.failed, "Yedek geri yüklendi");
@@ -500,15 +500,18 @@ async fn sablon_yukle(
     };
 
     let _ = backup::get_template(db, kod.trim()).await;
-    let Some(done) = backup::restore(ctx.http(), cache, guild_id, &tmpl.snapshot, bot_permissions).await else {
+    let Some(done) = backup::restore(ctx.http(), guild_id, &tmpl.snapshot, bot_permissions).await else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
 
     reply_private(
         ctx,
         format!(
-            "♻️ **{}** şablonu uygulandı: **{}** rol, **{}** kanal oluşturuldu (kanal izin ezmeleri uygulandı).",
-            tmpl.name, done.roles, done.channels
+            "♻️ **{}** şablonu uygulandı: **{}** rol, **{}** kanal oluşturuldu (kanal izin ezmeleri uygulandı).{}",
+            tmpl.name,
+            done.roles,
+            done.channels,
+            if done.failed > 0 { format!(" {} öğe oluşturulamadı; komutu yeniden kullanırsan yalnız eksikler denenir.", done.failed) } else { String::new() }
         ),
     )
     .await

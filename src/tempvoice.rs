@@ -61,6 +61,105 @@ pub fn max_bitrate_kbps(tier: serenity::PremiumTier) -> u32 {
     }
 }
 
+/// Oda sahibinin (ve botun) odadaki izinleri.
+pub const ROOM_MANAGE: Permissions = Permissions::VIEW_CHANNEL
+    .union(Permissions::CONNECT)
+    .union(Permissions::SPEAK)
+    .union(Permissions::MANAGE_CHANNELS)
+    .union(Permissions::MOVE_MEMBERS);
+
+const EDIT_FAILED: &str = "❌ Oda değiştirilemedi. Botun **Kanalları Yönet** ve **İzinleri Yönet** izni olduğundan emin ol ya da biraz sonra tekrar dene.";
+const RENAME_LIMIT: &str = "⏳ Discord bir kanalın adını 10 dakikada en fazla 2 kez değiştirmeye izin verir; biraz sonra tekrar dene.";
+
+/// Yeni odanın izinleri: kategorinin izinleri (özel kategorideki oda herkese açılmasın) + sahip ve bot.
+/// Bot kendinde olmayan bir izni yazamaz; öyle bitler çıkarılır.
+fn room_overwrites(category: &[PermissionOverwrite], bot_permissions: Permissions, user: UserId, bot: UserId) -> Vec<PermissionOverwrite> {
+    let own = [user, bot].map(PermissionOverwriteType::Member);
+    let mut writable = bot_permissions | ROOM_MANAGE;
+    if !bot_permissions.administrator() {
+        writable -= Permissions::MANAGE_ROLES;
+    }
+    category
+        .iter()
+        .filter(|o| !own.contains(&o.kind))
+        .map(|o| PermissionOverwrite { allow: o.allow & writable, deny: o.deny & writable, kind: o.kind })
+        .filter(|o| !(o.allow | o.deny).is_empty())
+        .chain(own.map(|kind| PermissionOverwrite { allow: ROOM_MANAGE, deny: Permissions::empty(), kind }))
+        .collect()
+}
+
+/// `bit` izni kapalı mı: @everyone'a yasak ve hiçbir role açık değil.
+fn is_closed(overwrites: &[PermissionOverwrite], guild_id: GuildId, bit: Permissions) -> bool {
+    let everyone = PermissionOverwriteType::Role(guild_id.everyone_role());
+    overwrites.iter().any(|o| o.kind == everyone && o.deny.contains(bit))
+        && !overwrites.iter().any(|o| matches!(o.kind, PermissionOverwriteType::Role(_)) && o.allow.contains(bit))
+}
+
+/// `bit` iznini bütün rollere kapatır ya da kategorideki hâline döndürür; öbür izinler ve üye izinleri değişmez.
+fn toggled(current: &[PermissionOverwrite], category: &[PermissionOverwrite], guild_id: GuildId, bit: Permissions, close: bool) -> Vec<PermissionOverwrite> {
+    let everyone = PermissionOverwriteType::Role(guild_id.everyone_role());
+    let mut list = current.to_vec();
+    for kind in std::iter::once(everyone).chain(category.iter().map(|o| o.kind)) {
+        if matches!(kind, PermissionOverwriteType::Role(_)) && !list.iter().any(|o| o.kind == kind) {
+            list.push(PermissionOverwrite { allow: Permissions::empty(), deny: Permissions::empty(), kind });
+        }
+    }
+    for o in list.iter_mut().filter(|o| matches!(o.kind, PermissionOverwriteType::Role(_))) {
+        o.allow -= bit;
+        if close {
+            if o.kind == everyone {
+                o.deny |= bit;
+            }
+        } else {
+            o.deny -= bit;
+            if let Some(base) = category.iter().find(|c| c.kind == o.kind) {
+                o.allow |= base.allow & bit;
+                o.deny |= base.deny & bit;
+            }
+        }
+    }
+    list.retain(|o| !(o.allow | o.deny).is_empty());
+    list
+}
+
+/// Odayı kilitler / açar (`CONNECT`) ya da gizler / gösterir (`VIEW_CHANNEL`). Kanalın yeni hâlini döner.
+pub async fn set_closed(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId, bit: Permissions, close: bool) -> anyhow::Result<serenity::GuildChannel> {
+    // Önbellek az önce verilen bir yasağı henüz görmemiş olabilir; izinler tazesinden değiştirilir.
+    let fresh = ctx.http.get_channel(channel).await?.guild().ok_or_else(|| anyhow::anyhow!("oda bir sunucu kanalı değil"))?;
+    let category = category_overwrites(ctx, guild_id, fresh.parent_id);
+    Ok(channel.edit(ctx, EditChannel::new().permissions(toggled(&fresh.permission_overwrites, &category, guild_id, bit, close))).await?)
+}
+
+fn category_overwrites(ctx: &serenity::Context, guild_id: GuildId, category: Option<ChannelId>) -> Vec<PermissionOverwrite> {
+    category
+        .and_then(|id| ctx.cache.guild(guild_id).and_then(|g| g.channels.get(&id).map(|c| c.permission_overwrites.clone())))
+        .unwrap_or_default()
+}
+
+/// Odanın adını değiştirir. Discord'un ad sınırı dolduysa dakikalarca beklemek yerine açıklama döner.
+pub async fn rename(ctx: &serenity::Context, channel: ChannelId, name: &str) -> Result<serenity::GuildChannel, &'static str> {
+    match tokio::time::timeout(Duration::from_secs(10), channel.edit(ctx, EditChannel::new().name(name))).await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(e)) => {
+            warn!(channel = %channel, error = %e, "Geçici odanın adı değiştirilemedi");
+            Err(EDIT_FAILED)
+        }
+        Err(_) => Err(RENAME_LIMIT),
+    }
+}
+
+/// Kanalı siler. Kanal artık yoksa `true`; silinemediyse `false` (kayıt durmalı, yoksa oda sonsuza dek kalır).
+async fn remove_channel(http: &serenity::Http, channel: ChannelId) -> bool {
+    match channel.delete(http).await {
+        Ok(_) => true,
+        Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|s| s.as_u16() == 404) => true,
+        Err(e) => {
+            warn!(channel = %channel, error = %e, "Geçici oda silinemedi");
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Room {
     guild_id: GuildId,
@@ -168,7 +267,8 @@ impl TempVoice {
             let _ = self.forget(db, room).await;
         }
 
-        let (category, display, avatar_url, max_kbps) = {
+        let bot_id = ctx.cache.current_user().id;
+        let (category, display, avatar_url, max_kbps, bot_permissions) = {
             let guild = ctx.cache.guild(guild_id);
             let max_kbps = guild.as_ref().map_or(96, |g| max_bitrate_kbps(g.premium_tier));
             let category = guild.as_ref().and_then(|g| g.channels.get(&hub)).and_then(|c| c.parent_id);
@@ -179,27 +279,11 @@ impl TempVoice {
             let avatar = member.and_then(|m| m.user.avatar_url()).unwrap_or_else(|| {
                 guild.as_ref().and_then(|g| g.members.get(&user)).and_then(|m| m.user.avatar_url()).unwrap_or_default()
             });
-            (category, display, avatar, max_kbps)
+            let bot_permissions = guild.as_ref().and_then(|g| g.members.get(&bot_id).map(|me| g.member_permissions(me))).unwrap_or(ROOM_MANAGE);
+            (category, display, avatar, max_kbps, bot_permissions)
         };
 
-        let manage = Permissions::VIEW_CHANNEL
-            | Permissions::CONNECT
-            | Permissions::SPEAK
-            | Permissions::MANAGE_CHANNELS
-            | Permissions::MOVE_MEMBERS;
-        let bot_id = ctx.cache.current_user().id;
-        let overwrites = vec![
-            PermissionOverwrite {
-                allow: manage,
-                deny: Permissions::empty(),
-                kind: PermissionOverwriteType::Member(user),
-            },
-            PermissionOverwrite {
-                allow: manage,
-                deny: Permissions::empty(),
-                kind: PermissionOverwriteType::Member(bot_id),
-            },
-        ];
+        let overwrites = room_overwrites(&category_overwrites(ctx, guild_id, category), bot_permissions, user, bot_id);
         let number = self.rooms.iter().filter(|r| r.guild_id == guild_id).count() + 1;
         let mut builder = CreateChannel::new(defaults.room_name(&display, number))
             .kind(ChannelType::Voice)
@@ -216,12 +300,10 @@ impl TempVoice {
         }
         let channel = guild_id.create_channel(ctx, builder).await?;
         self.rooms.insert(channel.id, Room { guild_id, owner: user, created: Instant::now(), used: false });
-        sqlx::query("INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES ($1, $2, $3)")
-            .bind(snowflake(channel.id.get())?)
-            .bind(snowflake(guild_id.get())?)
-            .bind(snowflake(user.get())?)
-            .execute(db)
-            .await?;
+        // Kayıt yazılamasa da oda çalışır ve boşalınca silinir; yalnız yeniden başlatma onu unutur.
+        if let Err(e) = remember(db, channel.id, guild_id, user).await {
+            warn!(guild = %guild_id, channel = %channel.id, error = ?e, "Geçici oda kaydedilemedi");
+        }
 
         match guild_id.move_member(ctx, user, channel.id).await {
             Ok(_) => {
@@ -285,11 +367,12 @@ impl TempVoice {
                 .collect(),
             None => return 0,
         };
-        let count = empty.len();
+        let mut count = 0;
         for channel in empty {
-            if let Err(e) = channel.delete(ctx).await {
-                debug!(channel = %channel, error = %e, "Geçici oda silinemedi");
+            if !remove_channel(&ctx.http, channel).await {
+                continue;
             }
+            count += 1;
             if let Err(e) = self.forget(db, channel).await {
                 warn!(error = ?e, "Geçici oda kaydı silinemedi");
             }
@@ -308,12 +391,24 @@ impl TempVoice {
     }
 }
 
+async fn remember(db: &PgPool, channel: ChannelId, guild_id: GuildId, owner: UserId) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES ($1, $2, $3)")
+        .bind(snowflake(channel.get())?)
+        .bind(snowflake(guild_id.get())?)
+        .bind(snowflake(owner.get())?)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Görseldeki ayar kartını üretir: (Embed, Bileşenler).
+/// `fresh`: az önce değiştirilen kanalın yeni hâli (önbelleğe henüz işlenmemiş olabilir).
 pub async fn build_settings_card(
     ctx: &serenity::Context,
     guild_id: GuildId,
     channel_id: ChannelId,
     owner_id: UserId,
+    fresh: Option<&serenity::GuildChannel>,
 ) -> (CreateEmbed, Vec<CreateActionRow>) {
     let (display, avatar_url, member_count, user_limit, is_locked) = {
         let guild = ctx.cache.guild(guild_id);
@@ -330,15 +425,10 @@ pub async fn build_settings_card(
             .map(|g| g.voice_states.values().filter(|vs| vs.channel_id == Some(channel_id)).count())
             .unwrap_or(0);
 
-        let channel = guild.as_ref().and_then(|g| g.channels.get(&channel_id));
+        let channel = fresh.or_else(|| guild.as_ref().and_then(|g| g.channels.get(&channel_id)));
         let limit = channel.and_then(|c| c.user_limit).unwrap_or(0);
 
-        let locked = channel.is_some_and(|c| {
-            c.permission_overwrites.iter().any(|ow| {
-                ow.kind == PermissionOverwriteType::Role(guild_id.everyone_role())
-                    && ow.deny.contains(Permissions::CONNECT)
-            })
-        });
+        let locked = channel.is_some_and(|c| is_closed(&c.permission_overwrites, guild_id, Permissions::CONNECT));
 
         (display, avatar, count, limit, locked)
     };
@@ -403,6 +493,18 @@ pub async fn build_settings_card(
     (embed, components)
 }
 
+/// Değişiklikten sonraki kart; değişiklik yapılamadıysa nedeni üstünde yazar.
+async fn updated_card(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    owner: UserId,
+    changed: Result<serenity::GuildChannel, &'static str>,
+) -> EditInteractionResponse {
+    let (embed, components) = build_settings_card(ctx, guild_id, channel_id, owner, changed.as_ref().ok()).await;
+    EditInteractionResponse::new().content(changed.err().unwrap_or_default()).embed(embed).components(components)
+}
+
 /// "Kendi odanı oluştur" panel mesajı (ekran görüntüsündeki en üstteki mesaj).
 pub fn build_main_hub_message() -> (CreateEmbed, Vec<CreateActionRow>) {
     let embed = CreateEmbed::new()
@@ -462,7 +564,12 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
             .create_response(ctx, CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true)))
             .await?;
         let defaults = data.settings.get::<TempVoiceSettings>(&data.db, guild_id).await.unwrap_or_default();
-        let channel_id = match data.tempvoice.open_room(ctx, &data.db, &defaults, guild_id, hub, user, interaction.member.as_ref()).await {
+        // Düğmeye iki kez basılırsa iki oda açılmasın.
+        let opened = {
+            let _guard = data.tempvoice.lock.lock().await;
+            data.tempvoice.open_room(ctx, &data.db, &defaults, guild_id, hub, user, interaction.member.as_ref()).await
+        };
+        let channel_id = match opened {
             Ok(c) => c,
             Err(e) => {
                 warn!(guild = %guild_id, error = ?e, "Geçici oda açılamadı");
@@ -503,7 +610,7 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
             return Ok(());
         };
 
-        let (embed, components) = build_settings_card(ctx, guild_id, channel_id, user).await;
+        let (embed, components) = build_settings_card(ctx, guild_id, channel_id, user, None).await;
         let reply = CreateInteractionResponseMessage::new()
             .embed(embed)
             .components(components)
@@ -527,7 +634,7 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
             return Ok(());
         }
 
-        let (embed, components) = build_settings_card(ctx, guild_id, channel_id, user).await;
+        let (embed, components) = build_settings_card(ctx, guild_id, channel_id, user, None).await;
         let reply = CreateInteractionResponseMessage::new()
             .embed(embed)
             .components(components)
@@ -547,31 +654,18 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
 
     match action {
         "lock" => {
-            let is_locked = {
-                let guild = ctx.cache.guild(guild_id);
-                guild.as_ref().and_then(|g| g.channels.get(&channel_id)).is_some_and(|c| {
-                    c.permission_overwrites.iter().any(|ow| {
-                        ow.kind == PermissionOverwriteType::Role(guild_id.everyone_role())
-                            && ow.deny.contains(Permissions::CONNECT)
-                    })
-                })
-            };
-
-            if is_locked {
-                let _ = channel_id.delete_permission(ctx, PermissionOverwriteType::Role(guild_id.everyone_role())).await;
-            } else {
-                let overwrite = PermissionOverwrite {
-                    allow: Permissions::empty(),
-                    deny: Permissions::CONNECT,
-                    kind: PermissionOverwriteType::Role(guild_id.everyone_role()),
-                };
-                let _ = channel_id.create_permission(ctx, overwrite).await;
-            }
-
-            let (embed, components) = build_settings_card(ctx, guild_id, channel_id, interaction.user.id).await;
+            // Discord'a birkaç istek gider; önce yanıt verilir ki etkileşim zaman aşımına düşmesin.
             interaction.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
-            let edit = EditInteractionResponse::new().embed(embed).components(components);
-            interaction.edit_response(ctx, edit).await?;
+            let locked = ctx
+                .cache
+                .guild(guild_id)
+                .and_then(|g| g.channels.get(&channel_id).map(|c| is_closed(&c.permission_overwrites, guild_id, Permissions::CONNECT)))
+                .unwrap_or(false);
+            let changed = set_closed(ctx, guild_id, channel_id, Permissions::CONNECT, !locked).await.map_err(|e| {
+                warn!(channel = %channel_id, error = %e, "Geçici oda kilidi değiştirilemedi");
+                EDIT_FAILED
+            });
+            interaction.edit_response(ctx, updated_card(ctx, guild_id, channel_id, interaction.user.id, changed).await).await?;
         }
         "limit" => {
             let modal = CreateModal::new(format!("{PREFIX}modal_limit:{channel_id}"), "Kişi Sayısı Sınırı")
@@ -596,11 +690,13 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
             interaction.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
         }
         "confirm_delete" => {
-            let _ = channel_id.delete(ctx).await;
-            let _ = data.tempvoice.forget(&data.db, channel_id).await;
-            let reply = CreateInteractionResponseMessage::new()
-                .content("🗑️ Odan kapatıldı.")
-                .ephemeral(true);
+            let text = if remove_channel(&ctx.http, channel_id).await {
+                let _ = data.tempvoice.forget(&data.db, channel_id).await;
+                "🗑️ Odan kapatıldı."
+            } else {
+                "❌ Oda kapatılamadı. Botun **Kanalları Yönet** izni olduğundan emin ol ya da biraz sonra tekrar dene."
+            };
+            let reply = CreateInteractionResponseMessage::new().content(text).ephemeral(true);
             interaction.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
         }
         "select_user" => {
@@ -645,10 +741,11 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
                 deny: Permissions::empty(),
                 kind: PermissionOverwriteType::Member(target),
             };
-            let _ = channel_id.create_permission(ctx, ow).await;
-            let reply = CreateInteractionResponseMessage::new()
-                .content(format!("✅ <@{target}> kullanıcısına odaya giriş izni verildi."))
-                .ephemeral(true);
+            let text = match channel_id.create_permission(ctx, ow).await {
+                Ok(()) => format!("✅ <@{target}> kullanıcısına odaya giriş izni verildi."),
+                Err(_) => EDIT_FAILED.to_owned(),
+            };
+            let reply = CreateInteractionResponseMessage::new().content(text).ephemeral(true);
             interaction.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
         }
         "perm_kick" => {
@@ -670,13 +767,15 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
                 deny: Permissions::CONNECT,
                 kind: PermissionOverwriteType::Member(target),
             };
-            let _ = channel_id.create_permission(ctx, ow).await;
+            let banned = channel_id.create_permission(ctx, ow).await;
             if in_room(ctx, guild_id, channel_id, target) {
                 let _ = guild_id.disconnect_member(ctx, target).await;
             }
-            let reply = CreateInteractionResponseMessage::new()
-                .content(format!("🚫 <@{target}> artık odana giremez."))
-                .ephemeral(true);
+            let text = match banned {
+                Ok(()) => format!("🚫 <@{target}> artık odana giremez."),
+                Err(_) => EDIT_FAILED.to_owned(),
+            };
+            let reply = CreateInteractionResponseMessage::new().content(text).ephemeral(true);
             interaction.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
         }
         _ => {}
@@ -729,21 +828,17 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
     match action {
         "modal_limit" => {
             let limit = value.trim().parse::<u32>().unwrap_or(0).min(99);
-            let _ = channel_id.edit(ctx, EditChannel::new().user_limit(limit)).await;
-            let (embed, components) = build_settings_card(ctx, guild_id, channel_id, modal.user.id).await;
             modal.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
-            let edit = EditInteractionResponse::new().embed(embed).components(components);
-            modal.edit_response(ctx, edit).await?;
+            let changed = channel_id.edit(ctx, EditChannel::new().user_limit(limit)).await.map_err(|_| EDIT_FAILED);
+            modal.edit_response(ctx, updated_card(ctx, guild_id, channel_id, modal.user.id, changed).await).await?;
         }
         "modal_rename" => {
+            modal.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
             let name = value.trim();
             if !name.is_empty() {
-                let _ = channel_id.edit(ctx, EditChannel::new().name(name)).await;
+                let changed = rename(ctx, channel_id, name).await;
+                modal.edit_response(ctx, updated_card(ctx, guild_id, channel_id, modal.user.id, changed).await).await?;
             }
-            let (embed, components) = build_settings_card(ctx, guild_id, channel_id, modal.user.id).await;
-            modal.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
-            let edit = EditInteractionResponse::new().embed(embed).components(components);
-            modal.edit_response(ctx, edit).await?;
         }
         _ => {}
     }
@@ -763,5 +858,42 @@ mod settings_tests {
         assert_eq!(custom.room_name("Ali", 3), "🎮 Oda #3 · Ali");
         assert_eq!(max_bitrate_kbps(serenity::PremiumTier::Tier0), 96);
         assert_eq!(max_bitrate_kbps(serenity::PremiumTier::Tier2), 256);
+    }
+
+    #[test]
+    fn rooms_keep_the_privacy_of_their_category() {
+        let (guild, staff, user, bot) = (GuildId::new(1), serenity::RoleId::new(5), UserId::new(7), UserId::new(8));
+        let (view, connect, none) = (Permissions::VIEW_CHANNEL, Permissions::CONNECT, Permissions::empty());
+        let role = |id, allow, deny| PermissionOverwrite { allow, deny, kind: PermissionOverwriteType::Role(id) };
+        let everyone = guild.everyone_role();
+        let category = [role(everyone, none, view | connect), role(staff, view | connect | Permissions::MANAGE_ROLES, none)];
+
+        let room = room_overwrites(&category, Permissions::empty(), user, bot);
+        assert!(room.contains(&role(everyone, none, view | connect)), "özel kategorideki oda herkese açılmaz");
+        assert!(room.contains(&role(staff, view | connect, none)), "botun veremeyeceği izin çıkarılır");
+        assert_eq!(room.len(), 4);
+
+        // Kilit, kategoride izinli rolü de dışarıda bırakır; açılınca kategorinin izinleri aynen döner.
+        assert!(!is_closed(&room, guild, connect));
+        let locked = toggled(&room, &category, guild, connect, true);
+        assert!(is_closed(&locked, guild, connect) && !is_closed(&locked, guild, view));
+        assert_eq!(toggled(&locked, &category, guild, connect, false), room);
+
+        // Herkese açık kategoride kilit @everyone kaydını ekler, açılınca kaldırır; verilen üye yasağı kalır.
+        let banned = PermissionOverwrite { allow: none, deny: connect, kind: PermissionOverwriteType::Member(UserId::new(9)) };
+        let mut open = room_overwrites(&[], none, user, bot);
+        open.push(banned.clone());
+        let locked = toggled(&open, &[], guild, connect, true);
+        assert!(is_closed(&locked, guild, connect) && locked.contains(&banned));
+        assert_eq!(toggled(&locked, &[], guild, connect, false), open);
+    }
+
+    #[tokio::test]
+    async fn rooms_that_could_not_be_deleted_are_remembered() -> anyhow::Result<()> {
+        use crate::net::tests::fake_discord;
+        assert!(!remove_channel(&fake_discord(None).await?, ChannelId::new(3)).await);
+        assert!(!remove_channel(&fake_discord(Some("403 Forbidden")).await?, ChannelId::new(3)).await);
+        assert!(remove_channel(&fake_discord(Some("404 Not Found")).await?, ChannelId::new(3)).await);
+        Ok(())
     }
 }

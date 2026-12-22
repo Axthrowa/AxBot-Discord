@@ -584,8 +584,11 @@ async fn handle_inner(
         }
         serenity::FullEvent::ChannelDelete { channel, .. } => {
             eventlog::channel_deleted(ctx, data, channel).await;
-            crate::antinuke::record(ctx, data, channel.guild_id, crate::antinuke::Kind::ChannelDelete, None).await;
-            crate::antinuke::keep_channel(ctx, data, channel).await;
+            // Aynı anda: yedekten geri kurma, koruyucunun açtığı kanalı görsün de ikincisini açmasın.
+            tokio::join!(
+                crate::antinuke::record(ctx, data, channel.guild_id, crate::antinuke::Kind::ChannelDelete, None),
+                crate::antinuke::keep_channel(ctx, data, channel)
+            );
             crate::cleanup::channel_deleted(ctx, data, channel.guild_id, channel.id).await;
             tickets::on_channel_deleted(&data.db, channel.id).await?;
             crate::statchannels::on_channel_deleted(&data.db, channel.id).await?;
