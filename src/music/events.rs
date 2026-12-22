@@ -21,6 +21,8 @@ pub enum TrackNotice {
     /// Sesi çalınabilir oldu (`/çal` ölçümü).
     Audible,
     Started,
+    /// Döngüdeki şarkı bitti, baştan başlıyor.
+    Looped,
     Ended,
     Failed,
 }
@@ -93,6 +95,12 @@ impl EventHandler for TrackNotifier {
                                 tokio::spawn(Shared::autoplay_after(Arc::clone(&music), Arc::clone(&self.http), current, true));
                             }
                         }
+                    }
+                }
+                TrackNotice::Looped => {
+                    if let Some(guild) = music.tracks.get(&id).map(|t| t.guild_id) {
+                        music.position_offsets.entry(guild).or_default().restart(state.position);
+                        super::announce_change(guild);
                     }
                 }
                 TrackNotice::Ended => {

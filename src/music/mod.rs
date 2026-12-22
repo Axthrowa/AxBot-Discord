@@ -75,8 +75,10 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CARD_REFRESH: Duration = Duration::from_secs(12);
 /// Kart görselinin dosya adı (her düzenlemede değiştirilir).
 const CARD_FILE: &str = "kart.jpg";
-/// Sıraya ekleme mesajlarından sonra kart en alta taşınmadan önce beklenen süre (arka arkaya eklemelerde bir kez taşınır).
+/// Yeni mesajdan sonra kart en alta taşınmadan önce beklenen süre (arka arkaya mesajlarda bir kez taşınır).
 const CARD_BUMP_DELAY: Duration = Duration::from_secs(3);
+/// Sohbet hiç durmuyorsa kart en geç bu kadar sonra taşınır.
+const CARD_BUMP_LIMIT: Duration = Duration::from_secs(15);
 /// Otomatik çalmada tekrar etmesin diye hatırlanan son şarkı sayısı.
 const HISTORY_LEN: usize = 200;
 /// "Önceki şarkı" için saklanan biten şarkı sayısı.
@@ -192,7 +194,7 @@ pub struct Shared {
     /// Sunucudaki son "şimdi çalıyor" kartı; yenisi gelince eskisinin butonları kaldırılır.
     cards: DashMap<GuildId, (ChannelId, serenity::MessageId)>,
     /// Kartı en alta taşıma isteklerinin sayacı: yalnız son istek taşır.
-    card_bumps: DashMap<GuildId, u64>,
+    card_bumps: DashMap<GuildId, CardBump>,
     /// Kartını canlı güncelleyen görevi çalışan sunucular (sunucu başına tek görev).
     card_tasks: dashmap::DashSet<GuildId>,
     /// Otomatik çalma sorgusu çalışan sunucular (çift istek/çakışma engeli).
@@ -211,8 +213,8 @@ pub struct Shared {
     filters: filters::Filters,
     /// Şu an sarılan parçalar: sarma başarısız olursa "çalınamadı" denmez, `seek_to` şarkıyı yeniden açar.
     pub(crate) seeking: dashmap::DashSet<Uuid>,
-    /// seek_to ile atlanan saniye ofseti (kart ve panel senkronizasyonu).
-    pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
+    /// Çalan şarkının başlangıç noktası (sarma ve döngü sonrası; kart ve panel konumu bununla sayılır).
+    pub(crate) position_offsets: Arc<DashMap<GuildId, Offset>>,
     /// Durumu yazılan ses kanalı: (kanal, yazılan metin, istemci); ayrılınca silinir.
     voice_status: DashMap<GuildId, (ChannelId, String, Arc<serenity::Http>)>,
     /// Bit hızı yükseltilen ses kanalı (ayrılınca eski değerine döner).
@@ -259,15 +261,11 @@ impl Shared {
         )
     }
 
-    /// Sunucu için aktif parça sarma (seek_to) saniye ofseti.
-    pub fn position_offset_of(&self, guild_id: GuildId) -> Duration {
-        self.position_offsets.get(&guild_id).map(|o| *o).unwrap_or(Duration::ZERO)
-    }
-
     /// Şarkının içindeki gerçek konum (kart, `/müzik şimdi`, sarma hep bunu kullanır): songbird'ün saydığı
     /// çalma süresi × filtre hızı + sarma ofseti, şarkı süresiyle sınırlı.
     pub fn track_position(&self, guild_id: GuildId, played: Duration, info: &TrackInfo) -> Duration {
-        position_in_song(played, self.position_offset_of(guild_id), info.filter.get().speed(), info.duration)
+        let offset = self.position_offsets.get(&guild_id).map(|o| *o).unwrap_or_default();
+        position_in_song(offset.since(played), offset.at, info.filter.get().speed(), info.duration)
     }
 
     /// Şarkı sunucuda engelliyse üyeye gösterilecek açıklama.
@@ -753,13 +751,13 @@ impl Music {
         };
 
         // Yol A: songbird'ün kendi sarması. Başarısız olursa songbird şarkıyı DÜŞÜRÜR; bu yüzden yalnızca kaynak
-        // geri sarılabilirken (RAM'de, adressiz ya da daha açılmamış) ve filtre yokken denenir. Ofseti olan
+        // geri sarılabilirken (RAM'de, adressiz ya da daha açılmamış) ve filtre yokken denenir. Yeniden açılan
         // şarkı ffmpeg akışıdır: baştan değil sarıldığı yerden başlar, songbird onu yanlış yere sarar.
         let seekable = info.url.as_deref().is_none_or(|url| cache::get_cached_audio(url).is_some())
             || state.ready != songbird::tracks::ReadyState::Playable;
         let plain = current_filter == filters::Filter::Off && info.filter.get() == filters::Filter::Off;
         let mut died = false;
-        if plain && seekable && !self.position_offsets.contains_key(&guild_id) {
+        if plain && seekable && !self.position_offsets.get(&guild_id).is_some_and(|o| o.reopened) {
             let result = {
                 let _held = SeekHold::new(&self.seeking, uuid);
                 current.seek_async(target).await
@@ -795,10 +793,19 @@ impl Music {
         let mut handler = call.lock().await;
         // Yeni akış seçili filtreyle açıldı: konum bu filtrenin hızıyla sayılır.
         info.filter = filters::Applied::new(current_filter);
+        // Akış geri sarılamaz: döngü şarkıyı baştan bu kaynakla açar.
+        let again = info.url.clone().map(|url| self.lazy_track(url, String::new(), None, None, info.requester, guild_id).0);
+        let input = match (input, again.map(|again| filters::wrap(again, guild_id, &self.filters, &info.filter))) {
+            (Input::Live(live, _), Some(Input::Lazy(again))) => Input::Live(live, Some(again)),
+            (input, _) => input,
+        };
         let Some(handle) = self.replace_current(&mut handler, http, uuid, died, input, info) else {
             return Err(SONG_CHANGED.to_owned());
         };
-        self.position_offsets.insert(guild_id, target);
+        self.position_offsets.insert(guild_id, Offset { at: target, played: Duration::ZERO, reopened: true });
+        if state.loops != songbird::tracks::LoopState::default() {
+            let _ = handle.enable_loop();
+        }
         // Sıraya eklenen parça duraklatılmış gelir ve öne alınanı songbird başlatmaz.
         if state.playing != songbird::tracks::PlayMode::Pause {
             let _ = handle.play();
@@ -849,6 +856,7 @@ impl Music {
         }
         for (event, notice) in [
             (TrackEvent::Play, TrackNotice::Started),
+            (TrackEvent::Loop, TrackNotice::Looped),
             (TrackEvent::End, TrackNotice::Ended),
             (TrackEvent::Error, TrackNotice::Failed),
         ] {
@@ -1090,23 +1098,27 @@ impl Music {
         Shared::post_card(Arc::clone(&self.0), Arc::clone(http), guild_id).await
     }
 
+    /// Kartın kanalına mesaj yazıldı: kart en altta kalsın. Kartın kendi mesajı (iki çalarınki de) sayılmaz.
+    pub fn on_chat_message(&self, http: &Arc<Http>, guild_id: GuildId, msg: &serenity::Message) {
+        if !msg.attachments.iter().any(|a| a.filename == CARD_FILE) {
+            self.bump_card(http, guild_id, msg.channel_id);
+        }
+    }
+
     /// Kart bu kanaldaysa kısa bir beklemeden sonra en alta yeniden gönderilir (sohbet kartı yukarı itmesin).
     /// Bekleme içinde yeni istek gelirse yalnız sonuncusu taşır.
     pub fn bump_card(&self, http: &Arc<Http>, guild_id: GuildId, channel: ChannelId) {
-        if self.cards.get(&guild_id).is_none_or(|card| card.0 != channel) {
+        let Some(card) = self.cards.get(&guild_id).map(|c| *c).filter(|c| c.0 == channel) else {
             return;
-        }
-        let ticket = {
-            let mut count = self.card_bumps.entry(guild_id).or_insert(0);
-            *count += 1;
-            *count
         };
+        let ticket = self.card_bumps.entry(guild_id).or_default().ask(std::time::Instant::now());
         let (shared, http) = (Arc::clone(&self.0), Arc::clone(http));
         tokio::spawn(async move {
             tokio::time::sleep(CARD_BUMP_DELAY).await;
-            let latest = shared.card_bumps.get(&guild_id).is_some_and(|c| *c == ticket);
-            if latest && shared.cards.get(&guild_id).is_some_and(|card| card.0 == channel) {
-                Shared::post_card(shared, http, guild_id).await;
+            let due = shared.card_bumps.get_mut(&guild_id).is_some_and(|mut b| b.take(ticket, std::time::Instant::now()));
+            // Kart bu arada yeniden gönderildiyse zaten en alttadır.
+            if due && shared.cards.get(&guild_id).is_some_and(|c| *c == card) {
+                Shared::move_card(&shared, &http, guild_id, card).await;
             }
         });
     }
@@ -2069,15 +2081,9 @@ impl Shared {
         let Some(channel) = this.text_channels.get(&guild_id).map(|c| *c) else {
             return false;
         };
-        let Some((jpeg, content, buttons)) = this.render_card(&http, guild_id).await else {
+        let Some(message) = this.card_message(&http, guild_id).await else {
             return false;
         };
-        let message = serenity::CreateMessage::new()
-            .content(content)
-            // Şarkı adları yükleyenin elinde: içindeki @everyone / rol etiketleri kimseyi çağırmasın.
-            .allowed_mentions(serenity::CreateAllowedMentions::new())
-            .add_file(serenity::CreateAttachment::bytes(jpeg, CARD_FILE))
-            .components(buttons);
         match channel.send_message(&http, message).await {
             Ok(sent) => {
                 Self::replace_card(&this, &http, guild_id, channel, sent.id).await;
@@ -2088,6 +2094,39 @@ impl Shared {
                 false
             }
         }
+    }
+
+    async fn card_message(&self, http: &Http, guild_id: GuildId) -> Option<serenity::CreateMessage> {
+        let (jpeg, content, buttons) = self.render_card(http, guild_id).await?;
+        Some(
+            serenity::CreateMessage::new()
+                .content(content)
+                // Şarkı adları yükleyenin elinde: içindeki @everyone / rol etiketleri kimseyi çağırmasın.
+                .allowed_mentions(serenity::CreateAllowedMentions::new())
+                .add_file(serenity::CreateAttachment::bytes(jpeg, CARD_FILE))
+                .components(buttons),
+        )
+    }
+
+    /// Kartı kanalın en altına taşır: yenisi (bildirimsiz) gönderilir, sonra eskisi silinir. Gönderilemezse eskisi kalır.
+    async fn move_card(this: &Arc<Self>, http: &Http, guild_id: GuildId, old: (ChannelId, serenity::MessageId)) {
+        let Some(message) = this.card_message(http, guild_id).await else { return };
+        let sent = match old.0.send_message(http, message.flags(serenity::MessageFlags::SUPPRESS_NOTIFICATIONS)).await {
+            Ok(sent) => sent.id,
+            Err(e) => {
+                debug!(channel = %old.0, error = %e, "Şarkı kartı en alta taşınamadı");
+                return;
+            }
+        };
+        // Gönderilirken yeni şarkının kartı geldiyse o kalır, bu silinir.
+        let moved = this.cards.get_mut(&guild_id).is_some_and(|mut card| {
+            let same = *card == old;
+            if same {
+                card.1 = sent;
+            }
+            same
+        });
+        delete_card(http, old.0, if moved { old.1 } else { sent }).await;
     }
 
     /// Sıradaki parçayı arka planda önceden çözümler ve RAM önbelleğine indirir (şarkı geçişini anında ve sıfır gecikmeli yapar).
@@ -2335,6 +2374,7 @@ impl Shared {
             for (event, notice) in [
                 (TrackEvent::Playable, TrackNotice::Audible),
                 (TrackEvent::Play, TrackNotice::Started),
+                (TrackEvent::Loop, TrackNotice::Looped),
                 (TrackEvent::End, TrackNotice::Ended),
                 (TrackEvent::Error, TrackNotice::Failed),
             ] {
@@ -2480,6 +2520,30 @@ impl Drop for SeekHold<'_> {
     }
 }
 
+/// Kartı en alta taşıma isteği bekleyenler.
+#[derive(Default)]
+struct CardBump {
+    last: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl CardBump {
+    fn ask(&mut self, now: std::time::Instant) -> u64 {
+        self.last += 1;
+        self.since.get_or_insert(now);
+        self.last
+    }
+
+    /// Beklemesi biten istek kartı taşımalı mı: ardından başka mesaj gelmediyse ya da ilk mesajdan beri çok beklendiyse.
+    fn take(&mut self, ticket: u64, now: std::time::Instant) -> bool {
+        let due = self.since.is_some_and(|since| ticket == self.last || now.duration_since(since) >= CARD_BUMP_LIMIT);
+        if due {
+            self.since = None;
+        }
+        due
+    }
+}
+
 /// Canlı kart görevinin turlar arası durumu.
 #[derive(Default)]
 struct LiveCard {
@@ -2494,6 +2558,30 @@ const CARD_ROUND_LIMIT: Duration = Duration::from_secs(40);
 fn is_unknown_message(error: &serenity::Error) -> bool {
     let text = error.to_string();
     text.contains("Unknown Message") || text.contains("Unknown Channel") || text.contains("Missing Access")
+}
+
+/// Çalan şarkının nereden sayılacağı.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Offset {
+    /// Şarkının içindeki başlangıç noktası.
+    at: Duration,
+    /// Başlangıçta songbird'ün sayacı: yeniden açılarak başa dönen döngüde sayaç sıfırlanmaz.
+    played: Duration,
+    /// Şarkı sarılırken ffmpeg ile yeniden açıldı.
+    reopened: bool,
+}
+
+impl Offset {
+    /// Döngü: şarkı baştan başladı.
+    pub(crate) fn restart(&mut self, played: Duration) {
+        self.at = Duration::ZERO;
+        self.played = played;
+    }
+
+    /// Başlangıçtan beri çalınan süre. Sayaç geriye gittiyse songbird onu kendisi sıfırlamıştır.
+    fn since(&self, played: Duration) -> Duration {
+        played.checked_sub(self.played).unwrap_or(played)
+    }
 }
 
 /// Şarkının içindeki konum: çalınan süre × hız + sarma ofseti; süresi biliniyorsa onunla sınırlı.
@@ -2754,25 +2842,43 @@ mod tests {
         Ok(())
     }
 
+    /// Art arda mesajlarda kart bir kez taşınır; sohbet hiç durmazsa da yukarıda kalmaz.
     #[test]
-    fn position_offset_logic() {
-        // Konum ofseti hesabı
-        let offsets = DashMap::new();
-        let guild_id = GuildId::new(42);
-        let seek_target = Duration::from_secs(90);
-        offsets.insert(guild_id, seek_target);
+    fn a_busy_chat_moves_the_card_once_in_a_while() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut bump = CardBump::default();
+        let (first, second) = (bump.ask(at(0)), bump.ask(at(1)));
+        assert!(!bump.take(first, at(3)));
+        assert!(bump.take(second, at(4)));
+        // Saniyede bir mesaj: 15. saniyede taşınır, sonra sayım yeniden başlar.
+        let tickets: Vec<u64> = (10..40).map(|s| bump.ask(at(s))).collect();
+        assert!(!bump.take(tickets[0], at(13)));
+        assert!(bump.take(tickets[12], at(25)));
+        assert!(!bump.take(tickets[13], at(26)));
+        let next = bump.ask(at(41));
+        assert!(!bump.take(tickets[14], at(42)));
+        assert!(bump.take(next, at(44)));
+    }
 
-        let stream_position = Duration::from_secs(12);
-        let offset = offsets.get(&guild_id).map(|o| *o).unwrap_or(Duration::ZERO);
-        let total = Duration::from_secs(180);
+    /// Sarılan şarkı döngüde başa dönünce konum da sıfırdan sayılır (songbird'ün sayacı sıfırlansa da sürse de).
+    #[tokio::test]
+    async fn position_follows_seek_and_loop() -> anyhow::Result<()> {
+        let guild = GuildId::new(42);
+        let music = Music::test_queue(guild, &["bir"]).await?;
+        let (_, mut info) = music.queued(guild).await.swap_remove(0);
+        let s = Duration::from_secs;
+        info.duration = Some(s(180));
+        assert_eq!(music.track_position(guild, s(12), &info), s(12));
+        music.position_offsets.insert(guild, Offset { at: s(90), played: Duration::ZERO, reopened: true });
+        assert_eq!(music.track_position(guild, s(12), &info), s(102));
 
-        let effective = (stream_position + offset).min(total);
-        assert_eq!(effective, Duration::from_secs(102));
-
-        // Süre taşması durumunda clamp kontrolü
-        let large_stream_pos = Duration::from_secs(100);
-        let clamped = (large_stream_pos + offset).min(total);
-        assert_eq!(clamped, Duration::from_secs(180));
+        music.position_offsets.entry(guild).or_default().restart(s(90));
+        assert_eq!(music.track_position(guild, s(95), &info), s(5));
+        assert_eq!(music.track_position(guild, s(3), &info), s(3));
+        info.filter = filters::Applied::new(filters::Filter::Nightcore);
+        assert_eq!(music.track_position(guild, s(98), &info), s(10));
+        Ok(())
     }
 }
 

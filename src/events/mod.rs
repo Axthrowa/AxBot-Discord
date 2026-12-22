@@ -92,6 +92,9 @@ async fn handle_inner(
                 }
                 return Ok(());
             };
+            for player in data.players() {
+                player.on_chat_message(&ctx.http, guild_id, msg);
+            }
             // Klip kanalı: AxT Capture klipleri webhook ile gelir, bu yüzden aşağıdaki süzgeçten önce sayılır.
             if !msg.attachments.is_empty() && (msg.webhook_id.is_some() || !msg.author.bot) {
                 crate::community::on_clip(ctx, data, guild_id, msg).await;
