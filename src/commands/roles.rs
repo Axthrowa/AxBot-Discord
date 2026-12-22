@@ -11,7 +11,6 @@ use crate::data::Context;
 use crate::error::Error;
 use crate::moderation::duration;
 use crate::reaction_roles;
-use crate::scheduler::Task;
 
 /// En uzun süreli rol: 1 yıl.
 const MAX_TEMP_ROLE: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -91,13 +90,10 @@ async fn sureli_ver(
         return reply_private(ctx, format!("❌ Bu sunucuda zaten {MAX_PENDING} süreli rol bekliyor.")).await;
     }
     ctx.defer_ephemeral().await?;
-    ctx.http().add_member_role(guild, üye.user.id, rol.id, Some(&format!("Süreli rol ({}) — {}", duration::format(length), ctx.author().name))).await?;
-    // Aynı üye-rol için eski görev varsa yenisi onun yerini alır (süre uzatma / kısaltma).
-    data.scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
     let ends = chrono::Utc::now().timestamp() + i64::try_from(length.as_secs())?;
-    data.scheduler
-        .schedule(ends, &Task::TempRoleEnd { guild_id: guild.get(), user_id: üye.user.id.get(), role_id: rol.id.get() })
-        .await?;
+    let reason = format!("Süreli rol ({}) — {}", duration::format(length), ctx.author().name);
+    let give = ctx.http().add_member_role(guild, üye.user.id, rol.id, Some(&reason));
+    data.scheduler.role_until(guild, üye.user.id, rol.id, ends, give).await??;
     reply_private(ctx, format!("✅ {} üyesine {} rolü verildi; <t:{ends}:R> geri alınacak.", üye.user.id.mention(), rol.id.mention())).await
 }
 
@@ -121,11 +117,14 @@ async fn sureli_al(
     if !author_outranks(ctx, &author, &rol) {
         return reply_private(ctx, format!("❌ {} rolü senin en yüksek rolünün üstünde ya da ona eşit.", rol.id.mention())).await;
     }
-    let removed = ctx.data().scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
-    if removed == 0 {
+    let scheduler = &ctx.data().scheduler;
+    let (user, role) = (crate::db::snowflake(üye.user.id.get())?, crate::db::snowflake(rol.id.get())?);
+    if !scheduler.temp_roles(guild, i64::MAX).await?.iter().any(|(u, r, _)| (*u, *r) == (user, role)) {
         return reply_private(ctx, "❌ Bu üyede bu rol süreli olarak verilmemiş.").await;
     }
+    // Rol alınamazsa bitiş görevi durur; önce o silinseydi rol kalıcı olurdu.
     ctx.http().remove_member_role(guild, üye.user.id, rol.id, Some("Süreli rol erken geri alındı")).await?;
+    scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
     reply_private(ctx, format!("✅ {} üyesinden {} rolü alındı.", üye.user.id.mention(), rol.id.mention())).await
 }
 

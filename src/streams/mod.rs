@@ -251,6 +251,10 @@ pub fn spawn_poller(
     });
 }
 
+/// Son kontrolde yayında görünmeyen abonelikler. Twitch süren yayını ara sıra bir kontrolde göstermez; yayın ancak art arda
+/// iki kontrolde yoksa kapandı sayılır, yoksa aynı yayın ikinci kez duyurulurdu.
+static MISSED: std::sync::LazyLock<dashmap::DashSet<i64>> = std::sync::LazyLock::new(dashmap::DashSet::new);
+
 #[derive(sqlx::FromRow)]
 struct DbRow {
     id: i64,
@@ -329,20 +333,20 @@ async fn poll_once(
             match live.get(&row.login) {
                 Some(stream) => {
                     // Yayın canlı
+                    MISSED.remove(&row.id);
                     if row.last_stream_id.as_deref() == Some(stream.stream_id.as_str()) {
                         continue;
                     }
 
                     // Yeni yayın tespit edildi: önce kaydet ki hata olsa bile tekrar tekrar spam yapmasın
-                    if let Err(e) = sqlx::query("UPDATE stream_subscriptions SET last_stream_id = $1 WHERE id = $2")
-                        .bind(&stream.stream_id)
-                        .bind(row.id)
-                        .execute(db)
-                        .await
-                    {
-                        warn!(row_id = row.id, error = ?e, "last_stream_id güncellenemedi");
+                    if !remember(db, row.id, Some(&stream.stream_id)).await {
+                        continue;
                     }
-                    announce(http, platform, row, stream).await;
+                    if !announce(http, platform, row, stream).await {
+                        // Geçici hata: sonraki kontrol yeniden duyurur.
+                        remember(db, row.id, row.last_stream_id.as_deref()).await;
+                        continue;
+                    }
 
                     // Realtime event
                     let _ = event_bus.send(crate::panel::RealtimeEvent::StreamStatus {
@@ -377,13 +381,10 @@ async fn poll_once(
                 None => {
                     // Yayın kapandı: eğer daha önce yayındaysa (last_stream_id doluysa)
                     if row.last_stream_id.is_some() {
-                        if let Err(e) = sqlx::query("UPDATE stream_subscriptions SET last_stream_id = NULL WHERE id = $1")
-                            .bind(row.id)
-                            .execute(db)
-                            .await
-                        {
-                            warn!(row_id = row.id, error = ?e, "last_stream_id sıfırlanamadı");
+                        if MISSED.insert(row.id) || !remember(db, row.id, None).await {
+                            continue;
                         }
+                        MISSED.remove(&row.id);
 
                         // Realtime event
                         let _ = event_bus.send(crate::panel::RealtimeEvent::StreamStatus {
@@ -422,7 +423,17 @@ async fn poll_once(
     Ok(())
 }
 
-async fn announce(http: &Http, platform: Platform, row: &Row, stream: &LiveStream) {
+/// Aboneliğin duyurulan yayınını yazar; yazılamadıysa `false` (duyuru yapılmaz, yoksa her kontrolde yinelenirdi).
+async fn remember(db: &PgPool, id: i64, stream: Option<&str>) -> bool {
+    let saved = sqlx::query("UPDATE stream_subscriptions SET last_stream_id = $1 WHERE id = $2").bind(stream).bind(id).execute(db).await;
+    if let Err(e) = &saved {
+        warn!(row_id = id, error = ?e, "last_stream_id güncellenemedi");
+    }
+    saved.is_ok()
+}
+
+/// `false`: geçici hata, yeniden denenmeli.
+async fn announce(http: &Http, platform: Platform, row: &Row, stream: &LiveStream) -> bool {
     let mut embed = CreateEmbed::new()
         .author(CreateEmbedAuthor::new(format!(
             "{} şimdi {}'te yayında!",
@@ -462,14 +473,14 @@ async fn announce(http: &Http, platform: Platform, row: &Row, stream: &LiveStrea
         .components(vec![CreateActionRow::Buttons(vec![button])]);
 
     match row.channel_id.send_message(http, message).await {
-        Ok(_) => info!(platform = platform.label(), login = %row.login, channel = %row.channel_id, "Yayın duyuruldu"),
-        Err(e) => warn!(
-            platform = platform.label(),
-            login = %row.login,
-            channel = %row.channel_id,
-            error = %e,
-            "Yayın duyurusu gönderilemedi"
-        ),
+        Ok(_) => {
+            info!(platform = platform.label(), login = %row.login, channel = %row.channel_id, "Yayın duyuruldu");
+            true
+        }
+        Err(e) => {
+            warn!(platform = platform.label(), login = %row.login, channel = %row.channel_id, error = %e, "Yayın duyurusu gönderilemedi");
+            crate::net::refused(&e)
+        }
     }
 }
 

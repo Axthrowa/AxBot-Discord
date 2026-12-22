@@ -425,12 +425,7 @@ async fn kick(ctx: &serenity::Context, member: &Member, reason: &str) -> &'stati
     let dm = CreateMessage::new().content(format!("🛡️ **{guild}** sunucusuna şu an katılamıyorsun: {reason}."));
     // Baskında Discord DM'leri yavaşlatır; atma onu beklemez.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), member.user.direct_message(ctx, dm)).await;
-    let mut result = member.kick_with_reason(ctx, reason).await;
-    if result.as_ref().is_err_and(|e| !crate::net::refused(e)) {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        result = member.kick_with_reason(ctx, reason).await;
-    }
-    match result {
+    match crate::net::twice(|| member.kick_with_reason(ctx, reason)).await {
         Ok(()) => {
             info!(guild = %member.guild_id, user = %member.user.id, reason, "Koruma: üye atıldı");
             "atıldı"

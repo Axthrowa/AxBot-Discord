@@ -160,6 +160,31 @@ impl Scheduler {
         Ok(Ok(()))
     }
 
+    /// Rolü (`give`) verir ve bitişini kaydeder; önceki bitişin yerini alır. Bitiş kaydedilemiyorsa rol verilmez, yoksa kalıcı olurdu.
+    pub async fn role_until(
+        &self,
+        guild: GuildId,
+        user: UserId,
+        role: RoleId,
+        until: i64,
+        give: impl Future<Output = serenity::Result<()>>,
+    ) -> anyhow::Result<serenity::Result<()>> {
+        let run_at = DateTime::<Utc>::from_timestamp(until, 0).ok_or_else(|| anyhow!("geçersiz zaman: {until}"))?;
+        let mut tx = self.db.begin().await?;
+        delete_temp_roles(&mut *tx, guild, user, role).await?;
+        sqlx::query("INSERT INTO scheduled_tasks (run_at, payload) VALUES ($1, $2)")
+            .bind(run_at)
+            .bind(Json(&Task::TempRoleEnd { guild_id: guild.get(), user_id: user.get(), role_id: role.get() }))
+            .execute(&mut *tx)
+            .await?;
+        if let Err(e) = give.await {
+            return Ok(Err(e));
+        }
+        tx.commit().await?;
+        self.wake.notify_one();
+        Ok(Ok(()))
+    }
+
     /// Üyenin yasağı kalktı ya da kalıcı oldu: bekleyen "yasağı kaldır" görevini siler.
     pub async fn cancel_unban(&self, guild: GuildId, user: UserId) -> anyhow::Result<u64> {
         delete_unbans(&self.db, guild, user).await
@@ -229,17 +254,7 @@ impl Scheduler {
 
     /// Bir üyedeki süreli rol görevini siler; silinen görev sayısını döndürür.
     pub async fn cancel_temp_role(&self, guild: GuildId, user: UserId, role: RoleId) -> anyhow::Result<u64> {
-        let done = sqlx::query(
-            "DELETE FROM scheduled_tasks
-             WHERE payload->>'kind' = 'temp_role_end' AND (payload->>'guild_id')::BIGINT = $1
-               AND (payload->>'user_id')::BIGINT = $2 AND (payload->>'role_id')::BIGINT = $3",
-        )
-        .bind(crate::db::snowflake(guild.get())?)
-        .bind(crate::db::snowflake(user.get())?)
-        .bind(crate::db::snowflake(role.get())?)
-        .execute(&self.db)
-        .await?;
-        Ok(done.rows_affected())
+        delete_temp_roles(&self.db, guild, user, role).await
     }
 
     /// Bekleyen süreli roller: (üye, rol, bitiş unix), en yakın biten önce.
@@ -353,6 +368,20 @@ impl Scheduler {
     }
 }
 
+async fn delete_temp_roles(db: impl sqlx::PgExecutor<'_>, guild: GuildId, user: UserId, role: RoleId) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "DELETE FROM scheduled_tasks
+         WHERE payload->>'kind' = 'temp_role_end' AND (payload->>'guild_id')::BIGINT = $1
+           AND (payload->>'user_id')::BIGINT = $2 AND (payload->>'role_id')::BIGINT = $3",
+    )
+    .bind(crate::db::snowflake(guild.get())?)
+    .bind(crate::db::snowflake(user.get())?)
+    .bind(crate::db::snowflake(role.get())?)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 async fn delete_unbans(db: impl sqlx::PgExecutor<'_>, guild: GuildId, user: UserId) -> anyhow::Result<u64> {
     let done = sqlx::query(
         "DELETE FROM scheduled_tasks
@@ -433,7 +462,12 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             let (ex, db, delayed) = (ex.clone(), db.clone(), (**delayed).clone());
             tokio::spawn(async move {
                 let tools = crate::automations::Tools { db: &db, redis: &ex.redis, leveling: &ex.leveling, http_client: &ex.http_client };
-                crate::automations::run_delayed(&ex.ctx, tools, &ex.settings, delayed).await;
+                if crate::automations::run_delayed(&ex.ctx, tools, &ex.settings, &delayed).await {
+                    let at = Utc::now().timestamp() + RETRY_AFTER_SECS;
+                    if let Err(e) = Scheduler::new(db.clone()).schedule(at, &Task::Automation(Box::new(delayed))).await {
+                        warn!(error = ?e, "Bekleyen otomasyon yeniden denenmek üzere kaydedilemedi");
+                    }
+                }
             });
             Ok(())
         }
@@ -545,6 +579,25 @@ mod tests {
         scheduler.ban_until(guild, user, None, async { Ok(()) }).await??;
         assert!(ends(user).await?.is_empty(), "kalıcı yasak kendiliğinden kalkmaz");
         assert_eq!(scheduler.cancel_unban(guild, other).await?, 1);
+        Ok(())
+    }
+
+    /// `cargo test live_temp_roles_always_end -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_temp_roles_always_end() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let scheduler = Scheduler::new(db.clone());
+        // Başka testlerin süreli rolleriyle karışmasın diye ayrı sunucu.
+        let (guild, user, role) = (GuildId::new(9301), UserId::new(51), RoleId::new(61));
+        let far = Utc::now().timestamp() + 86_400;
+        scheduler.cancel_temp_role(guild, user, role).await?;
+        scheduler.role_until(guild, user, role, far, async { Ok(()) }).await??;
+        scheduler.role_until(guild, user, role, far + 60, async { Ok(()) }).await??;
+        let refused = scheduler.role_until(guild, user, role, far + 120, async { Err(serenity::Error::Other("yetki yok")) }).await?;
+        assert!(refused.is_err());
+        assert_eq!(scheduler.temp_roles(guild, 10).await?, [(51, 61, far + 60)], "verilemeyen rol eski bitişe dokunmaz");
+        assert_eq!(scheduler.cancel_temp_role(guild, user, role).await?, 1);
         Ok(())
     }
 

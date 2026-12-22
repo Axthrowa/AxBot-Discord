@@ -5,8 +5,7 @@
 
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, ComponentInteraction, CreateActionRow, CreateButton,
-    CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
-    Mentionable, Role, RoleId,
+    CreateEmbed, CreateMessage, EditInteractionResponse, Mentionable, Role, RoleId,
 };
 
 use super::security::check_role;
@@ -41,13 +40,9 @@ pub fn panel_message(title: &str, description: Option<&str>, roles: &[Role]) -> 
 }
 
 pub async fn handle_button(ctx: &serenity::Context, interaction: &ComponentInteraction) -> anyhow::Result<()> {
+    interaction.defer_ephemeral(ctx).await?;
     let text = toggle(ctx, interaction).await;
-    interaction
-        .create_response(
-            ctx,
-            CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true)),
-        )
-        .await?;
+    interaction.edit_response(ctx, EditInteractionResponse::new().content(text)).await?;
     Ok(())
 }
 
@@ -76,22 +71,16 @@ async fn toggle(ctx: &serenity::Context, interaction: &ComponentInteraction) -> 
     }
 
     let has_role = member.roles.contains(&role_id);
+    let user = member.user.id;
     let result = if has_role {
-        ctx.http
-            .remove_member_role(guild_id, member.user.id, role_id, Some("Rol menüsü"))
-            .await
+        crate::net::twice(|| ctx.http.remove_member_role(guild_id, user, role_id, Some("Rol menüsü"))).await
     } else {
-        ctx.http
-            .add_member_role(guild_id, member.user.id, role_id, Some("Rol menüsü"))
-            .await
+        crate::net::twice(|| ctx.http.add_member_role(guild_id, user, role_id, Some("Rol menüsü"))).await
     };
     match (result, has_role) {
         (Ok(()), false) => format!("✅ {} rolü verildi.", role_id.mention()),
         (Ok(()), true) => format!("➖ {} rolü alındı.", role_id.mention()),
-        (Err(e), _) => {
-            tracing::warn!(guild = %guild_id, role = %role_id, error = %e, "Rol menüsü rol veremedi");
-            "❌ Rol değiştirilemedi; botun 'Rolleri Yönet' izni ve rol sıralaması kontrol edilmeli.".to_owned()
-        }
+        (Err(e), _) => format!("❌ {}", super::stateful::failure(guild_id, role_id, &e)),
     }
 }
 

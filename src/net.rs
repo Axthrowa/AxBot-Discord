@@ -170,6 +170,22 @@ pub fn refused(error: &serenity::Error) -> bool {
     }
 }
 
+/// Geçici hatada kullanıcıya gösterilen neden.
+pub const OFFLINE: &str = "Discord'a şu an ulaşılamıyor; biraz sonra tekrar dene.";
+
+/// İsteği geçici hatada 2 saniye sonra bir kez daha dener. Yalnız yinelenmesi zararsız işler için (rol, ceza, üye düzenleme);
+/// mesaj iki kez gidebilirdi.
+#[allow(clippy::result_large_err)]
+pub async fn twice<T, F: std::future::Future<Output = serenity::Result<T>>>(request: impl Fn() -> F) -> serenity::Result<T> {
+    match request().await {
+        Err(e) if !refused(&e) => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            request().await
+        }
+        result => result,
+    }
+}
+
 /// Üye bottan özel mesaj almıyor mu?
 pub fn dm_closed(error: &serenity::Error) -> bool {
     matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 403))
@@ -226,6 +242,22 @@ pub(crate) mod tests {
             Ok(_) => anyhow::bail!("hata bekleniyordu"),
             Err(e) => Ok(e),
         }
+    }
+
+    #[tokio::test]
+    async fn only_temporary_errors_are_tried_twice() -> anyhow::Result<()> {
+        for (status, expected) in [(Some("403 Forbidden"), 1), (None, 2)] {
+            let http = fake_discord(status).await?;
+            let tries = std::sync::atomic::AtomicU32::new(0);
+            let result = super::twice(|| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                http.add_member_role(serenity::GuildId::new(1), serenity::UserId::new(1), serenity::RoleId::new(1), None)
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(tries.into_inner(), expected, "{status:?}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -706,13 +706,27 @@ async fn poll_guild(
     // Önce görülenler yazılır: gönderim uzun sürse bile aynı paylaşım iki kez duyurulmaz.
     settings.set(db, guild_id, updated).await?;
 
+    let mut unsent: Vec<(u32, String)> = Vec::new();
     for (feed, item) in announcements {
         let mentions = CreateAllowedMentions::new().roles(feed.role.map(|r| RoleId::new(r.max(1))).into_iter().collect::<Vec<_>>());
         let message = CreateMessage::new().content(render(&feed, &item)).allowed_mentions(mentions);
         match ChannelId::new(feed.channel.max(1)).send_message(&ctx.http, message).await {
             Ok(_) => info!(guild = %guild_id, feed = %feed.name, "Akış paylaşımı duyuruldu"),
-            Err(e) => warn!(guild = %guild_id, feed = %feed.name, error = %e, "Akış duyurusu gönderilemedi"),
+            Err(e) => {
+                warn!(guild = %guild_id, feed = %feed.name, error = %e, "Akış duyurusu gönderilemedi");
+                if !crate::net::refused(&e) {
+                    unsent.push((feed.id, item.id));
+                }
+            }
         }
+    }
+    if !unsent.is_empty() {
+        // Geçici hata: görülmemiş sayılır, sonraki kontrol yeniden duyurur.
+        let mut updated = (*settings.get::<FeedSettings>(db, guild_id).await?).clone();
+        for feed in &mut updated.feeds {
+            feed.seen.retain(|seen| !unsent.iter().any(|(id, item)| *id == feed.id && item == seen));
+        }
+        settings.set(db, guild_id, updated).await?;
     }
     Ok(())
 }

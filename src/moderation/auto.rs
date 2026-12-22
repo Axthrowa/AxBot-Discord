@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use poise::serenity_prelude::{self as serenity, CreateEmbed, CreateMessage, EditMember, GuildId, User};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{duration, record_case, ModAction, Punishment, PunishmentRule};
 use crate::data::Data;
@@ -65,15 +65,17 @@ pub async fn apply_punishment(
             )
             .map_err(|e| anyhow!("geçersiz zaman: {e}"))?;
             let edit = EditMember::new().disable_communication_until_datetime(until).audit_log_reason(&reason);
-            guild_id.edit_member(ctx, user.id, edit).await.map(|_| ())
+            crate::net::twice(|| guild_id.edit_member(ctx, user.id, edit.clone())).await.map(|_| ())
         }
-        Punishment::Kick => guild_id.kick_with_reason(&ctx.http, user.id, &reason).await,
+        Punishment::Kick => crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user.id, &reason)).await,
         Punishment::Ban => {
             let until = rule.duration.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
-            data.scheduler.ban_until(guild_id, user.id, until, guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason)).await?
+            let ban = crate::net::twice(|| guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason));
+            data.scheduler.ban_until(guild_id, user.id, until, ban).await?
         }
     };
     if let Err(e) = result {
+        warn!(guild = %guild_id, user = %user.id, error = %e, "Otomatik ceza uygulanamadı");
         return Ok(Err(format!("⚠️ Otomatik ceza uygulanamadı: {e}")));
     }
     let bot_id = ctx.cache.current_user().id;
@@ -110,7 +112,7 @@ async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: Mod
 }
 
 /// Otomatik moderasyon adına uyarı verir: vaka kaydı, log, DM ve gerekiyorsa otomatik ceza.
-/// Verilen ceza varsa özet metnini döner.
+/// Ceza gerekiyorsa sonucunu (uygulanamadıysa nedenini) döner; eşik bir kez tetiklendiği için sessiz kalınmaz.
 pub async fn warn_by_bot(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: &User, reason: &str) -> anyhow::Result<Option<String>> {
     let bot_id = ctx.cache.current_user().id;
     let case = record_case(&data.db, guild_id, ModAction::Warn, user.id, bot_id, Some(reason), None).await?;
@@ -128,7 +130,8 @@ pub async fn warn_by_bot(ctx: &serenity::Context, data: &Data, guild_id: GuildId
         return Ok(None);
     };
     dm(ctx, guild_id, user, rule.punishment.action(), &punishment_reason(count), rule.duration).await;
-    Ok(apply_punishment(ctx, data, guild_id, user, &rule, count).await?.ok())
+    let (Ok(text) | Err(text)) = apply_punishment(ctx, data, guild_id, user, &rule, count).await?;
+    Ok(Some(text))
 }
 
 #[cfg(test)]

@@ -1244,8 +1244,8 @@ impl Delayed {
     }
 }
 
-/// Bekleme süresi doldu: olay yeniden kurulur ve eylemler yapılır.
-pub async fn run_delayed(ctx: &serenity::Context, tools: Tools<'_>, settings: &crate::settings::PluginSettings, delayed: Delayed) {
+/// Bekleme süresi doldu: olay yeniden kurulur ve eylemler yapılır. `true`: geçici hata, eylemler sonra yeniden denenmeli.
+pub async fn run_delayed(ctx: &serenity::Context, tools: Tools<'_>, settings: &crate::settings::PluginSettings, delayed: &Delayed) -> bool {
     let guild_id = delayed.guild_id;
     // Açılışta süresi geçmiş görevler sunucu bilgisi gelmeden çalışabilir; roller önbellekten denetlenir.
     for _ in 0..60 {
@@ -1258,32 +1258,36 @@ pub async fn run_delayed(ctx: &serenity::Context, tools: Tools<'_>, settings: &c
         Ok(settings) => settings,
         Err(e) => {
             warn!(guild = %guild_id, error = ?e, "Otomasyonlar okunamadı");
-            return;
+            return true;
         }
     };
-    let Some(automation) = delayed.rule(&settings) else { return };
+    let Some(automation) = delayed.rule(&settings) else { return false };
     let user = match delayed.user_id.to_user(ctx).await {
         Ok(user) => user,
         Err(e) => {
             debug!(guild = %guild_id, user = %delayed.user_id, error = %e, "Bekleyen otomasyonun üyesi okunamadı");
-            return;
+            return !crate::net::refused(&e);
         }
     };
     // Mesaj bu arada silindiyse yalnız mesaj gerektirmeyen eylemler yapılır.
     let message = match delayed.message {
-        Some((channel, id)) => fetch_message(ctx, guild_id, channel, id).await,
+        Some((channel, id)) => match fetch_message(ctx, guild_id, channel, id).await {
+            Err(e) if !e.downcast_ref::<serenity::Error>().is_some_and(crate::net::refused) => return true,
+            message => message.ok(),
+        },
         None => None,
     };
     let facts = Facts { trigger: delayed.trigger, channel: delayed.channel, role: delayed.role, content: &delayed.content, ..Facts::default() };
     let event = Event { message: message.as_ref(), token: delayed.token.as_deref(), reaction: delayed.reaction.as_ref(), ..Event::new(guild_id, &user, facts) };
     execute(ctx, tools, &event, automation, delayed.target).await;
+    false
 }
 
 /// Mesajı Discord'dan okur (oradan gelen mesajda sunucu kimliği yoktur; bağlantısı için eklenir).
-async fn fetch_message(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId, id: serenity::MessageId) -> Option<Message> {
-    let mut message = ctx.http.get_message(channel, id).await.ok()?;
+async fn fetch_message(ctx: &serenity::Context, guild_id: GuildId, channel: ChannelId, id: serenity::MessageId) -> anyhow::Result<Message> {
+    let mut message = ctx.http.get_message(channel, id).await?;
     message.guild_id = Some(guild_id);
-    Some(message)
+    Ok(message)
 }
 
 /// Olaya uyan otomasyonları çalıştırır.
@@ -1389,9 +1393,9 @@ async fn execute(
                 continue;
             }
             let result = if add {
-                ctx.http.add_member_role(event.guild_id, event.user.id, role_id, Some("Otomasyon")).await
+                crate::net::twice(|| ctx.http.add_member_role(event.guild_id, event.user.id, role_id, Some("Otomasyon"))).await
             } else {
-                ctx.http.remove_member_role(event.guild_id, event.user.id, role_id, Some("Otomasyon")).await
+                crate::net::twice(|| ctx.http.remove_member_role(event.guild_id, event.user.id, role_id, Some("Otomasyon"))).await
             };
             if let Err(e) = result {
                 failed("rol", e);
@@ -1454,7 +1458,7 @@ pub async fn reaction_message(ctx: &serenity::Context, data: &Data, guild_id: Gu
     if !settings.automations.iter().any(|a| a.enabled && a.trigger == Trigger::Reaction) {
         return None;
     }
-    fetch_message(ctx, guild_id, reaction.channel_id, reaction.message_id).await
+    fetch_message(ctx, guild_id, reaction.channel_id, reaction.message_id).await.ok()
 }
 
 /// Otomasyon düğmesine basıldı: önce etkileşim onaylanır (Discord 3 sn bekler), sonra kurallar çalışır.
@@ -1507,16 +1511,17 @@ async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::ai
         for automation in rules.automations.iter().filter(|a| due(a, weekday, now.hour(), now.minute())) {
             let lock = format!("auto:zaman:{guild_id}:{}:{}", automation.id, now.format("%Y%m%d%H%M"));
             let mut conn = redis.clone();
-            let first: Option<String> = redis::cmd("SET").arg(lock).arg(1).arg("NX").arg("EX").arg(180).query_async(&mut conn).await.unwrap_or(None);
-            if first.is_some() {
-                run_scheduled(ctx, redis, http_client, guild_id, automation).await;
+            let first: Option<String> = redis::cmd("SET").arg(&lock).arg(1).arg("NX").arg("EX").arg(180).query_async(&mut conn).await.unwrap_or(None);
+            // Geçici hatada kilit açılır: aynı dakika içindeki sonraki tur yeniden dener.
+            if first.is_some() && !run_scheduled(ctx, redis, http_client, guild_id, automation).await {
+                crate::cache::forget(redis, &lock).await;
             }
         }
     }
 }
 
-/// Zamanlı kuralda üye yoktur: yalnız kanal mesajı (düğmesiyle) ve webhook yapılır.
-async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, http_client: &reqwest::Client, guild_id: GuildId, automation: &Automation) {
+/// Zamanlı kuralda üye yoktur: yalnız kanal mesajı (düğmesiyle) ve webhook yapılır. `false`: geçici hata, yeniden denenmeli.
+async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, http_client: &reqwest::Client, guild_id: GuildId, automation: &Automation) -> bool {
     let me = User::from(ctx.cache.current_user().clone());
     let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
     let vars = vars(&me, &guild, automation.message_channel, None, "");
@@ -1527,13 +1532,17 @@ async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionMa
             message = message.components(vec![serenity::CreateActionRow::Buttons(vec![button])]);
         }
         if let Err(e) = ChannelId::new(channel).send_message(&ctx.http, message).await {
-            debug!(guild = %guild_id, automation = automation.id, error = %e, "Zamanlı otomasyon mesajı gönderilemedi");
+            warn!(guild = %guild_id, automation = automation.id, error = %e, "Zamanlı otomasyon mesajı gönderilemedi");
+            if !crate::net::refused(&e) {
+                return false;
+            }
         }
     }
     if automation.webhook_url.is_some() {
         let payload = serde_json::json!({ "event": automation.trigger.label(), "trigger": automation.trigger, "guild_id": guild_id.get() });
         send_webhook(http_client, automation, &payload).await;
     }
+    true
 }
 
 /// Otomasyon düğmesi: `custom_id` düğme yazısından türetilir; aynı yazılı düğmeler aynı kuralları tetikler.
@@ -1607,7 +1616,8 @@ async fn member_actions(ctx: &serenity::Context, tools: Tools<'_>, event: &Event
         let minutes = i64::from(automation.timeout_minutes.min(MAX_TIMEOUT_MINUTES));
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         if let Ok(until) = serenity::Timestamp::from_unix_timestamp(until.timestamp()) {
-            if let Err(e) = guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().disable_communication_until_datetime(until).audit_log_reason("Otomasyon")).await {
+            let edit = || guild_id.edit_member(&ctx.http, user, serenity::EditMember::new().disable_communication_until_datetime(until).audit_log_reason("Otomasyon"));
+            if let Err(e) = crate::net::twice(edit).await {
                 quiet("susturma", &e);
             }
         }

@@ -14,7 +14,7 @@ use poise::serenity_prelude::{
     ReactionType, RoleId, UserId,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::security::check_role;
 use crate::data::Data;
@@ -281,58 +281,43 @@ fn safe_role(ctx: &serenity::Context, guild_id: GuildId, role_id: RoleId) -> Res
     }
 }
 
-/// Rolü verir; menü geçiciyse süresi dolunca alınması için görev kurar, tek seçimliyse diğer rolleri alır.
-async fn grant(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: UserId, menu: &Menu, role: RoleId, current: &[RoleId]) -> bool {
-    if !give(ctx, guild_id, user, role).await {
-        return false;
-    }
-    schedule_expiry(data, guild_id, user, menu, role).await;
+/// Rolü verir; tek seçimli menüde üyenin öbür menü rollerini alır.
+async fn grant(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: UserId, menu: &Menu, role: RoleId, current: &[RoleId]) -> Result<(), String> {
+    give(ctx, data, guild_id, user, menu, role).await?;
     if menu.unique {
         clear_others(ctx, guild_id, user, menu, role, current).await;
     }
-    true
+    Ok(())
 }
 
-/// Geçici menüde rolün alınacağı zamanı zamanlayıcıya yazar.
-async fn schedule_expiry(data: &Data, guild_id: GuildId, user: UserId, menu: &Menu, role: RoleId) {
-    if menu.behavior != Behavior::Temporary || menu.temp_minutes == 0 {
-        return;
-    }
-    let at = serenity::Timestamp::now().unix_timestamp() + i64::from(menu.temp_minutes) * 60;
-    let task = crate::scheduler::Task::TempRoleEnd { guild_id: guild_id.get(), user_id: user.get(), role_id: role.get() };
-    // Rolü bırakıp yeniden alan üyede eski bitiş kalmasın, yoksa rol erken alınır.
-    if let Err(e) = data.scheduler.cancel_temp_role(guild_id, user, role).await {
-        warn!(guild = %guild_id, error = ?e, "Geçici rolün eski bitişi silinemedi");
-    }
-    if let Err(e) = data.scheduler.schedule(at, &task).await {
-        warn!(guild = %guild_id, error = ?e, "Geçici rolün bitişi kaydedilemedi");
-    }
+/// Rolü verir; menü geçiciyse alınacağı zamanı da kaydeder. Hata metni üyeye gösterilir.
+async fn give(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: UserId, menu: &Menu, role: RoleId) -> Result<(), String> {
+    safe_role(ctx, guild_id, role)?;
+    let request = crate::net::twice(|| ctx.http.add_member_role(guild_id, user, role, Some("Rol menüsü")));
+    let given = if menu.behavior == Behavior::Temporary && menu.temp_minutes > 0 {
+        let until = serenity::Timestamp::now().unix_timestamp() + i64::from(menu.temp_minutes) * 60;
+        data.scheduler.role_until(guild_id, user, role, until, request).await.map_err(|e| {
+            warn!(guild = %guild_id, error = ?e, "Geçici rolün bitişi kaydedilemedi, rol verilmedi");
+            "Rol şu an verilemiyor; biraz sonra tekrar dene.".to_owned()
+        })?
+    } else {
+        request.await
+    };
+    given.map_err(|e| failure(guild_id, role, &e))
 }
 
-async fn give(ctx: &serenity::Context, guild_id: GuildId, user: UserId, role: RoleId) -> bool {
-    if let Err(reason) = safe_role(ctx, guild_id, role) {
-        debug!(guild = %guild_id, role = %role, reason, "Rol menüsü: rol verilmedi");
-        return false;
-    }
-    match ctx.http.add_member_role(guild_id, user, role, Some("Rol menüsü")).await {
-        Ok(()) => true,
-        Err(e) => {
-            warn!(guild = %guild_id, role = %role, error = %e, "Rol menüsü rol veremedi");
-            false
-        }
-    }
+async fn take(ctx: &serenity::Context, guild_id: GuildId, user: UserId, role: RoleId) -> Result<(), String> {
+    safe_role(ctx, guild_id, role)?;
+    crate::net::twice(|| ctx.http.remove_member_role(guild_id, user, role, Some("Rol menüsü"))).await.map_err(|e| failure(guild_id, role, &e))
 }
 
-async fn take(ctx: &serenity::Context, guild_id: GuildId, user: UserId, role: RoleId) -> bool {
-    if safe_role(ctx, guild_id, role).is_err() {
-        return false;
-    }
-    match ctx.http.remove_member_role(guild_id, user, role, Some("Rol menüsü")).await {
-        Ok(()) => true,
-        Err(e) => {
-            warn!(guild = %guild_id, role = %role, error = %e, "Rol menüsü rol alamadı");
-            false
-        }
+/// Rol değiştirme hatasını günlüğe yazar ve üyeye gösterilecek nedeni döner.
+pub(super) fn failure(guild_id: GuildId, role: RoleId, error: &serenity::Error) -> String {
+    warn!(guild = %guild_id, role = %role, error = %error, "Rol menüsü rolü değiştiremedi");
+    if crate::net::refused(error) {
+        "Rol değiştirilemedi; botun 'Rolleri Yönet' izni ve rol sıralaması kontrol edilmeli.".to_owned()
+    } else {
+        crate::net::OFFLINE.to_owned()
     }
 }
 
@@ -341,7 +326,8 @@ async fn clear_others(ctx: &serenity::Context, guild_id: GuildId, user: UserId, 
     for pair in &menu.pairs {
         let role = RoleId::new(pair.role.max(1));
         if role != keep && current.contains(&role) {
-            take(ctx, guild_id, user, role).await;
+            // Neden günlüğe yazıldı.
+            let _ = take(ctx, guild_id, user, role).await;
         }
     }
 }
@@ -374,11 +360,12 @@ pub async fn on_reaction(ctx: &serenity::Context, data: &Data, reaction: &Reacti
     };
     let has = current.contains(&role);
     match decide(menu.behavior, added, has, menu.holds_other(&current, role)) {
+        // Tepkiye cevap yazılmaz; neden günlüğe yazıldı.
         Act::Give => {
-            grant(ctx, data, guild_id, user, menu, role, &current).await;
+            let _ = grant(ctx, data, guild_id, user, menu, role, &current).await;
         }
         Act::Take => {
-            take(ctx, guild_id, user, role).await;
+            let _ = take(ctx, guild_id, user, role).await;
         }
         Act::Refuse(_) if added => {
             let _ = ctx.http.delete_reaction(reaction.channel_id, reaction.message_id, user, &reaction.emoji).await;
@@ -420,29 +407,23 @@ async fn respond(ctx: &serenity::Context, data: &Data, interaction: &ComponentIn
     match &interaction.data.kind {
         ComponentInteractionDataKind::StringSelect { values } => {
             let wanted: Vec<RoleId> = values.iter().filter_map(|v| menu_role(v)).collect();
-            let (mut given, mut taken, mut refused) = (Vec::new(), Vec::new(), None);
+            let (mut given, mut taken, mut refused, mut failed) = (Vec::new(), Vec::new(), None, None);
             for pair in &menu.pairs {
                 let role = RoleId::new(pair.role.max(1));
                 let has = member.roles.contains(&role);
                 match decide(menu.behavior, wanted.contains(&role), has, menu.holds_other(&member.roles, role)) {
-                    Act::Give => {
-                        if give(ctx, guild_id, user, role).await {
-                            given.push(role);
-                        }
-                    }
-                    Act::Take => {
-                        if take(ctx, guild_id, user, role).await {
-                            taken.push(role.mention().to_string());
-                        }
-                    }
+                    Act::Give => match give(ctx, data, guild_id, user, menu, role).await {
+                        Ok(()) => given.push(role.mention().to_string()),
+                        Err(why) => failed = Some(why),
+                    },
+                    Act::Take => match take(ctx, guild_id, user, role).await {
+                        Ok(()) => taken.push(role.mention().to_string()),
+                        Err(why) => failed = Some(why),
+                    },
                     Act::Refuse(reason) => refused = Some(reason),
                     Act::Nothing => {}
                 }
             }
-            for role in &given {
-                schedule_expiry(data, guild_id, user, menu, *role).await;
-            }
-            let given: Vec<String> = given.iter().map(|r| r.mention().to_string()).collect();
             let mut text = match (given.is_empty(), taken.is_empty()) {
                 (true, true) => "Değişiklik yok.".to_owned(),
                 (false, true) => format!("✅ Verildi: {}", given.join(", ")),
@@ -451,6 +432,9 @@ async fn respond(ctx: &serenity::Context, data: &Data, interaction: &ComponentIn
             };
             if let Some(reason) = refused {
                 text.push_str(&format!("\n⚠️ {reason}"));
+            }
+            if let Some(why) = failed {
+                text.push_str(&format!("\n❌ {why}"));
             }
             text
         }
@@ -463,16 +447,13 @@ async fn respond(ctx: &serenity::Context, data: &Data, interaction: &ComponentIn
             }
             let has = member.roles.contains(&role);
             match decide(menu.behavior, !has, has, menu.holds_other(&member.roles, role)) {
-                Act::Take => {
-                    if take(ctx, guild_id, user, role).await {
-                        format!("➖ {} rolü alındı.", role.mention())
-                    } else {
-                        "❌ Rol alınamadı; botun 'Rolleri Yönet' izni ve rol sıralaması kontrol edilmeli.".to_owned()
-                    }
-                }
+                Act::Take => match take(ctx, guild_id, user, role).await {
+                    Ok(()) => format!("➖ {} rolü alındı.", role.mention()),
+                    Err(why) => format!("❌ {why}"),
+                },
                 Act::Give => {
-                    if !grant(ctx, data, guild_id, user, menu, role, &member.roles).await {
-                        return "❌ Rol verilemedi; botun 'Rolleri Yönet' izni ve rol sıralaması kontrol edilmeli.".to_owned();
+                    if let Err(why) = grant(ctx, data, guild_id, user, menu, role, &member.roles).await {
+                        return format!("❌ {why}");
                     }
                     match (menu.behavior, menu.temp_minutes) {
                         (Behavior::Temporary, mins) if mins > 0 => format!("✅ {} rolü verildi; {mins} dakika sonra alınacak.", role.mention()),
