@@ -30,21 +30,22 @@ pub const MAX_EXTRA: usize = 9;
 /// Bir mesajın en fazla bu kadar tepki vereni okunur (Discord sınırı).
 const MAX_REACTORS: u8 = 100;
 
-static MESSAGE_LOCKS: LazyLock<DashMap<MessageId, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+static LOCKS: LazyLock<DashMap<u64, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
 
-async fn with_message_lock<Fut, R>(message_id: MessageId, fut: Fut) -> R
+/// Aynı kimlik (mesaj, üye…) için gelen işleri sıraya koyar.
+pub async fn one_at_a_time<Fut, R>(id: u64, fut: Fut) -> R
 where
     Fut: std::future::Future<Output = R>,
 {
     let lock = {
-        let entry = MESSAGE_LOCKS.entry(message_id).or_insert_with(|| Arc::new(Mutex::new(())));
+        let entry = LOCKS.entry(id).or_insert_with(|| Arc::new(Mutex::new(())));
         Arc::clone(entry.value())
     };
     let _guard = lock.lock().await;
     let res = fut.await;
     drop(_guard);
     if Arc::strong_count(&lock) <= 2 {
-        MESSAGE_LOCKS.remove_if(&message_id, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
+        LOCKS.remove_if(&id, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
     }
     res
 }
@@ -153,6 +154,14 @@ pub async fn count_reactors(
     Ok(u32::try_from(count)?)
 }
 
+/// Panodaki kopyayı siler. Hata dönerse kaydı durmalı: kaydı silinen kopya panoda sonsuza dek kalırdı.
+async fn remove_copy(ctx: &serenity::Context, board: ChannelId, post: MessageId) -> anyhow::Result<()> {
+    match board.delete_message(ctx, post).await {
+        Err(e) if !crate::net::missing(&e) => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 async fn sync_star_board(
     ctx: &serenity::Context,
     db: &PgPool,
@@ -182,7 +191,7 @@ async fn sync_star_board(
                         .components(link(message, guild_id)),
                 )
                 .await?;
-            sqlx::query(
+            let saved = sqlx::query(
                 "INSERT INTO starboard_posts (message_id, guild_id, channel_id, star_message_id, stars)
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT (message_id) DO NOTHING",
             )
@@ -192,7 +201,12 @@ async fn sync_star_board(
             .bind(snowflake(post.id.get())?)
             .bind(i32::try_from(stars)?)
             .execute(db)
-            .await?;
+            .await;
+            if let Err(e) = saved {
+                // Kaydı olmayan kopya her yıldızda yenilenirdi.
+                remove_copy(ctx, board, post.id).await?;
+                return Err(e.into());
+            }
             debug!(guild = %guild_id, message = %message.id, stars, "Starboard'a eklendi");
         }
         (Some(post), true) => {
@@ -210,9 +224,7 @@ async fn sync_star_board(
                 .await?;
         }
         (Some(post), false) => {
-            if let Err(e) = board.delete_message(ctx, post).await {
-                debug!(error = %e, "Starboard kopyası silinemedi (elle silinmiş olabilir)");
-            }
+            remove_copy(ctx, board, post).await?;
             sqlx::query("DELETE FROM starboard_posts WHERE message_id = $1")
                 .bind(snowflake(message.id.get())?)
                 .execute(db)
@@ -261,7 +273,7 @@ async fn sync_extra_board(
                         .components(link(message, guild_id)),
                 )
                 .await?;
-            sqlx::query(
+            let saved = sqlx::query(
                 "INSERT INTO starboard_extra_posts (message_id, board_channel_id, guild_id, star_message_id)
                  VALUES ($1, $2, $3, $4) ON CONFLICT (message_id, board_channel_id) DO NOTHING",
             )
@@ -270,15 +282,17 @@ async fn sync_extra_board(
             .bind(snowflake(guild_id.get())?)
             .bind(snowflake(post.id.get())?)
             .execute(db)
-            .await?;
+            .await;
+            if let Err(e) = saved {
+                remove_copy(ctx, target, post.id).await?;
+                return Err(e.into());
+            }
         }
         (Some(post), true) => {
             target.edit_message(ctx, post, EditMessage::new().content(header)).await?;
         }
         (Some(post), false) => {
-            if let Err(e) = target.delete_message(ctx, post).await {
-                debug!(error = %e, "Ek starboard kopyası silinemedi (elle silinmiş olabilir)");
-            }
+            remove_copy(ctx, target, post).await?;
             sqlx::query("DELETE FROM starboard_extra_posts WHERE message_id = $1 AND board_channel_id = $2")
                 .bind(snowflake(message.id.get())?)
                 .bind(snowflake(board.channel)?)
@@ -301,7 +315,7 @@ pub async fn on_reaction_event(
     let ReactionType::Unicode(raw) = emoji else { return };
     let normalized = normalize_emoji(raw);
 
-    with_message_lock(message_id, async {
+    one_at_a_time(message_id.get(), async {
         let message = match channel_id.message(ctx, message_id).await {
             Ok(msg) => msg,
             Err(e) => {
@@ -358,7 +372,7 @@ pub async fn on_reactions_cleared(
     channel_id: ChannelId,
     message_id: MessageId,
 ) {
-    with_message_lock(message_id, async {
+    one_at_a_time(message_id.get(), async {
         let message = match channel_id.message(ctx, message_id).await {
             Ok(msg) => msg,
             Err(e) => {

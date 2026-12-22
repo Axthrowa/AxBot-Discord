@@ -58,6 +58,12 @@ async fn handle_inner(
                 let modules = crate::commands::modules_of(&data.db, &data.settings, guild.id).await;
                 crate::commands::register_guild(ctx, &framework.options.commands, guild.id, &modules).await;
             }
+            // Kalabalık sunucuda Discord çevrimdışı üyelerin çoğunu göndermez; istenmezse doğum günü, ModMail ve
+            // rol sayaçları onları görmez. Gelen parçaları serenity önbelleğe kendisi ekler.
+            if data.members_intent && (guild.members.len() as u64) < guild.member_count {
+                info!(guild = %guild.id, known = guild.members.len(), total = guild.member_count, "Eksik üye listesi istendi");
+                ctx.shard.chunk_guild(guild.id, None, false, serenity::ChunkGuildFilter::None, None);
+            }
             data.invites.refresh(&ctx.http, guild.id).await;
             crate::privacy::on_present(&data.redis, guild.id).await;
         }

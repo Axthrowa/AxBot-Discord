@@ -171,12 +171,21 @@ pub async fn set(db: &PgPool, guild_id: GuildId, user: UserId, month: u32, day: 
     Ok(())
 }
 
-pub async fn remove(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<bool> {
-    let result = sqlx::query("DELETE FROM birthdays WHERE guild_id = $1 AND user_id = $2")
-        .bind(snowflake(guild_id.get())?)
-        .bind(snowflake(user.get())?)
-        .execute(db)
+/// Doğum gününü siler; bugün verilmiş rol varsa önce o alınır (kayıt silinince rolü geri alacak bir şey kalmazdı).
+pub async fn remove(http: &serenity::Http, db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<bool> {
+    let (guild, member) = (snowflake(guild_id.get())?, snowflake(user.get())?);
+    let role: Option<Option<i64>> = sqlx::query_scalar("SELECT role_given_id FROM birthdays WHERE guild_id = $1 AND user_id = $2")
+        .bind(guild)
+        .bind(member)
+        .fetch_optional(db)
         .await?;
+    if let Some(role) = to_id(role.flatten()).map(RoleId::new) {
+        match http.remove_member_role(guild_id, user, role, Some("Doğum günü silindi")).await {
+            Err(e) if !crate::net::refused(&e) => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let result = sqlx::query("DELETE FROM birthdays WHERE guild_id = $1 AND user_id = $2").bind(guild).bind(member).execute(db).await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -220,6 +229,38 @@ struct DueRow {
     birthday_channel_id: Option<i64>,
     birthday_role_id: Option<i64>,
     year: Option<i16>,
+}
+
+/// Bugün doğanlardan hâlâ sunucuda olanlar. `None`: şu an bilinemiyor, sonraki turda yeniden bakılır.
+async fn present(ctx: &serenity::Context, guild_id: GuildId, users: &[UserId]) -> Option<Vec<UserId>> {
+    let known: Vec<UserId> = ctx.cache.guild(guild_id).map(|g| users.iter().copied().filter(|u| g.members.contains_key(u)).collect())?;
+    let mut present = Vec::new();
+    for user in users {
+        // Önbellekteki üye listesi eksik olabilir; orada olmayan Discord'a sorulur.
+        if !known.contains(user) {
+            match ctx.http.get_member(guild_id, *user).await {
+                Ok(_) => {}
+                Err(e) if crate::net::refused(&e) => continue,
+                Err(e) => {
+                    warn!(guild = %guild_id, error = %e, "Doğum günü olan üye sorulamadı; tekrar denenecek");
+                    return None;
+                }
+            }
+        }
+        present.push(*user);
+    }
+    Some(present)
+}
+
+/// Kutlama geçici hatayla yapılamadı: sonraki tur baştan dener.
+async fn celebrate_again(db: &PgPool, guild_id: GuildId, users: &[UserId]) -> anyhow::Result<()> {
+    let users: Vec<i64> = users.iter().map(|u| snowflake(u.get())).collect::<Result<_, _>>()?;
+    sqlx::query("UPDATE birthdays SET last_announced = NULL WHERE guild_id = $1 AND user_id = ANY($2)")
+        .bind(snowflake(guild_id.get())?)
+        .bind(users)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 async fn check(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings::PluginSettings) -> anyhow::Result<()> {
@@ -268,10 +309,7 @@ async fn check(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings:
         }
         let users: Vec<UserId> = people.iter().map(|(user, _)| *user).collect();
         // Sunucudan ayrılmış üyeler kutlanmaz.
-        let present: Vec<UserId> = match ctx.cache.guild(guild_id) {
-            Some(g) => users.iter().copied().filter(|u| g.members.contains_key(u)).collect(),
-            None => Vec::new(),
-        };
+        let Some(present) = present(ctx, guild_id, &users).await else { continue };
         for user in &users {
             sqlx::query(
                 "UPDATE birthdays SET last_announced = $3,
@@ -291,12 +329,18 @@ async fn check(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings:
         if present.is_empty() {
             continue;
         }
+        let mut again = false;
         if let Some(role) = role {
             for user in &present {
                 if let Err(e) = ctx.http.add_member_role(guild_id, *user, role, Some("Doğum günü")).await {
                     warn!(guild = %guild_id, role = %role, error = %e, "Doğum günü rolü verilemedi");
+                    again |= !crate::net::refused(&e);
                 }
             }
+        }
+        if again {
+            celebrate_again(db, guild_id, &present).await?;
+            continue;
         }
         if let Some(channel) = channel {
             let mentions = present.iter().map(|u| u.mention().to_string()).collect::<Vec<_>>().join(", ");
@@ -314,6 +358,10 @@ async fn check(ctx: &serenity::Context, db: &PgPool, settings: &crate::settings:
                 .allowed_mentions(CreateAllowedMentions::new().users(present.clone()));
             if let Err(e) = channel.send_message(&ctx.http, message).await {
                 warn!(channel = %channel, error = %e, "Doğum günü mesajı gönderilemedi");
+                if !crate::net::refused(&e) {
+                    celebrate_again(db, guild_id, &present).await?;
+                    continue;
+                }
             }
         }
         info!(guild = %guild_id, count = present.len(), "Doğum günü kutlandı");
@@ -344,7 +392,7 @@ async fn celebrate_anniversaries(ctx: &serenity::Context, db: &PgPool, settings:
                 .collect(),
             None => continue,
         };
-        // Önce "yapıldı" kaydedilir: gönderim hata verse de aynı gün tekrar denenmez (çift mesaj yok).
+        // Önce "yapıldı" kaydedilir; yalnız geçici gönderim hatasında geri alınır.
         let mut updated = (*current).clone();
         updated.anniversary_done.clone_from(&day);
         if let Err(e) = settings.set(db, guild_id, updated).await {
@@ -368,6 +416,11 @@ async fn celebrate_anniversaries(ctx: &serenity::Context, db: &PgPool, settings:
             .allowed_mentions(CreateAllowedMentions::new().users(users.into_iter().take(40)));
         if let Err(e) = ChannelId::new(channel.max(1)).send_message(&ctx.http, message).await {
             warn!(guild = %guild_id, error = %e, "Yıldönümü mesajı gönderilemedi");
+            if !crate::net::refused(&e) {
+                if let Err(e) = settings.set(db, guild_id, (*current).clone()).await {
+                    warn!(guild = %guild_id, error = ?e, "Yıldönümü kaydı geri alınamadı");
+                }
+            }
         } else {
             info!(guild = %guild_id, count = people.len(), "Yıldönümü kutlandı");
         }
@@ -410,6 +463,26 @@ async fn remove_expired_roles(ctx: &serenity::Context, db: &PgPool, today: Naive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_birthday_removal -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_birthday_removal_takes_the_role() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 1 }).await?;
+        let (guild, user) = (GuildId::new(1), UserId::new(9201));
+        set(&db, guild, user, 5, 6, None).await?;
+        sqlx::query("UPDATE birthdays SET last_announced = 2026, role_given_id = 7 WHERE guild_id = 1 AND user_id = 9201").execute(&db).await?;
+        // Discord'a ulaşılamazken kayıt durur: rolü geri alacak tek iz odur.
+        let offline = crate::net::tests::fake_discord(None).await?;
+        assert!(remove(&offline, &db, guild, user).await.is_err());
+        celebrate_again(&db, guild, &[user]).await?;
+        let year: Option<i32> = sqlx::query_scalar("SELECT last_announced FROM birthdays WHERE guild_id = 1 AND user_id = 9201").fetch_one(&db).await?;
+        assert_eq!(year, None);
+        let gone = crate::net::tests::fake_discord(Some("404 Not Found")).await?;
+        assert!(remove(&gone, &db, guild, user).await?);
+        assert!(!remove(&gone, &db, guild, user).await?);
+        Ok(())
+    }
 
     fn date(y: i32, m: u32, d: u32) -> anyhow::Result<NaiveDate> {
         NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| anyhow::anyhow!("geçersiz tarih"))

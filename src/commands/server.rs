@@ -306,7 +306,7 @@ async fn dg_sil(
         return reply_private(ctx, "❌ Başkasının doğum gününü silmek için 'Sunucuyu Yönet' iznin olmalı.").await;
     }
     let own = target == ctx.author().id;
-    let text = match (birthdays::remove(&ctx.data().db, guild_id, target).await?, own) {
+    let text = match (birthdays::remove(ctx.http(), &ctx.data().db, guild_id, target).await?, own) {
         (true, true) => "🗑️ Doğum günün silindi.".to_owned(),
         (true, false) => format!("🗑️ {} için kayıtlı doğum günü silindi.", target.mention()),
         (false, true) => "Kayıtlı bir doğum günün yok.".to_owned(),

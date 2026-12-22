@@ -425,6 +425,13 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, id: i64, accept: boo
     if accept {
         let audit = format!("İtiraz #{id} kabul edildi");
         match cx.http().remove_ban(guild_id, user_id, Some(&audit)).await {
+            // Geçici hata: karar geri alınır, yetkili yeniden deneyebilir.
+            Err(e) if !crate::net::refused(&e) => {
+                warn!(guild = %guild_id, error = %e, "İtiraz sonrası yasak kaldırılamadı; itiraz beklemede kaldı");
+                sqlx::query("UPDATE ban_appeals SET status = 'pending', reviewer_id = NULL, reason = NULL WHERE id = $1").bind(id).execute(db).await?;
+                crate::panel::inbox::changed(guild_id);
+                return Ok("❌ Discord'a şu an ulaşılamıyor; itiraz beklemede kaldı, biraz sonra tekrar dene.".to_owned());
+            }
             // Yasak elle kaldırılmışsa sonuç aynıdır.
             Err(e) if !e.to_string().contains("Unknown Ban") => {
                 warn!(guild = %guild_id, error = %e, "İtiraz sonrası yasak kaldırılamadı");

@@ -430,11 +430,16 @@ async fn send_draft(ctx: &serenity::Context, data: &Data, interaction: &Componen
         let list = missing.iter().map(|t| format!("• {t}")).collect::<Vec<_>>().join("\n");
         return ephemeral(ctx, interaction, &format!("Şunları seçmeden gönderemezsin:\n{list}")).await;
     }
+    // Kayıt ve kanala gönderim 3 sn'yi aşabilir; Discord'a önce haber verilir.
+    interaction.defer(ctx).await?;
     let mut conn = data.redis.clone();
-    let _: Result<(), _> = redis::cmd("DEL").arg(draft_key(form_id, interaction.user.id)).query_async::<()>(&mut conn).await;
+    let taken: i64 = redis::cmd("DEL").arg(draft_key(form_id, interaction.user.id)).query_async(&mut conn).await?;
+    if taken == 0 {
+        // Düğmeye iki kez basıldı; ilki gönderiyor.
+        return Ok(());
+    }
     let text = finalize(ctx, data, guild_id, &interaction.user, &form, answers, None).await?;
-    let done = CreateInteractionResponseMessage::new().content(text).components(Vec::new());
-    interaction.create_response(ctx, CreateInteractionResponse::UpdateMessage(done)).await?;
+    interaction.edit_response(ctx, serenity::EditInteractionResponse::new().content(text).components(Vec::new())).await?;
     Ok(())
 }
 
@@ -467,8 +472,10 @@ async fn submit(ctx: &serenity::Context, data: &Data, modal: &ModalInteraction, 
         modal.create_response(ctx, CreateInteractionResponse::Message(menu_message(&form))).await?;
         return Ok(());
     }
+    modal.defer_ephemeral(ctx).await?;
     let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, None).await?;
-    modal_reply(ctx, modal, &text).await
+    modal.edit_response(ctx, serenity::EditInteractionResponse::new().content(text)).await?;
+    Ok(())
 }
 
 /// Dosya bekleme durumu (üyenin DM'i): başvuru mesajı ve sıradaki dosya soruları.
@@ -513,16 +520,22 @@ async fn finalize(
             _ => a.unwrap_or_default(),
         })
         .collect();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO applications (form_id, guild_id, user_id, answers, channel_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    // Form iki cihazda açılıp iki kez gönderilebilir.
+    let id: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO applications (form_id, guild_id, user_id, answers, channel_id)
+         SELECT $1::bigint, $2::bigint, $3::bigint, $4::text[], $5::bigint
+         WHERE NOT EXISTS (SELECT 1 FROM applications WHERE form_id = $1 AND user_id = $3 AND status = 'pending') RETURNING id",
     )
     .bind(form.id)
     .bind(snowflake(guild_id.get())?)
     .bind(snowflake(user.id.get())?)
     .bind(&answers)
     .bind(snowflake(channel.get())?)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
+    let Some(id) = id else {
+        return Ok("⏳ Bu forma zaten bir başvurun var; sonuçlanmasını bekle.".to_owned());
+    };
 
     let mut embed = CreateEmbed::new()
         .author(CreateEmbedAuthor::new(user.tag()).icon_url(user.face()))
@@ -558,12 +571,13 @@ async fn finalize(
     } else if let Some(first) = files.first() {
         let wait = FileWait { app: id, channel: channel.get(), message: message.id.get(), guild: guild_id.get(), pending: files.clone() };
         let mut conn = data.redis.clone();
-        let _: () = redis::cmd("SET").arg(file_key(user.id)).arg(serde_json::to_string(&wait)?).arg("EX").arg(FILE_SECS).query_async(&mut conn).await?;
+        let saved: redis::RedisResult<()> =
+            redis::cmd("SET").arg(file_key(user.id)).arg(serde_json::to_string(&wait)?).arg("EX").arg(FILE_SECS).query_async(&mut conn).await;
         let ask = CreateMessage::new().content(file_prompt(&form.name, first));
-        text.push_str(if user.direct_message(ctx, ask).await.is_ok() {
+        text.push_str(if saved.is_ok() && user.direct_message(ctx, ask).await.is_ok() {
             "\n📎 Dosya sorusu için sana DM attım; dosyayı oraya gönder (30 dakika)."
         } else {
-            "\n⚠️ Dosya sorusu için sana DM atamadım; DM'lerini açıp yetkililere haber ver."
+            "\n⚠️ Dosyanı DM ile isteyemedim; DM'lerin kapalı olabilir, yetkililere haber ver."
         });
     }
     Ok(text)
@@ -610,9 +624,12 @@ async fn submit_form(ctx: &serenity::Context, data: &Data, modal: &ModalInteract
         // Form güncellendiyse eski pencere uyuşmayabilir.
         Err(title) => return modal_reply(ctx, modal, &format!("❌ **{title}** cevapsız kaldı; **Başvur** butonuna tekrar bas.")).await,
     };
+    // Kayıt ve kanala gönderim 3 sn'yi aşabilir; Discord'a önce "düşünüyor" denir.
+    modal.defer_ephemeral(ctx).await?;
     let answers = answers.into_iter().map(Some).collect();
     let text = finalize(ctx, data, guild_id, &modal.user, &form, answers, Some(uploaded)).await?;
-    modal_reply(ctx, modal, &text).await
+    modal.edit_response(ctx, serenity::EditInteractionResponse::new().content(text)).await?;
+    Ok(())
 }
 
 /// Yüklenen dosyalar: (soru, dosyalar).
@@ -828,6 +845,13 @@ pub async fn decide(cx: impl CacheHttp + Copy, db: &PgPool, app_id: i64, accept:
             let name = cx.cache().and_then(|c| c.guild(guild_id)?.roles.get(&role).map(|r| r.name.clone())).unwrap_or_default();
             match cx.http().add_member_role(guild_id, user_id, role, Some("Başvuru kabul edildi")).await {
                 Ok(()) => notes.push(format!("Rol verildi: {name}.")),
+                // Geçici hata: karar geri alınır, yetkili yeniden deneyebilir.
+                Err(e) if !crate::net::refused(&e) => {
+                    warn!(guild = %guild_id, error = %e, "Başvuru rolü verilemedi; başvuru beklemede kaldı");
+                    sqlx::query("UPDATE applications SET status = 'pending', reviewer_id = NULL, reason = NULL WHERE id = $1").bind(app_id).execute(db).await?;
+                    crate::panel::inbox::changed(guild_id);
+                    return Ok("❌ Discord'a şu an ulaşılamıyor; başvuru beklemede kaldı, biraz sonra tekrar dene.".to_owned());
+                }
                 Err(e) => {
                     warn!(error = %e, "Başvuru rolü verilemedi");
                     notes.push("⚠️ Rol verilemedi (üye ayrılmış veya botun rolü düşük olabilir).".to_owned());
@@ -932,6 +956,19 @@ mod live_tests {
         assert!(crate::appeals::blocked(&db, guild, user).await?.is_some(), "yeni ret 7 gün engellemeli");
         sqlx::query("UPDATE ban_appeals SET created_at = now() - interval '8 days' WHERE guild_id = 1").execute(&db).await?;
         assert!(crate::appeals::blocked(&db, guild, user).await?.is_none());
+
+        // Discord'a ulaşılamazsa karar beklemede kalır; Discord reddederse sonuçlanır.
+        sqlx::query("UPDATE application_forms SET role_id = 8 WHERE id = $1").bind(form.id).execute(&db).await?;
+        let appeal: i64 = sqlx::query_scalar("INSERT INTO ban_appeals (guild_id, user_id, content) VALUES (1, 5, 'x') RETURNING id").fetch_one(&db).await?;
+        let cache = std::sync::Arc::new(serenity::Cache::new());
+        for (answer, expected) in [(None, "pending"), (Some("403 Forbidden"), "accepted")] {
+            let http = crate::net::tests::fake_discord(answer).await?;
+            decide((&cache, &http), &db, id, true, None, user).await?;
+            crate::appeals::decide((&cache, &http), &db, appeal, true, None, user).await?;
+            let application: String = sqlx::query_scalar("SELECT status FROM applications WHERE id = $1").bind(id).fetch_one(&db).await?;
+            let appeal: String = sqlx::query_scalar("SELECT status FROM ban_appeals WHERE id = $1").bind(appeal).fetch_one(&db).await?;
+            assert_eq!((application.as_str(), appeal.as_str()), (expected, expected));
+        }
 
         assert!(delete_form(&db, guild, "Yetkili Başvurusu").await?);
         sqlx::query("DELETE FROM ban_appeals WHERE guild_id = 1").execute(&db).await?;
