@@ -627,6 +627,7 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("akis") => "<div class=\"flash err\">❌ Kaynak okunamadı. Ad ya da adres doğru mu, herkese açık bir RSS/Atom akışı mı?</div>",
         Some("automod") => "<div class=\"flash err\">❌ Discord AutoMod kurallarından biri uygulanamadı (ayrıntı Loglar sayfasında). Botun 'Sunucuyu Yönet' izni var mı? Sunucuda zaten Discord'un kendi hazır filtre ya da spam kuralı varsa önce onu kapat.</div>",
         Some("limit") => "<div class=\"flash err\">❌ Liste çok uzun; bazı öğeleri kaldır.</div>",
+        Some("degisti") => "<div class=\"flash err\">❌ Bu liste sen sayfadayken değişti. Sayfayı yenileyip tekrar dene.</div>",
         Some("oturum") => "<div class=\"flash err\">❌ Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.</div>",
         Some("sz_ok") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Doğrulama kuruldu; aşağıdaki adımlarda neyin yapıldığı görünüyor.</div>",
         Some("sz_ok_arka") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Mevcut üyelere rol arka planda veriliyor; büyük sunucularda birkaç dakika sürebilir.</div>",
@@ -867,12 +868,17 @@ pub async fn toggle_module(
     if form.csrf != session.csrf {
         return back("oturum");
     }
-    let mut modules = crate::commands::modules_of(&state.db, &state.settings, guild_id).await;
-    modules.set(plugin.slug, form.acik == "1");
-    if let Err(e) = state.settings.set(&state.db, guild_id, modules.clone()).await {
-        warn!(guild = %guild_id, error = ?e, "Panel: modül ayarı kaydedilemedi");
-        return back("hata");
-    }
+    let toggled = state.settings.update(&state.db, guild_id, |modules: &mut crate::modules::ModuleSettings| {
+        modules.set(plugin.slug, form.acik == "1");
+        modules.clone()
+    });
+    let modules = match toggled.await {
+        Ok(modules) => modules,
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Panel: modül ayarı kaydedilemedi");
+            return back("hata");
+        }
+    };
     info!(user = %session.user, guild = %guild_id, module = plugin.slug, on = form.acik == "1", "Panelden modül açıldı/kapandı");
     let http = std::sync::Arc::clone(&state.http);
     tokio::spawn(async move {

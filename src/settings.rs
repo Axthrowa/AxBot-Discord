@@ -61,12 +61,25 @@ impl PluginSettings {
     /// Ayarı okuyup `change` ile değiştirir ve kaydeder (değişmediyse yazmaz). Aynı anda gelen değişiklikler sıraya girer:
     /// `get` + `set` ile ikisi de eski hâli okur, biri kaybolurdu.
     pub async fn update<T: PluginConfig + Clone + PartialEq, R>(&self, db: &PgPool, guild_id: GuildId, change: impl FnOnce(&mut T) -> R) -> anyhow::Result<R> {
+        match self.try_update(db, guild_id, |value: &mut T| Ok::<R, std::convert::Infallible>(change(value))).await? {
+            Ok(result) => Ok(result),
+            Err(never) => match never {},
+        }
+    }
+
+    /// `update` gibi; `change` hata dönerse hiçbir şey yazılmaz.
+    pub async fn try_update<T: PluginConfig + Clone + PartialEq, R, E>(
+        &self,
+        db: &PgPool,
+        guild_id: GuildId,
+        change: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> anyhow::Result<Result<R, E>> {
         let lock = self.lock(guild_id);
         let _guard = lock.lock().await;
         let before = self.get::<T>(db, guild_id).await?;
         let mut value = (*before).clone();
         let result = change(&mut value);
-        if value != *before {
+        if result.is_ok() && value != *before {
             self.write(db, guild_id, value).await?;
         }
         Ok(result)
@@ -128,6 +141,11 @@ mod tests {
         while let Some(done) = tasks.join_next().await {
             done??;
         }
+        let refused = settings.try_update(&db, guild, |v: &mut Votes| {
+            v.0.clear();
+            Err::<(), _>("sınır")
+        });
+        assert_eq!(refused.await?, Err("sınır"), "reddedilen değişiklik yazılmaz");
         // Bellekteki değil, veritabanındaki hâl.
         let mut saved = PluginSettings::default().get::<Votes>(&db, guild).await?.0.clone();
         saved.sort_unstable();

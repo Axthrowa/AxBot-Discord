@@ -281,14 +281,18 @@ async fn otomasyon(
     if !confirm(ctx, embed, "Kaydet").await? {
         return Ok(());
     }
-    let mut settings = (*data.settings.get::<AutomationSettings>(&data.db, guild_id).await?).clone();
-    if settings.automations.len() >= MAX_AUTOMATIONS {
+    let name = automation.name.clone();
+    let saved = data.settings.update(&data.db, guild_id, |s: &mut AutomationSettings| {
+        let room = s.automations.len() < MAX_AUTOMATIONS;
+        if room {
+            automation.id = s.next_id();
+            s.automations.push(automation);
+        }
+        room
+    });
+    if !saved.await? {
         return reply(ctx, format!("❌ En fazla {MAX_AUTOMATIONS} otomasyon olabilir.")).await;
     }
-    automation.id = settings.next_id();
-    let name = automation.name.clone();
-    settings.automations.push(automation);
-    data.settings.set(&data.db, guild_id, settings).await?;
     tracing::info!(guild = %guild_id, user = %ctx.author().id, name, "YZ otomasyonu kaydedildi");
     reply(ctx, format!("✅ **{name}** otomasyonu kaydedildi ve açık. Panel → Otomasyonlar'dan düzenleyebilir ya da kapatabilirsin.")).await
 }
@@ -672,17 +676,21 @@ async fn karakter_uret(
         return Ok(());
     }
     let data = ctx.data();
-    let mut settings = (*data.settings.get::<AiSettings>(&data.db, guild_id).await?).clone();
-    if settings.characters.len() >= characters::MAX_CHARACTERS {
+    let saved = data.settings.update(&data.db, guild_id, |s: &mut AiSettings| {
+        if s.characters.len() >= characters::MAX_CHARACTERS {
+            return None;
+        }
+        character.id = s.next_id();
+        if s.find_by_name(&character.name).is_some() {
+            character.name = format!("{} {}", character.name.chars().take(characters::MAX_NAME_LEN.saturating_sub(3)).collect::<String>(), character.id);
+        }
+        let name = character.name.clone();
+        s.characters.push(character);
+        Some(name)
+    });
+    let Some(name) = saved.await? else {
         return reply(ctx, format!("❌ En fazla {} özel karakter olabilir.", characters::MAX_CHARACTERS)).await;
-    }
-    if settings.find_by_name(&character.name).is_some() {
-        character.name = format!("{} {}", character.name.chars().take(characters::MAX_NAME_LEN.saturating_sub(3)).collect::<String>(), settings.next_id());
-    }
-    character.id = settings.next_id();
-    let name = character.name.clone();
-    settings.characters.push(character);
-    data.settings.set(&data.db, guild_id, settings).await?;
+    };
     reply(ctx, format!("✅ **{name}** kaydedildi. Bir kanala atamak için: `/ai karakter`.")).await
 }
 

@@ -331,11 +331,7 @@ pub async fn settings_save(state: &WebState, guild_id: GuildId, input: &Input<'_
         return Ok(());
     }
     state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
-    let backup = state.settings.get::<crate::backup::BackupSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    if backup.every_days != every_days {
-        state.settings.set(&state.db, guild_id, crate::backup::BackupSettings { every_days, ..(*backup).clone() }).await.map_err(&failed)?;
-    }
-    Ok(())
+    state.settings.update(&state.db, guild_id, |s: &mut crate::backup::BackupSettings| s.every_days = every_days).await.map_err(&failed)
 }
 
 // ---------------------------------------------------------------- Yayın ve video duyuruları

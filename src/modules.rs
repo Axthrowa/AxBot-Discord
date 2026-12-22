@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::PluginConfig;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModuleSettings {
     /// Kapatılan modüllerin adları (`MODULES` slug'ları).

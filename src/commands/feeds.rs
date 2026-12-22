@@ -262,15 +262,15 @@ async fn akis_ekle(
         Err(problem) => return reply_private(ctx, format!("❌ {problem}")).await,
     };
     // Okuma sürerken liste değişmiş olabilir: güncel hâli alınır.
-    let mut settings = (*data.settings.get::<FeedSettings>(&data.db, guild_id).await?).clone();
-    if settings.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
-        return reply_private(ctx, "Bu kaynak bu kanalda zaten takip ediliyor.").await;
-    }
-    let feed = feeds::Feed { id: settings.next_id(), ..feed };
     let text = format!("✅ **{}** ({}) takip ediliyor; yeni paylaşımlar {} kanalına duyurulacak.", feed.name, kind.label(), kanal.id.mention());
-    settings.feeds.push(feed);
-    data.settings.set(&data.db, guild_id, settings).await?;
-    reply_private(ctx, text).await
+    let added = data.settings.try_update(&data.db, guild_id, |s: &mut FeedSettings| {
+        if s.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
+            return Err("Bu kaynak bu kanalda zaten takip ediliyor.");
+        }
+        s.feeds.push(feeds::Feed { id: s.next_id(), ..feed });
+        Ok(text)
+    });
+    reply_private(ctx, added.await?.unwrap_or_else(str::to_owned)).await
 }
 
 /// Takip edilen bir akışı kaldırır.

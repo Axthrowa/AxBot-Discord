@@ -55,10 +55,13 @@ pub struct Store {
     /// Ayarın kayıt anahtarı.
     pub key: &'static str,
     load: for<'a> fn(&'a WebState, GuildId) -> Fut<'a, Value>,
-    save: for<'a> fn(&'a WebState, GuildId, Value) -> Fut<'a, ()>,
+    save: for<'a> fn(&'a WebState, GuildId, Change<'a>) -> Fut<'a, Result<(), &'static str>>,
 }
 
-pub const fn store<T: PluginConfig>() -> Store {
+/// Kayıtlı değeri yenisine çevirir; hata kodu `flash` anahtarı.
+type Change<'a> = Box<dyn FnOnce(Value) -> Result<Value, &'static str> + Send + 'a>;
+
+pub const fn store<T: PluginConfig + Clone + PartialEq>() -> Store {
     Store { key: T::KEY, load: load_as::<T>, save: save_as::<T> }
 }
 
@@ -66,11 +69,18 @@ fn load_as<T: PluginConfig>(state: &WebState, guild_id: GuildId) -> Fut<'_, Valu
     Box::pin(async move { Ok(serde_json::to_value(&*state.settings.get::<T>(&state.db, guild_id).await?)?) })
 }
 
-fn save_as<T: PluginConfig>(state: &WebState, guild_id: GuildId, value: Value) -> Fut<'_, ()> {
+fn save_as<'a, T: PluginConfig + Clone + PartialEq>(state: &'a WebState, guild_id: GuildId, change: Change<'a>) -> Fut<'a, Result<(), &'static str>> {
     Box::pin(async move {
-        let settings: T = serde_json::from_value(value)?;
-        state.settings.set(&state.db, guild_id, settings).await?;
-        Ok(())
+        let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut T| {
+            let failed = |e: serde_json::Error| {
+                tracing::warn!(guild = %guild_id, error = ?e, "Panel: ayar çevrilemedi");
+                "hata"
+            };
+            let changed = change(serde_json::to_value(&*settings).map_err(failed)?)?;
+            *settings = serde_json::from_value(changed).map_err(failed)?;
+            Ok(())
+        });
+        saved.await
     })
 }
 
@@ -205,6 +215,14 @@ fn read(f: &Field, input: &Input<'_>, name: &str) -> Result<Option<Value>, &'sta
     Ok(Some(value))
 }
 
+/// Silme kutusunun değeri kaydın içeriğinden gelir: sıra numarası olsaydı, sayfa açıkken değişen listede başka kayıt silinirdi.
+fn row_key(row: &Value) -> String {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    row.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 /// Liste: kayıt tablosu (silme kutulu) ve yeni kayıt formu, iki bölüm.
 fn list_html(f: &Field, item: &[Field], empty: &str, add: &str, value: &Value, options: &Options) -> String {
     let rows = value.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -217,12 +235,12 @@ fn list_html(f: &Field, item: &[Field], empty: &str, add: &str, value: &Value, o
             table += &format!("<th>{}</th>", escape(sub.label));
         }
         table.push_str("<th>Sil</th></tr>");
-        for (i, row) in rows.iter().enumerate() {
+        for row in rows {
             table.push_str("<tr>");
             for sub in &columns {
                 table += &format!("<td>{}</td>", cell(sub, &row[sub.key], options));
             }
-            table += &format!("<td><input type=\"checkbox\" name=\"{}__sil\" value=\"{i}\" aria-label=\"Sil\"></td></tr>", f.key);
+            table += &format!("<td><input type=\"checkbox\" name=\"{}__sil\" value=\"{}\" aria-label=\"Sil\"></td></tr>", f.key, row_key(row));
         }
         table + "</table>"
     };
@@ -249,14 +267,9 @@ pub fn list_apply(f: &Field, input: &Input<'_>, current: &Value) -> Result<Value
 /// Listeye uygulanan silmeler ve (ilk alan doluysa) yeni kayıt.
 fn apply_list(f: &Field, item: &[Field], max: usize, unique: &[&str], replace: bool, input: &Input<'_>, current: &Value) -> Result<Value, &'static str> {
     let mut rows = current.as_array().cloned().unwrap_or_default();
-    let mut removed = input.all(&format!("{}__sil", f.key)).into_iter().map(|raw| raw.parse::<usize>().map_err(|_| "hata")).collect::<Result<Vec<_>, _>>()?;
-    if removed.iter().any(|i| *i >= rows.len()) {
-        return Err("hata");
-    }
-    removed.sort_unstable();
-    removed.dedup();
-    for i in removed.into_iter().rev() {
-        rows.remove(i);
+    for key in input.all(&format!("{}__sil", f.key)) {
+        let position = rows.iter().position(|row| row_key(row) == key).ok_or("degisti")?;
+        rows.remove(position);
     }
     let name = |key: &str| format!("{}__{key}", f.key);
     let Some(first) = item.first() else {
@@ -360,10 +373,11 @@ pub async fn save(schema: &Schema, state: &WebState, guild_id: GuildId, input: &
     if let Some(verify) = schema.verify {
         verify(state, guild_id, &current, &updated).await?;
     }
-    (schema.store.save)(state, guild_id, updated).await.map_err(|e| {
+    // Denetim sürerken ayar değişmiş olabilir: form güncel hâlin üstüne yazılır.
+    (schema.store.save)(state, guild_id, Box::new(|current| schema.apply(input, current))).await.map_err(|e| {
         tracing::warn!(guild = %guild_id, error = ?e, "Panel: ayar kaydedilemedi");
         "hata"
-    })
+    })?
 }
 
 #[cfg(test)]
@@ -466,13 +480,13 @@ mod tests {
         let one = run(&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "3")], json!({}))?;
         assert_eq!(one, json!({ "rows": [{ "ad": "A", "ch": 10, "n": 3 }] }));
         // İlk alan boşsa yalnızca silme uygulanır.
-        assert_eq!(run(&[("rows__sil", "0"), ("rows__n", "1")], one.clone())?, json!({ "rows": [] }));
+        assert_eq!(run(&[("rows__sil", &row_key(&one["rows"][0])), ("rows__n", "1")], one.clone())?, json!({ "rows": [] }));
         let cases: &[(&[(&str, &str)], &str)] = &[
             (&[("rows__ad", "a"), ("rows__ch", "10"), ("rows__n", "1")], "tekrar"),
             (&[("rows__ad", "b"), ("rows__n", "1")], "kanal"),
             (&[("rows__ad", "kötü"), ("rows__ch", "10"), ("rows__n", "1")], "emoji"),
             (&[("rows__ad", "uzun-bir-ad"), ("rows__ch", "10"), ("rows__n", "1")], "metin"),
-            (&[("rows__sil", "5")], "hata"),
+            (&[("rows__sil", "5")], "degisti"),
         ];
         for (pairs, code) in cases {
             assert_eq!(run(pairs, one.clone()).err(), Some(*code), "{pairs:?}");
@@ -480,7 +494,7 @@ mod tests {
         let two = run(&[("rows__ad", "b"), ("rows__ch", "10"), ("rows__n", "2")], one)?;
         assert_eq!(run(&[("rows__ad", "c"), ("rows__ch", "10"), ("rows__n", "2")], two.clone()).err(), Some("limit"));
         let (html, enabled) = schema.render(&two, &options);
-        assert!(enabled && html.contains("# genel") && html.contains("name=\"rows__sil\" value=\"1\"") && html.contains("name=\"rows__ad\""));
+        assert!(enabled && html.contains("# genel") && html.contains(&format!("name=\"rows__sil\" value=\"{}\"", row_key(&two["rows"][1]))) && html.contains("name=\"rows__ad\""));
         assert!(!schema.render(&json!({}), &options).1);
         Ok(())
     }

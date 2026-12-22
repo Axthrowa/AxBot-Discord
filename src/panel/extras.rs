@@ -224,21 +224,26 @@ pub async fn role_menu_save(state: &WebState, guild_id: GuildId, input: &Input<'
     let removed = ids_to_delete(input, "menu_del")?;
     let new_menu = parse_menu(input)?;
     let current = state.settings.get::<ReactionRoleSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-
-    let (gone, kept): (Vec<Menu>, Vec<Menu>) = settings.menus.into_iter().partition(|m| removed.contains(&m.message_id));
-    settings.menus = kept;
-    if new_menu.is_some() && settings.menus.len() >= reaction_roles::MAX_MENUS {
+    let left = current.menus.iter().filter(|m| !removed.contains(&m.message_id)).count();
+    if new_menu.is_some() && left >= reaction_roles::MAX_MENUS {
         return Err("limit");
     }
+    let mut published = None;
     if let Some(mut menu) = new_menu {
         reaction_roles::publish(&state.http, &mut menu).await.map_err(|e| {
             warn!(guild = %guild_id, error = ?e, "Panel: rol menüsü gönderilemedi");
             "gonder"
         })?;
-        settings.menus.push(menu);
+        published = Some(menu);
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
+    // Gönderim sürerken liste değişmiş olabilir: güncel hâli değiştirilir.
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut ReactionRoleSettings| {
+        let (gone, kept): (Vec<Menu>, Vec<Menu>) = std::mem::take(&mut s.menus).into_iter().partition(|m| removed.contains(&m.message_id));
+        s.menus = kept;
+        s.menus.extend(published);
+        gone
+    });
+    let gone = saved.await.map_err(&failed)?;
     for menu in gone {
         delete_message(state, menu.channel_id, menu.message_id).await;
     }
@@ -483,31 +488,31 @@ pub async fn timer_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let failed = failed(guild_id, "tekrarlı mesaj");
     let removed: Vec<u32> = input.all("timer_del").into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect::<Result<_, _>>()?;
     let current = state.settings.get::<TimerSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    let new_timer = parse_timer(input, settings.next_id(), serenity::Timestamp::now().unix_timestamp())?;
-    settings.timers.retain(|t| !removed.contains(&t.id));
+    let new_timer = parse_timer(input, 0, serenity::Timestamp::now().unix_timestamp())?;
     // "Şimdi dene": seçilen zamanlayıcıların mesajı hemen gönderilir (sırası değişmez).
     let tests: Vec<u32> = input.all("timer_test").into_iter().filter_map(|raw| raw.parse().ok()).collect();
-    for timer in settings.timers.iter().filter(|t| tests.contains(&t.id) && !t.message.trim().is_empty()) {
+    for timer in current.timers.iter().filter(|t| tests.contains(&t.id) && !removed.contains(&t.id) && !t.message.trim().is_empty()) {
         if recurring::send(&state.http, guild_id, timer.id, timer.channel, timer.message.clone()).await.is_err() {
             return Err("deneme");
         }
     }
-    if let Some(timer) = new_timer {
-        if settings.timers.len() >= recurring::MAX_TIMERS {
-            return Err("limit");
+    // Zamanlayıcı bu sırada çalışmış olabilir: sıradaki gönderim zamanları eskisiyle ezilmesin.
+    let saved = state.settings.try_update(&state.db, guild_id, |s: &mut TimerSettings| {
+        s.timers.retain(|t| !removed.contains(&t.id));
+        if let Some(timer) = new_timer {
+            if s.timers.len() >= recurring::MAX_TIMERS {
+                return Err("limit");
+            }
+            s.timers.push(Timer { id: s.next_id(), ..timer });
         }
-        settings.timers.push(timer);
+        Ok(s.timers.is_empty())
+    });
+    if saved.await.map_err(&failed)?? {
+        recurring::mark_inactive(guild_id);
+    } else {
+        recurring::mark_active(guild_id);
     }
-    let res = state.settings.set(&state.db, guild_id, settings.clone()).await.map_err(&failed);
-    if res.is_ok() {
-        if settings.timers.is_empty() {
-            recurring::mark_inactive(guild_id);
-        } else {
-            recurring::mark_active(guild_id);
-        }
-    }
-    res
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Gömülü mesajlar
@@ -649,18 +654,15 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     };
     let channel = input.channel("embed_channel")?;
     let current = state.settings.get::<EmbedSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-
-    let (gone, kept): (Vec<SavedEmbed>, Vec<SavedEmbed>) = settings.embeds.into_iter().partition(|e| removed.contains(&e.message_id));
-    settings.embeds = kept;
+    let kept = || current.embeds.iter().filter(|e| !removed.contains(&e.message_id));
     let send_failed = |e: serenity::Error| {
         warn!(guild = %guild_id, error = %e, "Panel: gömülü mesaj gönderilemedi");
         "gonder"
     };
-    match (edit_id, content) {
+    let sent = match (edit_id, content) {
         (Some(id), Some(mut content)) => {
             // Yalnızca bu sunucunun kayıtlı mesajları düzenlenebilir.
-            let Some(saved) = settings.embeds.iter_mut().find(|e| e.message_id == id) else {
+            let Some(saved) = kept().find(|e| e.message_id == id) else {
                 return Err("hata");
             };
             content.message_id = saved.message_id;
@@ -669,24 +671,36 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
                 .edit_message(&state.http, MessageId::new(saved.message_id.max(1)), EditMessage::new().embed(content.build()))
                 .await
                 .map_err(send_failed)?;
-            *saved = content;
+            Some(content)
         }
         (Some(_), None) => return Err(input.at("embed_title", "bos")),
         (None, Some(mut content)) => {
             let Some(channel) = channel else {
                 return Err("kanal");
             };
-            if settings.embeds.len() >= embeds::MAX_EMBEDS {
+            if kept().count() >= embeds::MAX_EMBEDS {
                 return Err("limit");
             }
             let sent = channel.send_message(&state.http, CreateMessage::new().embed(content.build())).await.map_err(send_failed)?;
             content.message_id = sent.id.get();
             content.channel_id = channel.get();
-            settings.embeds.push(content);
+            Some(content)
         }
-        (None, None) => {}
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
+        (None, None) => None,
+    };
+    // Gönderim sürerken liste değişmiş olabilir: güncel hâli değiştirilir.
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut EmbedSettings| {
+        let (gone, kept): (Vec<SavedEmbed>, Vec<SavedEmbed>) = std::mem::take(&mut s.embeds).into_iter().partition(|e| removed.contains(&e.message_id));
+        s.embeds = kept;
+        if let Some(sent) = sent {
+            match s.embeds.iter_mut().find(|e| e.message_id == sent.message_id) {
+                Some(old) => *old = sent,
+                None => s.embeds.push(sent),
+            }
+        }
+        gone
+    });
+    let gone = saved.await.map_err(&failed)?;
     for embed in gone {
         delete_message(state, embed.channel_id, embed.message_id).await;
     }
@@ -748,7 +762,6 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     if input.checked("anniversary") && anniversary_channel.is_none() {
         return Err(input.at("anniversary_channel", "bos"));
     }
-    let previous = state.settings.get::<BirthdaySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let settings = BirthdaySettings {
         hour: u8::try_from(input.number("hour", 0, 23)?).map_err(|_| "sayi")?,
         message: short(input, "message", 1500)?,
@@ -758,10 +771,12 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
         anniversary: input.checked("anniversary"),
         anniversary_channel: anniversary_channel.map(ChannelId::get),
         anniversary_message: short(input, "anniversary_message", 1500)?,
-        anniversary_done: previous.anniversary_done.clone(),
+        ..BirthdaySettings::default()
     };
     state.configs.set(&state.db, guild_id, crate::guild_config::Setting::Birthday(channel, role)).await.map_err(&failed)?;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+    // Bugünkü kutlamanın işareti botundur; eskisiyle ezilirse kutlama ikinci kez gider.
+    let save = |s: &mut BirthdaySettings| *s = BirthdaySettings { anniversary_done: std::mem::take(&mut s.anniversary_done), ..settings };
+    state.settings.update(&state.db, guild_id, save).await.map_err(&failed)
 }
 
 // ---------------------------------------------------------------- Biletler
@@ -1048,20 +1063,20 @@ pub async fn feed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
         Some(feeds::prepare(kind, source, channel.get(), role, message, 0).await.map_err(|_| input.at("feed_source", "akis"))?)
     };
 
-    let current = state.settings.get::<FeedSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    settings.feeds.retain(|f| !removed.contains(&f.id));
-    if let Some(feed) = new_feed {
-        if settings.feeds.len() >= feeds::MAX_FEEDS {
+    // Bot bu sırada yeni paylaşımları "görüldü" yazmış olabilir: güncel hâli değiştirilir, yoksa aynı paylaşım yine duyurulurdu.
+    let saved = state.settings.try_update(&state.db, guild_id, |s: &mut FeedSettings| {
+        s.feeds.retain(|f| !removed.contains(&f.id));
+        let Some(feed) = new_feed else { return Ok(()) };
+        if s.feeds.len() >= feeds::MAX_FEEDS {
             return Err("limit");
         }
-        if settings.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
+        if s.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
             return Err("tekrar");
         }
-        let id = settings.next_id();
-        settings.feeds.push(feeds::Feed { id, ..feed });
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+        s.feeds.push(feeds::Feed { id: s.next_id(), ..feed });
+        Ok(())
+    });
+    saved.await.map_err(&failed)?
 }
 
 // ---------------------------------------------------------------- Haberler

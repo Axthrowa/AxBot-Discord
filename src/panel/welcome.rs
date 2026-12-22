@@ -196,7 +196,6 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     let goodbye = Setting::Goodbye(input.channel("goodbye_channel")?, input.text("goodbye_message")?);
     let autorole = Setting::Autorole(input.role("autorole")?);
 
-    let current = state.settings.get::<WelcomeSettings>(&state.db, guild_id).await.map_err(failed)?;
     let mut settings = WelcomeSettings {
         card: input.checked("card"),
         dm: input.checked("dm"),
@@ -210,9 +209,6 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
             }
             picked
         },
-        // Captcha ayarı Doğrulama sayfasındadır.
-        captcha: current.captcha,
-        web_verify: current.web_verify,
         ..WelcomeSettings::default()
     };
     card_fields(input, &mut settings)?;
@@ -227,7 +223,9 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     for setting in [welcome, goodbye, autorole] {
         state.configs.set(&state.db, guild_id, setting).await.map_err(failed)?;
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    // Captcha ve web doğrulama ayarı Doğrulama sayfasındadır.
+    let save = |s: &mut WelcomeSettings| *s = WelcomeSettings { captcha: s.captcha, web_verify: s.web_verify, ..settings };
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)?;
     Ok(())
 }
 
@@ -257,13 +255,9 @@ pub async fn verify_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
         "hata"
     };
     let role = input.role("verify_role")?;
-    let current = state.settings.get::<WelcomeSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    settings.captcha = input.checked("captcha");
-    settings.web_verify = input.checked("web_verify");
     state.configs.set(&state.db, guild_id, Setting::Verify(role, input.checked("math"))).await.map_err(failed)?;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
-    Ok(())
+    let save = |s: &mut WelcomeSettings| (s.captcha, s.web_verify) = (input.checked("captcha"), input.checked("web_verify"));
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)
 }
 
 /// Panele giren kişinin profiliyle çizilmiş kart (JPEG): karşılama (varsayılan), `tur=rutbe` (sunucunun varsayılan

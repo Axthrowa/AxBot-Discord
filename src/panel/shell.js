@@ -185,6 +185,25 @@
     });
     return n;
   }
+  // Sayfa açıkken başka bir yöneticinin ya da komutun değiştirdiği alanlar. Formun tamamı gönderildiği için
+  // birleştirilmezse eski değerleri geri yazılırdı. `take`: benim dokunmadıklarım (ve kutu listeleri); `clash`: ikimizin de değiştirdiği.
+  // shortcut: okuma ile kayıt arasındaki saniyenin altındaki boşluk korunmaz; gerekirse sunucuda sürüm denetimi.
+  function merge(page, start, mine, fresh) {
+    var out = { take: {}, clash: [] };
+    var same = function (a, b) { return a.join("\u0000") === b.join("\u0000"); };
+    Object.keys(Object.assign({}, start, mine, fresh)).forEach(function (k) {
+      var was = start[k] || [], my = mine[k] || [], now = fresh[k] || [];
+      if (same(was, now) || same(my, now)) return;
+      var field = Array.prototype.find.call(page.elements, function (f) { return f.name === k; });
+      if (!field) return; // tarayıcıda eklenen alan
+      if (field.type === "checkbox" || field.multiple) {
+        out.take[k] = now.filter(function (v) { return my.includes(v) || !was.includes(v); })
+          .concat(my.filter(function (v) { return !was.includes(v) && !now.includes(v); }));
+      } else if (same(was, my)) out.take[k] = now;
+      else out.clash.push(k);
+    });
+    return out;
+  }
   function label(n) {
     return en ? n + (n === 1 ? " unsaved change" : " unsaved changes") : n + " kaydedilmemiş değişiklik";
   }
@@ -274,7 +293,11 @@
     }
     form.addEventListener("input", update);
     form.addEventListener("change", update);
-    undo.addEventListener("click", function () { form.reset(); update(); });
+    undo.addEventListener("click", function () {
+      // Başkasının yazdığı görünsün. `durum` adresi değiştirir: aynı adrese (#sekme) dönüş sayfayı yüklemezdi.
+      if (form._stale) return leave(location.pathname + (location.search ? location.search + "&" : "?") + "durum=yenile");
+      form.reset(); update();
+    });
     var flash = document.querySelector(".flash");
     if (scroll !== null && flash) say(flash.textContent, flash.classList.contains("ok") ? "ok" : "err");
     // Sekmeler ve seçiciler kurulduktan sonra.
@@ -290,15 +313,42 @@
       if (extra) body.append(by.name, by.value);
       form.inert = true; // yanıt gelene kadar ikinci gönderim ve düzenleme olmasın
       say(en ? "Saving…" : "Kaydediliyor…");
-      fetch(form.action, { method: "POST", body: body, credentials: "same-origin" })
-        .then(function (res) { return res.text().then(function (html) { return { res: res, html: html }; }); })
+      var read = function (res) { return res.text().then(function (html) { return { res: res, page: new DOMParser().parseFromString(html, "text/html") }; }); };
+      var seen = start, rows = layout, clash = null;
+      (once ? Promise.resolve() : fetch(location.pathname + location.search, { credentials: "same-origin", cache: "no-store" }).then(read).then(function (r) {
+        var current = r.page.querySelector("form[data-yerinde]");
+        if (!r.res.ok || !current) throw r.res.status;
+        seen = snapshot(current);
+        rows = shape(current);
+        var both = merge(current, start, sent, seen);
+        if (both.clash.length) {
+          clash = both.clash;
+          clash.forEach(function (k) { start[k] = seen[k] || []; }); // yeniden kaydedince benimki geçerli olur
+          form._stale = true;
+          return;
+        }
+        Object.keys(both.take).forEach(function (k) {
+          body.delete(k);
+          both.take[k].forEach(function (v) { body.append(k, v); });
+        });
+      }))
+        .then(function () { return clash ? null : fetch(form.action, { method: "POST", body: body, credentials: "same-origin" }).then(read); })
         .then(function (r) {
-          var page = new DOMParser().parseFromString(r.html, "text/html");
+          if (!r) {
+            form.inert = false;
+            var why = en
+              ? "⚠️ Not saved: someone else changed this while you were editing. Press Save again to keep yours, or Undo to see theirs."
+              : "⚠️ Kaydedilmedi: sen düzenlerken burayı başka biri de değiştirdi. Seninki kalsın diyorsan tekrar Kaydet'e, onunkini görmek için Geri al'a bas.";
+            pin(form, clash[0], why);
+            say(why, "err");
+            return;
+          }
+          var page = r.page;
           var fresh = page.querySelector("form[data-yerinde]"), result = page.querySelector(".flash");
           if (!r.res.ok || !fresh || !result) throw r.res.status;
           var ok = result.classList.contains("ok");
           // Hata olsa da bir şey yazılmış olabilir (deneme mesajı gitmedi ama zamanlayıcı eklendi): o zaman da yenile.
-          if (!once && ((ok && extra) || shape(fresh) !== layout || changed(ok ? sent : start, snapshot(fresh)))) return leave(r.res.url);
+          if (!once && ((ok && extra) || shape(fresh) !== (ok ? layout : rows) || changed(ok ? sent : seen, snapshot(fresh)))) return leave(r.res.url);
           form.inert = false;
           var old = document.querySelector(".flash");
           if (old) old.remove();
@@ -311,6 +361,7 @@
               else if ("defaultValue" in f) f.defaultValue = f.value;
             });
             start = sent;
+            form._stale = false;
             var title = document.querySelector(".mtitle h1"), now = page.querySelector(".mtitle h1");
             if (title && now) title.replaceWith(document.importNode(now, true)); // AÇIK / KAPALI rozeti
             update();
