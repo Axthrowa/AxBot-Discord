@@ -677,10 +677,13 @@ pub async fn finish_close(
         opened_unix,
         close_reason: reason.as_deref(),
     };
+    // Konuşma saklanamadıysa kanal silinmez: tek kopyası orada.
+    let mut saved = true;
     let (text, html) = match transcript::build_both(ctx, channel_id, &header, topic.as_deref(), None).await {
         Ok((txt, htm)) => (txt, htm),
         Err(e) => {
             warn!(channel = %channel_id, error = ?e, "Konuşma kaydı oluşturulamadı");
+            saved = false;
             let err_text = format!("Konuşma kaydı oluşturulamadı: {e}");
             (err_text.clone(), format!("<p>{}</p>", html_transcript::escape_html(&err_text)))
         }
@@ -697,6 +700,7 @@ pub async fn finish_close(
             .await
         {
             warn!(channel = %channel_id, error = %e, "Bilet konuşma kaydı veritabanına yazılamadı (panelde görünmeyecek)");
+            saved = false;
         }
     }
 
@@ -755,7 +759,11 @@ pub async fn finish_close(
         }
     }
 
-    if extras.keep_closed {
+    if extras.keep_closed || !saved {
+        if !extras.keep_closed {
+            let note = "⚠️ Konuşma kaydı alınamadığı için kanal silinmedi. Gerek kalmayınca aşağıdaki düğmeyle silebilirsiniz.";
+            let _ = channel_id.say(&ctx.http, note).await;
+        }
         archive(ctx, channel_id, number, opener, extras).await;
     } else {
         tokio::time::sleep(CLOSE_DELAY).await;
@@ -808,14 +816,11 @@ async fn close(ctx: &serenity::Context, data: &Data, interaction: &ComponentInte
         Err(reason) => return ephemeral(ctx, interaction, reason).await,
     };
     let extras = extras(data, guild_id).await;
-    interaction
-        .create_response(
-            ctx,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new().content(closing_notice(interaction.user.id, extras.keep_closed)),
-            ),
-        )
-        .await?;
+    let notice = CreateInteractionResponseMessage::new().content(closing_notice(interaction.user.id, extras.keep_closed));
+    // Bilet artık kapalı: bildirim gönderilemese de kayıt alınır ve kanal kapatılır, yoksa bir daha kapatılamaz.
+    if let Err(e) = interaction.create_response(ctx, CreateInteractionResponse::Message(notice)).await {
+        warn!(channel = %channel_id, error = %e, "Bilet kapatma bildirimi gönderilemedi");
+    }
     finish_close(ctx, &data.db, &data.modlog, guild_id, channel_id, closing, &interaction.user, &extras).await;
     Ok(())
 }

@@ -372,13 +372,16 @@ async fn koruma_kilit(
     let serenity_ctx = ctx.serenity_context();
     let locked = crate::lockdown::is_locked(&data.redis, guild_id).await;
     match durum {
-        LockChoice::Lock if locked => reply_private(ctx, "ℹ️ Sunucu zaten kilitli. Açmak için `/koruma kilit durum:Kilidi aç`.").await,
         LockChoice::Unlock if !locked => reply_private(ctx, "ℹ️ Sunucu kilitli değil.").await,
         LockChoice::Lock => {
             ctx.defer().await?;
             let reason = sebep.unwrap_or_else(|| "Sunucu kilidi".to_owned());
             let exempt = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await.map(|s| s.lockdown_exempt.clone()).unwrap_or_default();
             let (done, skipped, failed) = crate::lockdown::lock_all(serenity_ctx, &data.redis, guild_id, &reason, &exempt).await?;
+            // Kilitliyken yeniden kullanılırsa yalnız önceki denemede kilitlenemeyen kanallar kilitlenir.
+            if locked && done == 0 && failed == 0 {
+                return reply_private(ctx, "ℹ️ Sunucu zaten kilitli. Açmak için `/koruma kilit durum:Kilidi aç`.").await;
+            }
             let mut text = format!("🔒 **Sunucu kilitlendi** — {done} kanalda üyeler artık yazamıyor.
 > {reason}");
             if skipped > 0 {
@@ -387,7 +390,7 @@ _{skipped} kanal zaten yazmaya kapalıydı; dokunulmadı._"));
             }
             if failed > 0 {
                 text.push_str(&format!("
-⚠️ {failed} kanal kilitlenemedi (botun o kanallarda 'Kanalları Yönet' / 'İzinleri Yönet' izni yok)."));
+⚠️ {failed} kanal kilitlenemedi (botun 'Kanalları Yönet' / 'İzinleri Yönet' izni yok ya da Discord'a ulaşılamadı). Komutu yeniden kullanırsan yalnız onlar denenir."));
             }
             text.push_str("
 Açmak için: `/koruma kilit durum:Kilidi aç`");
