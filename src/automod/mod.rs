@@ -103,6 +103,7 @@ impl AutoMod {
 }
 
 /// Kontrol edilecek mesajın, yeni mesaj ve düzenleme event'lerinde ortak olan kısmı.
+#[derive(Clone, Copy)]
 pub struct Candidate<'a> {
     pub guild_id: GuildId,
     pub channel_id: ChannelId,
@@ -477,17 +478,17 @@ async fn notice(ctx: &serenity::Context, channel_id: ChannelId, text: String) {
 }
 
 async fn delete(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>) -> bool {
-    remove(ctx, data, msg.channel_id, msg.message_id, None).await
+    remove(&ctx.http, &data.automod, msg.channel_id, msg.message_id, None).await
 }
 
 /// Mesajı siler; olay kaydı onu ayrıca "silindi" diye yazmaz. Mesaj zaten yoksa (üye kendisi ya da başka bot sildi)
 /// silinmiş sayılır: uyarı ve ceza yine uygulanır.
-async fn remove(ctx: &serenity::Context, data: &Data, channel: ChannelId, message: MessageId, reason: Option<&str>) -> bool {
+pub async fn remove(http: &serenity::Http, automod: &AutoMod, channel: ChannelId, message: MessageId, reason: Option<&str>) -> bool {
     // Silme olayı Discord'un cevabından önce gelebilir: önce işaretlenir.
-    data.automod.mark_deleted(message);
-    match crate::net::twice(|| ctx.http.delete_message(channel, message, reason)).await {
+    automod.mark_deleted(message);
+    match crate::net::twice(|| http.delete_message(channel, message, reason)).await {
         Err(e) if !crate::net::missing(&e) => {
-            data.automod.recently_deleted.remove(&message);
+            automod.recently_deleted.remove(&message);
             warn!(channel = %channel, error = %e, "Auto-mod mesajı silemedi (botun 'Mesajları Yönet' izni var mı?)");
             false
         }

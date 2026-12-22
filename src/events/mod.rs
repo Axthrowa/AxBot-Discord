@@ -114,30 +114,24 @@ async fn handle_inner(
             if media.scan != 0 {
                 whats_new(msg.id, None, media.scan);
             }
-            let deleted = automod::inspect(
-                ctx,
-                data,
-                Candidate {
-                    guild_id,
-                    channel_id: msg.channel_id,
-                    message_id: msg.id,
-                    author: &msg.author,
-                    roles,
-                    content: &content,
-                    is_edit: false,
-                    media,
-                    attachments: &attachments,
-                },
-            )
-            .await?;
+            let candidate = Candidate {
+                guild_id,
+                channel_id: msg.channel_id,
+                message_id: msg.id,
+                author: &msg.author,
+                roles,
+                content: &content,
+                is_edit: false,
+                media,
+                attachments: &attachments,
+            };
+            let deleted = automod::inspect(ctx, data, candidate).await?;
 
             // Auto-mod'un sildiği mesajlar XP kazandırmaz ve yapay zekâya gitmez.
             if !deleted {
                 crate::servertag::sync(ctx, data, guild_id, &msg.author, roles).await;
                 // Kelime listesinin kaçırdığı gizlenmiş küfürler (ayar açıksa, yalnızca şüpheli mesajlarda).
-                if crate::ai::assist::has_suspicious_tokens(&msg.content)
-                    && crate::ai::assist::moderate(ctx, data, guild_id, msg, roles).await
-                {
+                if crate::ai::assist::moderate(ctx, data, &candidate).await {
                     return Ok(());
                 }
                 if data.automod.has_invite(&msg.content) {
@@ -226,23 +220,22 @@ async fn handle_inner(
             if !edited && !flagged {
                 return Ok(());
             }
-            automod::inspect(
-                ctx,
-                data,
-                Candidate {
-                    guild_id,
-                    channel_id: update.channel_id,
-                    message_id: update.id,
-                    author,
-                    roles,
-                    content,
-                    is_edit: true,
-                    media,
-                    attachments: update.attachments.as_deref().unwrap_or_default(),
-                },
-            )
-            .await?;
-            if edited && update.content.is_some() && !author.bot {
+            let candidate = Candidate {
+                guild_id,
+                channel_id: update.channel_id,
+                message_id: update.id,
+                author,
+                roles,
+                content,
+                is_edit: true,
+                media,
+                attachments: update.attachments.as_deref().unwrap_or_default(),
+            };
+            let deleted = automod::inspect(ctx, data, candidate).await?;
+            if !deleted && edited && update.content.is_some() && !author.bot {
+                if crate::ai::assist::moderate(ctx, data, &candidate).await {
+                    return Ok(());
+                }
                 let mut message = Message::default();
                 update.apply_to_message(&mut message);
                 let facts = Facts {

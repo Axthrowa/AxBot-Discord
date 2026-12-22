@@ -161,6 +161,7 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
         args,
     };
     let text = crate::script::run(&data.redis, guild_id, &command.response, &vars.list(), &vars.args).await;
+    let blank = text.trim().is_empty();
     // Cevap yöneticinin yazdığı metindir; yine de yalnızca komutu yazan kişi etiketlenir.
     let mut reply = CreateMessage::new().allowed_mentions(CreateAllowedMentions::new().users(vec![msg.author.id]));
     reply = if command.embed {
@@ -168,7 +169,10 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
     } else {
         reply.content(text)
     };
-    let sent = if command.dm {
+    let sent = if blank {
+        // Şablon boş metin verdi (ör. yalnız rol veren komut): Discord boş mesajı reddeder.
+        Ok(())
+    } else if command.dm {
         msg.author.direct_message(ctx, reply).await.map(|_| ())
     } else {
         msg.channel_id.send_message(&ctx.http, reply).await.map(|_| ())
@@ -183,7 +187,7 @@ pub async fn handle(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
         }
     }
     if command.delete_trigger {
-        if let Err(e) = msg.delete(&ctx.http).await {
+        if let Err(e) = crate::net::twice(|| msg.delete(&ctx.http)).await {
             debug!(channel = %msg.channel_id, error = %e, "Özel komut mesajı silinemedi");
         }
     }

@@ -140,7 +140,7 @@ pub async fn check(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, se
         // Ceza uygulanırken yoldaki son resimler de silinir.
         return recently_punished(msg.guild_id, msg.author.id)
             && print(msg.attachments).is_some()
-            && super::remove(ctx, data, msg.channel_id, msg.message_id, Some("Ele geçirilmiş hesap kalkanı")).await;
+            && super::remove(&ctx.http, &data.automod, msg.channel_id, msg.message_id, Some("Ele geçirilmiş hesap kalkanı")).await;
     };
     let reason = sign.reason();
     // Aynı anda gelen kopyalar yalnız silinir; ceza, DM ve uyarı bir kez.
@@ -152,7 +152,7 @@ pub async fn check(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, se
     }
     let mut deleted = 0;
     for (channel, message) in &targets {
-        if super::remove(ctx, data, *channel, *message, Some(reason)).await {
+        if super::remove(&ctx.http, &data.automod, *channel, *message, Some(reason)).await {
             deleted += 1;
         }
     }

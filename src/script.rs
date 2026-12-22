@@ -133,8 +133,16 @@ impl<'a> Script<'a> {
             }
             "eğer" | "eger" | "if" => {
                 let parts = split_top(arg, '|', 3);
-                let condition = self.render_at(parts[0], depth);
-                let chosen = if compare(&condition) { parts.get(1) } else { parts.get(2) };
+                // Karşılaştırma işareti şablonda aranır, üyenin yazdığı metinde değil: yoksa `a!=b` yazan koşulu geçerdi.
+                let holds = match operator(parts[0]) {
+                    Some((at, op)) => {
+                        let (left, right) = (self.render_at(&parts[0][..at], depth), self.render_at(&parts[0][at + op.len()..], depth));
+                        compare(left.trim(), op, right.trim())
+                    }
+                    // İşaret yoksa: boş değilse doğru.
+                    None => !self.render_at(parts[0], depth).trim().is_empty(),
+                };
+                let chosen = if holds { parts.get(1) } else { parts.get(2) };
                 chosen.map(|part| self.render_at(part, depth)).unwrap_or_default()
             }
             _ => return None,
@@ -225,13 +233,27 @@ fn parse_range(raw: &str) -> Option<(i64, i64)> {
     (low <= high && high - low < RANGE_MAX).then_some((low, high))
 }
 
-fn compare(condition: &str) -> bool {
+/// Koşuldaki süslü parantez dışı ilk karşılaştırma işareti ve yeri.
+fn operator(condition: &str) -> Option<(usize, &'static str)> {
+    // İki karakterliler önce: `>=`, `>` sanılmasın.
     const OPS: [&str; 7] = ["==", "!=", ">=", "<=", "~", ">", "<"];
-    let Some((at, op)) = OPS.iter().filter_map(|op| condition.find(op).map(|i| (i, *op))).min_by_key(|(i, op)| (*i, usize::MAX - op.len())) else {
-        // Operatör yoksa: boş değilse doğru.
-        return !condition.trim().is_empty();
-    };
-    let (left, right) = (condition[..at].trim(), condition[at + op.len()..].trim());
+    let mut depth = 0usize;
+    for (i, c) in condition.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                if let Some(op) = OPS.iter().find(|op| condition[i..].starts_with(**op)) {
+                    return Some((i, op));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn compare(left: &str, op: &str, right: &str) -> bool {
     let numbers = left.parse::<f64>().ok().zip(right.parse::<f64>().ok());
     match (op, numbers) {
         ("==", Some((a, b))) => (a - b).abs() < f64::EPSILON,
@@ -340,6 +362,10 @@ mod tests {
         assert_eq!(render("{1}", &["{isim}"]), "{isim}");
         assert_eq!(render("{ata:x={1}}{$x}", &["{sayaç:y}"]), "{sayaç:y}");
         assert_eq!(render("{eğer:{1}|a|b}", &["{x}|y"]), "a");
+        // Üyenin yazdığı karşılaştırma işareti koşulu değiştirmez.
+        assert_eq!(render("{eğer:{1}==gizli|sır|yok}", &["a!=b"]), "yok");
+        assert_eq!(render("{eğer:{1}==a!=b|evet|hayır}", &["a!=b"]), "evet");
+        assert_eq!(render("{eğer:{1}>=5|çok|az}", &["5"]), "çok");
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
     let (guild_id, user) = (msg.guild_id, msg.author.id);
     let reason = "Tuzak kanala yazdı (ele geçirilmiş hesap ya da bot şüphesi)";
     let first = claim_punishment(guild_id, user);
-    let deleted = super::remove(ctx, data, msg.channel_id, msg.message_id, Some(reason)).await;
+    let deleted = super::remove(&ctx.http, &data.automod, msg.channel_id, msg.message_id, Some(reason)).await;
     if !first {
         return true;
     }

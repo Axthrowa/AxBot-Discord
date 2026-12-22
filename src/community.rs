@@ -169,7 +169,12 @@ async fn load_afk(redis: &ConnectionManager, guild_id: GuildId) {
         return;
     }
     let mut conn = redis.clone();
-    let saved: Vec<(u64, String)> = redis::cmd("HGETALL").arg(afk_key(guild_id)).query_async(&mut conn).await.unwrap_or_default();
+    let saved: redis::RedisResult<Vec<(u64, String)>> = redis::cmd("HGETALL").arg(afk_key(guild_id)).query_async(&mut conn).await;
+    let Ok(saved) = saved else {
+        // Sonraki mesajda yeniden okunur; yoksa kayıtlar bot yeniden başlayana dek görünmezdi.
+        AFK_LOADED.remove(&guild_id);
+        return;
+    };
     for (user, value) in saved {
         let Some((since, reason)) = value.split_once('|') else { continue };
         if let (Ok(since), true) = (since.parse(), user != 0) {
@@ -236,7 +241,6 @@ async fn handle_afk(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
 struct StickyState {
     count: u32,
     last_post: Option<Instant>,
-    message: Option<MessageId>,
     /// Gönderim sürerken ikinci bir gönderim başlamasın.
     busy: bool,
 }
@@ -248,30 +252,56 @@ fn sticky_due(count: u32, since_last: Option<Duration>) -> bool {
     count >= STICKY_EVERY && since_last.is_none_or(|d| d >= STICKY_COOLDOWN)
 }
 
-async fn handle_sticky(ctx: &serenity::Context, settings: &CommunitySettings, msg: &Message) {
+async fn handle_sticky(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, settings: &CommunitySettings, msg: &Message) {
     let Some(sticky) = settings.sticky.iter().find(|s| s.channel == msg.channel_id.get()) else {
         return;
     };
     // Kilit `await`'ten önce bırakılır.
-    let previous = {
-        let mut state = STICKY.entry(msg.channel_id).or_insert(StickyState { count: STICKY_EVERY, last_post: None, message: None, busy: false });
+    {
+        let mut state = STICKY.entry(msg.channel_id).or_insert(StickyState { count: STICKY_EVERY, last_post: None, busy: false });
         state.count = state.count.saturating_add(1);
         if state.busy || !sticky_due(state.count, state.last_post.map(|at| at.elapsed())) {
             return;
         }
         state.busy = true;
         state.count = 0;
-        state.message.take()
-    };
-    if let Some(old) = previous {
-        let _ = msg.channel_id.delete_message(&ctx.http, old).await;
     }
-    let embed = CreateEmbed::new().description(&sticky.text).colour(serenity::Colour::from_rgb(250, 166, 26)).footer(serenity::CreateEmbedFooter::new("📌 Sabit mesaj"));
-    let sent = msg.channel_id.send_message(&ctx.http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await;
+    repost_sticky(&ctx.http, redis, guild_id, msg.channel_id, &sticky.text).await;
     if let Some(mut state) = STICKY.get_mut(&msg.channel_id) {
         state.busy = false;
         state.last_post = Some(Instant::now());
-        state.message = sent.ok().map(|m| m.id);
+    }
+}
+
+/// Kanal → son sabit mesaj. Redis'te durur: bot yeniden başlayınca eskisi silinmeden ikincisi gönderilmesin.
+fn sticky_key(guild_id: GuildId) -> String {
+    format!("sabit:{guild_id}")
+}
+
+/// Eski sabit mesajı silip yenisini gönderir. Gönderilemezse eskinin kimliği durur.
+async fn repost_sticky(http: &serenity::Http, redis: &ConnectionManager, guild_id: GuildId, channel: ChannelId, text: &str) {
+    let mut conn = redis.clone();
+    let old: redis::RedisResult<Option<u64>> = redis::cmd("HGET").arg(sticky_key(guild_id)).arg(channel.get()).query_async(&mut conn).await;
+    // Eskisi bilinmiyorsa silinemez; ikinci kopya bırakmaktansa bu tur atlanır.
+    let Ok(old) = old else { return };
+    if let Some(old) = old.filter(|id| *id != 0).map(MessageId::new) {
+        match crate::net::twice(|| channel.delete_message(http, old)).await {
+            Err(e) if !crate::net::missing(&e) => {
+                debug!(channel = %channel, error = %e, "Eski sabit mesaj silinemedi");
+                return;
+            }
+            _ => {}
+        }
+    }
+    let embed = CreateEmbed::new().description(text).colour(serenity::Colour::from_rgb(250, 166, 26)).footer(serenity::CreateEmbedFooter::new("📌 Sabit mesaj"));
+    match channel.send_message(http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await {
+        Ok(sent) => {
+            let saved: redis::RedisResult<()> = redis::cmd("HSET").arg(sticky_key(guild_id)).arg(channel.get()).arg(sent.id.get()).query_async(&mut conn).await;
+            if let Err(e) = saved {
+                warn!(channel = %channel, error = %e, "Sabit mesajın kimliği kaydedilemedi; eskisi silinemeyecek");
+            }
+        }
+        Err(e) => debug!(channel = %channel, error = %e, "Sabit mesaj gönderilemedi"),
     }
 }
 
@@ -405,7 +435,10 @@ async fn handle_word_chain(ctx: &serenity::Context, data: &Data, guild_id: Guild
     let Ok((last, last_user, count)) = state else {
         return;
     };
-    let used: bool = redis::cmd("SISMEMBER").arg(&used_key).arg(&word).query_async(&mut conn).await.unwrap_or(false);
+    let used: redis::RedisResult<bool> = redis::cmd("SISMEMBER").arg(&used_key).arg(&word).query_async(&mut conn).await;
+    let Ok(used) = used else {
+        return;
+    };
     let result = judge_word(last.as_deref(), last_user, msg.author.id.get(), &word, used);
     let react = |emoji: &'static str| msg.react(&ctx.http, ReactionType::Unicode(emoji.to_owned()));
     match result {
@@ -585,7 +618,7 @@ pub async fn on_message(ctx: &serenity::Context, data: &Data, guild_id: GuildId,
     let settings = data.settings.get::<CommunitySettings>(&data.db, guild_id).await.ok();
     let sticky = async {
         if let Some(settings) = settings.as_deref() {
-            handle_sticky(ctx, settings, msg).await;
+            handle_sticky(ctx, &data.redis, guild_id, settings, msg).await;
         }
     };
     let counting = async {
@@ -829,6 +862,24 @@ pub async fn next_confession(redis: &ConnectionManager, guild_id: GuildId) -> re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Yeni sabit mesaj gönderilemezse eskinin kimliği unutulmaz; yoksa kanalda iki sabit mesaj kalırdı.
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerektirir (docker compose up)"]
+    async fn live_sticky_is_remembered() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, channel) = (GuildId::new(1), ChannelId::new(2));
+        let mut conn = redis.clone();
+        let _: () = redis::cmd("HSET").arg(sticky_key(guild)).arg(2).arg(77).query_async(&mut conn).await?;
+        for status in [None, Some("403 Forbidden"), Some("404 Not Found")] {
+            repost_sticky(&crate::net::tests::fake_discord(status).await?, &redis, guild, channel, "metin").await;
+            let kept: Option<u64> = redis::cmd("HGET").arg(sticky_key(guild)).arg(2).query_async(&mut conn).await?;
+            assert_eq!(kept, Some(77), "{status:?}");
+        }
+        crate::cache::forget(&redis, &sticky_key(guild)).await;
+        Ok(())
+    }
 
     #[test]
     fn counting_rules() {
