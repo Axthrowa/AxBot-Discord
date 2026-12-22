@@ -10,7 +10,6 @@ use tracing::debug;
 use super::{duration, record_case, ModAction, Punishment, PunishmentRule};
 use crate::data::Data;
 use crate::modlog::CaseLog;
-use crate::scheduler::Task;
 
 /// Süresi verilmemiş otomatik susturmanın uzunluğu.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -69,16 +68,14 @@ pub async fn apply_punishment(
             guild_id.edit_member(ctx, user.id, edit).await.map(|_| ())
         }
         Punishment::Kick => guild_id.kick_with_reason(&ctx.http, user.id, &reason).await,
-        Punishment::Ban => guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason).await,
+        Punishment::Ban => {
+            let until = rule.duration.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
+            data.scheduler.ban_until(guild_id, user.id, until, guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason)).await?
+        }
     };
     if let Err(e) = result {
         return Ok(Err(format!("⚠️ Otomatik ceza uygulanamadı: {e}")));
     }
-    if let (Punishment::Ban, Some(length)) = (rule.punishment, rule.duration) {
-        let at = serenity::Timestamp::now().unix_timestamp() + i64::try_from(length.as_secs())?;
-        data.scheduler.schedule(at, &Task::Unban { guild_id: guild_id.get(), user_id: user.id.get() }).await?;
-    }
-
     let bot_id = ctx.cache.current_user().id;
     let case = record_case(&data.db, guild_id, action, user.id, bot_id, Some(&reason), rule.duration).await?;
     data.modlog

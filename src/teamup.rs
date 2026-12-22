@@ -249,13 +249,15 @@ pub async fn finish_countdown(http: &serenity::Http, redis: &ConnectionManager, 
     };
     let (channel, message) = (ChannelId::from(channel), MessageId::from(message));
     let mut conn = redis.clone();
-    let deleted: i64 = redis::cmd("DEL").arg(countdown_key(message)).query_async(&mut conn).await?;
-    if deleted == 0 {
+    let active: bool = redis::cmd("EXISTS").arg(countdown_key(message)).query_async(&mut conn).await?;
+    if !active {
         return Ok(()); // İptal edilmiş.
     }
     let embed = CreateEmbed::new().title(format!("⌛ {title}")).description("Süre doldu!").colour(serenity::Colour::from_rgb(87, 242, 135));
     let _ = channel.edit_message(http, message, EditMessage::new().embed(embed).components(Vec::new())).await;
     channel.send_message(http, CreateMessage::new().content(format!("⌛ **{title}** — süre doldu!")).reference_message((channel, message))).await?;
+    // Ancak duyurulunca silinir: gönderilemezse görev yeniden denenir.
+    crate::cache::forget(redis, &countdown_key(message)).await;
     Ok(())
 }
 

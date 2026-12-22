@@ -6,12 +6,13 @@
 
 pub mod recurring;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _};
 use chrono::{DateTime, Utc};
-use poise::serenity_prelude::{ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Http, Mentionable, RoleId, UserId};
+use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Http, Mentionable, RoleId, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::PgPool;
@@ -26,8 +27,12 @@ use crate::moderation::{self, ModAction};
 /// Uyku en fazla bu kadar sürer (saat değişimi vb. durumlara karşı emniyet).
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 const BATCH: i64 = 50;
-const MAX_ATTEMPTS: i32 = 5;
+/// Discord'un reddettiği görev (yetki yok, kanal silinmiş) bu kadar denenir.
+const MAX_REFUSED_ATTEMPTS: i32 = 5;
+/// Ağ ya da veritabanı kesintisinde görev bırakılmaz: 5 dakikada bir, yaklaşık 3 gün denenir.
+const MAX_OUTAGE_ATTEMPTS: i32 = 860;
 const RETRY_AFTER_SECS: i64 = 60;
+const MAX_RETRY_SECS: i64 = 5 * 60;
 /// Çalıştırılmak üzere alınan görev bu kadar ileri ertelenir (yarıda kalırsa o zaman tekrar çalışır).
 const CLAIM_SECS: i64 = 5 * 60;
 /// Tutulan bahis en geç bu kadar sonra iade edilir (en uzun oyundan uzun olmalı).
@@ -126,6 +131,38 @@ impl Scheduler {
         // Çalıştırıcı daha geç bir zamana kadar uyuyor olabilir.
         self.wake.notify_one();
         Ok(id)
+    }
+
+    /// Yasağı (`ban`) uygular ve bitişini kaydeder; `until` boşsa yasak kalıcıdır. Üyenin önceki yasağından kalan
+    /// "yasağı kaldır" görevi silinir, yoksa yeni yasağı erken kaldırırdı. Bitiş kaydedilemiyorsa süreli yasak uygulanmaz.
+    pub async fn ban_until(&self, guild: GuildId, user: UserId, until: Option<i64>, ban: impl Future<Output = serenity::Result<()>>) -> anyhow::Result<serenity::Result<()>> {
+        let Some(until) = until else {
+            // Kalıcı yasak veritabanını beklemez.
+            let banned = ban.await;
+            if banned.is_ok() {
+                self.cancel_unban(guild, user).await?;
+            }
+            return Ok(banned);
+        };
+        let run_at = DateTime::<Utc>::from_timestamp(until, 0).ok_or_else(|| anyhow!("geçersiz zaman: {until}"))?;
+        let mut tx = self.db.begin().await?;
+        delete_unbans(&mut *tx, guild, user).await?;
+        sqlx::query("INSERT INTO scheduled_tasks (run_at, payload) VALUES ($1, $2)")
+            .bind(run_at)
+            .bind(Json(&Task::Unban { guild_id: guild.get(), user_id: user.get() }))
+            .execute(&mut *tx)
+            .await?;
+        if let Err(e) = ban.await {
+            return Ok(Err(e));
+        }
+        tx.commit().await?;
+        self.wake.notify_one();
+        Ok(Ok(()))
+    }
+
+    /// Üyenin yasağı kalktı ya da kalıcı oldu: bekleyen "yasağı kaldır" görevini siler.
+    pub async fn cancel_unban(&self, guild: GuildId, user: UserId) -> anyhow::Result<u64> {
+        delete_unbans(&self.db, guild, user).await
     }
 
     /// Bahsi cüzdandan alır ve aynı işlemde güvenceye yazar: oyun yarıda kalırsa para geri döner.
@@ -287,29 +324,51 @@ impl Scheduler {
                     Ok(task) => execute(&self.db, executor, task).await,
                     Err(e) => Err(anyhow!("görev okunamadı: {e}")),
                 };
-                let done = match result {
-                    Ok(()) => true,
-                    Err(e) if attempts + 1 >= MAX_ATTEMPTS => {
-                        warn!(id, ?task, error = ?e, "Görev {MAX_ATTEMPTS} denemede başarısız, vazgeçildi");
-                        true
-                    }
+                let retry = match result {
+                    Ok(()) => None,
                     Err(e) => {
-                        warn!(id, ?task, error = ?e, "Görev başarısız, 1 dk sonra tekrar denenecek");
-                        false
+                        let refused = e.downcast_ref::<serenity::Error>().is_some_and(crate::net::refused);
+                        let retry = retry_in(attempts, refused);
+                        match retry {
+                            None => warn!(id, ?task, error = ?e, "Görev {} denemede başarısız, vazgeçildi", attempts + 1),
+                            Some(secs) if attempts < 3 => warn!(id, ?task, error = ?e, "Görev başarısız, {secs} sn sonra tekrar denenecek"),
+                            // Uzun kesintide günlük dolmasın.
+                            Some(secs) => debug!(id, attempts, error = ?e, "Görev hâlâ başarısız, {secs} sn sonra tekrar denenecek"),
+                        }
+                        retry
                     }
                 };
-                if done {
-                    sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1").bind(id).execute(&self.db).await?;
-                } else {
-                    sqlx::query("UPDATE scheduled_tasks SET run_at = now() + make_interval(secs => $2), attempts = attempts + 1 WHERE id = $1")
-                        .bind(id)
-                        .bind(RETRY_AFTER_SECS as f64)
-                        .execute(&self.db)
-                        .await?;
-                }
+                match retry {
+                    None => sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1").bind(id).execute(&self.db).await?,
+                    Some(secs) => {
+                        sqlx::query("UPDATE scheduled_tasks SET run_at = now() + make_interval(secs => $2), attempts = attempts + 1 WHERE id = $1")
+                            .bind(id)
+                            .bind(secs as f64)
+                            .execute(&self.db)
+                            .await?
+                    }
+                };
             }
         }
     }
+}
+
+async fn delete_unbans(db: impl sqlx::PgExecutor<'_>, guild: GuildId, user: UserId) -> anyhow::Result<u64> {
+    let done = sqlx::query(
+        "DELETE FROM scheduled_tasks
+         WHERE payload->>'kind' = 'unban' AND (payload->>'guild_id')::BIGINT = $1 AND (payload->>'user_id')::BIGINT = $2",
+    )
+    .bind(crate::db::snowflake(guild.get())?)
+    .bind(crate::db::snowflake(user.get())?)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Başarısız görev kaç saniye sonra yeniden denenir (1, 2, 4, 5, 5… dk)? `None`: vazgeçilir.
+fn retry_in(attempts: i32, refused: bool) -> Option<i64> {
+    let limit = if refused { MAX_REFUSED_ATTEMPTS } else { MAX_OUTAGE_ATTEMPTS };
+    (attempts + 1 < limit).then(|| (RETRY_AFTER_SECS << attempts.clamp(0, 3)).min(MAX_RETRY_SECS))
 }
 
 async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> {
@@ -442,6 +501,50 @@ mod tests {
         assert_eq!(json, r#"{"kind":"unban","guild_id":1,"user_id":2}"#);
         let back: Task = serde_json::from_str(&json)?;
         assert!(matches!(back, Task::Unban { guild_id: 1, user_id: 2 }));
+        Ok(())
+    }
+
+    #[test]
+    fn outages_are_retried_for_days_but_refusals_are_not() {
+        assert_eq!((0..5).map(|n| retry_in(n, false)).collect::<Vec<_>>(), [Some(60), Some(120), Some(240), Some(300), Some(300)]);
+        assert_eq!((0..5).map(|n| retry_in(n, true)).collect::<Vec<_>>(), [Some(60), Some(120), Some(240), Some(300), None]);
+        let total: i64 = (0..).map_while(|n| retry_in(n, false)).sum();
+        assert!((2 * 86_400..4 * 86_400).contains(&total), "{total}");
+    }
+
+    /// `cargo test live_timed_bans_keep_one_end -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_timed_bans_keep_one_end() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let scheduler = Scheduler::new(db.clone());
+        let (guild, user, other) = (GuildId::new(1), UserId::new(41), UserId::new(42));
+        let ends = |user: UserId| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT EXTRACT(EPOCH FROM run_at)::BIGINT FROM scheduled_tasks WHERE payload->>'kind' = 'unban' AND payload->>'guild_id' = '1' AND payload->>'user_id' = $1",
+                )
+                .bind(user.get().to_string())
+                .fetch_all(&db)
+                .await
+            }
+        };
+        let far = Utc::now().timestamp() + 86_400;
+        let refused = || async { Err(serenity::Error::Other("yetki yok")) };
+
+        scheduler.ban_until(guild, user, Some(far), async { Ok(()) }).await??;
+        scheduler.ban_until(guild, other, Some(far), async { Ok(()) }).await??;
+        scheduler.ban_until(guild, user, Some(far + 60), async { Ok(()) }).await??;
+        assert_eq!(ends(user).await?, [far + 60], "yeni süre eskisinin yerini alır");
+
+        assert!(scheduler.ban_until(guild, user, Some(far + 120), refused()).await?.is_err());
+        assert!(scheduler.ban_until(guild, user, None, refused()).await?.is_err());
+        assert_eq!(ends(user).await?, [far + 60], "uygulanamayan yasak eski bitişe dokunmaz");
+
+        scheduler.ban_until(guild, user, None, async { Ok(()) }).await??;
+        assert!(ends(user).await?.is_empty(), "kalıcı yasak kendiliğinden kalkmaz");
+        assert_eq!(scheduler.cancel_unban(guild, other).await?, 1);
         Ok(())
     }
 

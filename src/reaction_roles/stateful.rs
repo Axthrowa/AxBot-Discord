@@ -300,6 +300,10 @@ async fn schedule_expiry(data: &Data, guild_id: GuildId, user: UserId, menu: &Me
     }
     let at = serenity::Timestamp::now().unix_timestamp() + i64::from(menu.temp_minutes) * 60;
     let task = crate::scheduler::Task::TempRoleEnd { guild_id: guild_id.get(), user_id: user.get(), role_id: role.get() };
+    // Rolü bırakıp yeniden alan üyede eski bitiş kalmasın, yoksa rol erken alınır.
+    if let Err(e) = data.scheduler.cancel_temp_role(guild_id, user, role).await {
+        warn!(guild = %guild_id, error = ?e, "Geçici rolün eski bitişi silinemedi");
+    }
     if let Err(e) = data.scheduler.schedule(at, &task).await {
         warn!(guild = %guild_id, error = ?e, "Geçici rolün bitişi kaydedilemedi");
     }

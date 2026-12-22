@@ -503,6 +503,10 @@ async fn handle_inner(
             crate::antinuke::record(ctx, data, *guild_id, crate::antinuke::Kind::Ban, None).await;
         }
         serenity::FullEvent::GuildBanRemoval { guild_id, unbanned_user } => {
+            // Elle kaldırılan süreli yasağın görevi, üye sonra yeniden yasaklanırsa o yasağı kaldırmasın.
+            if let Err(e) = data.scheduler.cancel_unban(*guild_id, unbanned_user.id).await {
+                tracing::warn!(guild = %guild_id, error = ?e, "Kalkan yasağın bekleyen görevi silinemedi");
+            }
             eventlog::ban_changed(ctx, data, *guild_id, unbanned_user, false).await;
         }
         serenity::FullEvent::GuildRoleCreate { new } => {

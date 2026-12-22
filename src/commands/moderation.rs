@@ -17,7 +17,6 @@ use crate::error::Error;
 use crate::guild_config::Setting;
 use crate::moderation::{self, duration, hierarchy, ModAction};
 use crate::modlog::CaseLog;
-use crate::scheduler::Task;
 
 const DEFAULT_REASON: &str = "Sebep belirtilmedi";
 
@@ -77,31 +76,13 @@ pub(super) async fn do_ban(ctx: Context<'_>, user: User, reason: Option<String>,
         notify(ctx, &user, ModAction::Ban, reason.as_deref(), length).await;
     }
 
-    let result = guild_id
-        .ban_with_reason(
-            ctx.http(),
-            user.id,
-            delete_days,
-            reason.as_deref().unwrap_or(DEFAULT_REASON),
-        )
-        .await;
-    if let Err(e) = result {
+    let until = length.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
+    let ban = guild_id.ban_with_reason(ctx.http(), user.id, delete_days, reason.as_deref().unwrap_or(DEFAULT_REASON));
+    if let Err(e) = ctx.data().scheduler.ban_until(guild_id, user.id, until, ban).await? {
         return reply_private(ctx, discord_error(&e)).await;
-    }
-    if let Some(d) = length {
-        schedule_unban(ctx, guild_id, user.id, d).await?;
     }
 
     finish(ctx, guild_id, ModAction::Ban, &user, reason, length, 1).await
-}
-
-async fn schedule_unban(ctx: Context<'_>, guild_id: GuildId, user: serenity::UserId, length: Duration) -> Result<(), Error> {
-    let at = serenity::Timestamp::now().unix_timestamp() + i64::try_from(length.as_secs())?;
-    ctx.data()
-        .scheduler
-        .schedule(at, &Task::Unban { guild_id: guild_id.get(), user_id: user.get() })
-        .await?;
-    Ok(())
 }
 
 /// Bir kullanıcının yasağını kaldırır.
