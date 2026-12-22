@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike as _, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, ChannelId, ComponentInteraction, CreateActionRow, CreateAllowedMentions, CreateButton, CreateEmbed, CreateEmbedFooter,
@@ -56,6 +56,8 @@ pub struct Event {
     /// Discord'un kendi etkinlik listesinde (sunucu adının altındaki "Etkinlikler") açılan kopyası.
     pub discord_event: Option<u64>,
     pub repeat: Repeat,
+    /// Aylık tekrarda ayın günü: 31'inde başlayan etkinlik şubattan sonra yine 31'ine döner (0 = henüz taşınmadı).
+    pub month_day: u32,
     /// Tekrar tarihleri bu saat diliminde hesaplanır (yaz saatinde de aynı yerel saat).
     pub tz: String,
     /// Katılımcı sınırı (0 = sınırsız). Rol slotu varsa kullanılmaz.
@@ -114,13 +116,14 @@ impl Repeat {
     }
 
     /// `start`tan sonraki, `now`dan ileri ilk tarih (yerel saat korunur). Tekrarlanmazsa `None`.
-    pub fn next_after(self, start: i64, tz: Tz, now: i64) -> Option<i64> {
+    /// `month_day`: aylık tekrarda istenen gün; o ayda yoksa ayın son günü.
+    fn next_after(self, start: i64, month_day: u32, tz: Tz, now: i64) -> Option<i64> {
         let step = |local: NaiveDateTime| match self {
             Self::Never => None,
             Self::Daily => Some(local + chrono::Duration::days(1)),
             Self::Weekly => Some(local + chrono::Duration::days(7)),
             Self::Biweekly => Some(local + chrono::Duration::days(14)),
-            Self::Monthly => local.checked_add_months(chrono::Months::new(1)),
+            Self::Monthly => local.checked_add_months(chrono::Months::new(1)).map(|next| next.with_day(month_day).unwrap_or(next)),
         };
         let mut local = crate::tz::to_local(tz, start)?;
         for _ in 0..1000 {
@@ -165,6 +168,16 @@ impl PluginConfig for EventSettings {
 impl EventSettings {
     pub fn next_id(&self) -> u32 {
         self.events.iter().map(|e| e.id).max().unwrap_or(0) + 1
+    }
+
+    /// Düğmesine basılan etkinlik. Numaralar yeniden kullanılır: süresi dolmuş etkinliğin eski mesajı, aynı numarayı
+    /// alan yeni etkinliğe cevap yazmasın. (Daha yeni mesaj: taşınan etkinliğin henüz kaydedilmemiş duyurusu.)
+    fn event_mut(&mut self, id: u32, message: MessageId) -> Option<&mut Event> {
+        self.events.iter_mut().find(|e| e.id == id && e.message <= message.get())
+    }
+
+    fn poll_mut(&mut self, id: u32, message: MessageId) -> Option<&mut TimePoll> {
+        self.polls.iter_mut().find(|p| p.id == id && p.message <= message.get())
     }
 
     pub fn next_poll_id(&self) -> u32 {
@@ -319,7 +332,10 @@ impl Event {
     /// Tekrarlanan etkinliği bir sonraki tarihe taşır: cevaplar sıfırlanır, slot adları kalır. Tekrarlanmazsa `false`.
     pub fn roll_forward(&mut self, now: i64) -> bool {
         let tz = crate::tz::parse(&self.tz).unwrap_or(crate::tz::DEFAULT);
-        let Some(next) = self.repeat.next_after(self.start, tz, now) else {
+        if self.month_day == 0 {
+            self.month_day = crate::tz::to_local(tz, self.start).map_or(0, |local| local.day());
+        }
+        let Some(next) = self.repeat.next_after(self.start, self.month_day, tz, now) else {
             return false;
         };
         self.start = next;
@@ -394,7 +410,6 @@ pub fn parse_time(raw: &str, today: NaiveDate, tz: Tz) -> Option<i64> {
     let raw = raw.trim().replace(['/', '-'], ".");
     let local = NaiveDateTime::parse_from_str(&raw, "%d.%m.%Y %H:%M").ok().or_else(|| {
         // Yıl yazılmadıysa: bu yıl; tarih geçmişse gelecek yıl.
-        use chrono::Datelike as _;
         let this_year = NaiveDateTime::parse_from_str(&format!("{raw} {}", today.year()), "%d.%m %H:%M %Y").ok()?;
         if this_year.date() >= today {
             Some(this_year)
@@ -512,7 +527,7 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
     let saved = data
         .settings
         .update(&data.db, guild_id, |s: &mut EventSettings| {
-            let event = s.events.iter_mut().find(|e| e.id == id)?;
+            let event = s.event_mut(id, interaction.message.id)?;
             Some((event.answer(interaction.user.id.get(), answer), event.clone()))
         })
         .await?;
@@ -526,7 +541,10 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
     interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(update)).await?;
     if outcome == Outcome::Waitlisted {
         let note = serenity::CreateInteractionResponseFollowup::new().content("⏳ Yer dolu; bekleme listesine alındın. Yer açılınca otomatik katılımcı olursun.").ephemeral(true);
-        interaction.create_followup(&ctx.http, note).await?;
+        // Not gönderilemese de aşağıdaki "yer açıldı" bildirimi gitmeli.
+        if let Err(e) = interaction.create_followup(&ctx.http, note).await {
+            warn!(guild = %guild_id, error = %e, "Bekleme listesi notu gönderilemedi");
+        }
     }
     if !promoted.is_empty() {
         let users: Vec<UserId> = promoted.iter().map(|u| UserId::new(*u)).collect();
@@ -620,7 +638,7 @@ pub async fn handle_poll(ctx: &serenity::Context, data: &Data, interaction: &Com
     let saved = data
         .settings
         .update(&data.db, guild_id, |s: &mut EventSettings| {
-            let poll = s.polls.iter_mut().find(|p| p.id == id)?;
+            let poll = s.poll_mut(id, interaction.message.id)?;
             if let Some(option) = option {
                 poll.toggle(option, user);
             }
@@ -919,16 +937,41 @@ mod tests {
         let berlin = chrono_tz::Europe::Berlin;
         // 21.03.2027 20:00 Berlin (kış) → bir hafta sonra yaz saati, yine 20:00 yerel.
         let start = crate::tz::to_unix(berlin, day(2027, 3, 21)?.and_hms_opt(20, 0, 0).unwrap_or_default()).unwrap_or_default();
-        let next = Repeat::Weekly.next_after(start, berlin, start).unwrap_or_default();
+        let next = Repeat::Weekly.next_after(start, 0, berlin, start).unwrap_or_default();
         assert_eq!(crate::tz::to_local(berlin, next).map(|t| t.format("%d.%m %H:%M").to_string()), Some("28.03 20:00".to_owned()));
         // Birkaç tekrar kaçırılmışsa doğrudan şimdiden sonraki ilk tarihe atlanır.
-        let late = Repeat::Daily.next_after(start, berlin, start + 3 * 86_400 + 60).unwrap_or_default();
+        let late = Repeat::Daily.next_after(start, 0, berlin, start + 3 * 86_400 + 60).unwrap_or_default();
         assert_eq!(late - start, 4 * 86_400);
-        assert_eq!(Repeat::Never.next_after(start, berlin, start), None);
+        assert_eq!(Repeat::Never.next_after(start, 0, berlin, start), None);
         let mut event = Event { start, repeat: Repeat::Monthly, tz: "Europe/Berlin".to_owned(), going: vec![1], reminded: true, ..Event::default() };
         assert!(event.roll_forward(start + 10));
         assert!(event.going.is_empty() && !event.reminded);
         Ok(())
+    }
+
+    #[test]
+    fn monthly_event_returns_to_its_day() -> anyhow::Result<()> {
+        let at = |y, m, d| anyhow::Ok(crate::tz::to_unix(TR, day(y, m, d)?.and_hms_opt(20, 0, 0).unwrap_or_default()).unwrap_or_default());
+        let mut event = Event { start: at(2027, 1, 31)?, repeat: Repeat::Monthly, tz: TR.name().to_owned(), ..Event::default() };
+        for expected in [at(2027, 2, 28)?, at(2027, 3, 31)?, at(2027, 4, 30)?, at(2027, 5, 31)?] {
+            assert!(event.roll_forward(event.start + 10));
+            assert_eq!(event.start, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_message_does_not_answer_a_new_event() {
+        let mut settings = EventSettings {
+            events: vec![Event { id: 5, message: 900, ..Event::default() }],
+            polls: vec![TimePoll { id: 2, message: 900, ..TimePoll::default() }],
+            ..EventSettings::default()
+        };
+        // 5 numaralı önceki etkinliğin ve 2 numaralı önceki anketin mesajı.
+        assert!(settings.event_mut(5, MessageId::new(100)).is_none());
+        assert!(settings.poll_mut(2, MessageId::new(100)).is_none());
+        assert!(settings.event_mut(5, MessageId::new(900)).is_some());
+        assert!(settings.poll_mut(2, MessageId::new(900)).is_some());
     }
 
     #[test]

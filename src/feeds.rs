@@ -255,8 +255,8 @@ pub fn steam_app_id(input: &str) -> Option<u32> {
 }
 
 pub fn extract_bluesky_handle(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    let idx = lower.find("bsky.app/profile/")?;
+    // Yalnız ASCII küçülür: konum asıl metinde de aynı kalır ("İ" küçülünce uzar).
+    let idx = url.to_ascii_lowercase().find("bsky.app/profile/")?;
     let rest = &url[idx + "bsky.app/profile/".len()..];
     let handle = rest.split(['/', '?', '#']).next()?;
     let handle = handle.trim_start_matches('@');
@@ -268,8 +268,7 @@ pub fn extract_bluesky_handle(url: &str) -> Option<String> {
 }
 
 pub fn extract_tiktok_user(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    let idx = lower.find("tiktok.com/@")?;
+    let idx = url.to_ascii_lowercase().find("tiktok.com/@")?;
     let rest = &url[idx + "tiktok.com/@".len()..];
     let user = rest.split(['/', '?', '#']).next()?;
     if (1..=30).contains(&user.len()) {

@@ -492,6 +492,12 @@ fn file_key(user: UserId) -> String {
     format!("app:file:{user}")
 }
 
+/// Yetkili mesajında bir cevabın en fazla uzunluğu. Discord gömülü mesajın tamamını 6000 karakterle sınırlar; başlık,
+/// başvuran ve sonuç alanına (ret sebebi) yer kalmazsa başvuru hiç gönderilemezdi. Cevabın tamamı panelde görünür.
+fn answer_limit(total: usize, questions: usize) -> usize {
+    if total <= 5240 { 1024 } else { 4200 / questions.max(1) }
+}
+
 /// Başvuruyu kaydeder ve yetkili kanalına gönderir; başvurana gösterilecek metni döner.
 /// `uploaded`: Form 2.0 ile yüklenen dosyalar (soru, dosyalar); `None` ise dosya soruları DM ile istenir.
 async fn finalize(
@@ -543,12 +549,20 @@ async fn finalize(
         .colour(serenity::Colour::BLURPLE)
         .field("Başvuran", format!("{} (`{}`)", user.id.mention(), user.id), false)
         .timestamp(serenity::Timestamp::now());
+    let total: usize = questions.iter().zip(&answers).map(|(q, a)| q.title().chars().count() + a.chars().count().min(1024)).sum();
+    let limit = answer_limit(total, questions.len());
     for (question, answer) in questions.iter().zip(&answers) {
-        let answer: String = answer.chars().take(1024).collect();
+        let answer: String = answer.chars().take(limit).collect();
         embed = embed.field(question.title().chars().take(256).collect::<String>(), if answer.is_empty() { "—".to_owned() } else { answer }, false);
     }
     let buttons = review_buttons(&format!("{PREFIX}accept:{id}"), &format!("{PREFIX}deny:{id}"), false);
-    let message = match channel.send_message(ctx, CreateMessage::new().embed(embed).components(buttons)).await {
+    // Ağ hatasında bir kez daha denenir (yazılan cevaplar kaybolmasın); aynı `nonce` ile başvuru iki kez düşmez.
+    let post = CreateMessage::new()
+        .embed(embed)
+        .components(buttons)
+        .nonce(serenity::Nonce::String(crate::rand_util::random_u64().to_string()))
+        .enforce_nonce(true);
+    let message = match crate::net::twice(|| channel.send_message(ctx, post.clone())).await {
         Ok(message) => {
             sqlx::query("UPDATE applications SET message_id = $2 WHERE id = $1")
                 .bind(id)
@@ -979,6 +993,13 @@ mod live_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_answers_fit_in_the_review_message() {
+        // Beş uzun cevap kısaltılmaz; on soruluk dolu form sınırın altına iner.
+        assert_eq!(answer_limit(5 * (1000 + 45), 5), 1024);
+        assert_eq!(answer_limit(10 * (1000 + 45), 10), 420);
+    }
 
     #[test]
     fn parses_custom_ids() {

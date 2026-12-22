@@ -364,14 +364,9 @@ fn parse_spotify_embed(html: &str) -> anyhow::Result<SpotifyList> {
 /// "TARKAN - Şımarık (Official Music Video)" → "TARKAN - Şımarık"
 pub fn clean_title(title: &str) -> String {
     let brackets = Regex::new(r"[\(\[\{][^\)\]\}]*[\)\]\}]").map(|re| re.replace_all(title, "").into_owned()).unwrap_or_else(|_| title.to_owned());
-    let noise = ["official video", "official music video", "official audio", "lyrics", "lyric video", "4k", "hd", "klip", "video klip"];
-    let mut cleaned = brackets;
-    for word in noise {
-        let lower = cleaned.to_lowercase();
-        if let Some(pos) = lower.find(word) {
-            cleaned.replace_range(pos..pos + word.len(), "");
-        }
-    }
+    // Konumlar asıl metinde aranır: küçük harfe çevrilmiş "İ" bir bayt uzundur, oradaki konum başka yeri keserdi.
+    let noise = Regex::new(r"(?i)\b(?:official (?:music )?video|official audio|lyric video|lyrics|video klip|klip|4k|hd)\b");
+    let cleaned = noise.map(|re| re.replace_all(&brackets, "").into_owned()).unwrap_or(brackets);
     cleaned.split('|').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(['-', ' ']).to_owned()
 }
 
@@ -388,7 +383,7 @@ pub fn parse_seek_timestamp(input: &str, current_pos: Option<Duration>) -> Resul
     if let Some(rest) = trimmed.strip_prefix('+') {
         let delta = parse_absolute_duration(rest)?;
         let cur = current_pos.unwrap_or(Duration::ZERO);
-        return Ok(cur + delta);
+        return Ok(cur.saturating_add(delta));
     }
     if let Some(rest) = trimmed.strip_prefix('-') {
         let delta = parse_absolute_duration(rest)?;
@@ -420,9 +415,9 @@ fn parse_absolute_duration(input: &str) -> Result<Duration, &'static str> {
         }
         let secs = match parts.as_slice() {
             [s] => *s,
-            [m, s] if *s < 60 => m * 60 + s,
+            [m, s] if *s < 60 => m.saturating_mul(60).saturating_add(*s),
             [_, _] => return Err("Saniye 60'tan küçük olmalı (örn. 1:30)."),
-            [h, m, s] if *m < 60 && *s < 60 => h * 3600 + m * 60 + s,
+            [h, m, s] if *m < 60 && *s < 60 => h.saturating_mul(3600).saturating_add(m * 60 + s),
             [_, m, _] if *m >= 60 => return Err("Dakika 60'tan küçük olmalı (örn. 1:02:03)."),
             [_, _, _] => return Err("Saniye 60'tan küçük olmalı."),
             _ => return Err("Çok fazla zaman bölümü belirtildi (en fazla saat:dakika:saniye)."),
@@ -672,6 +667,9 @@ mod tests {
         assert_eq!(clean_title("TARKAN - Şımarık (Official Music Video)"), "TARKAN - Şımarık");
         assert_eq!(clean_title("Sezen Aksu - Firuze [HD] | Klip"), "Sezen Aksu - Firuze");
         assert_eq!(clean_title("Mabel Matiz - Umrumdışı"), "Mabel Matiz - Umrumdışı");
+        // "İ" küçük harfe çevrilince uzar; kelime içindeki "hd" / "klip" silinmez.
+        assert_eq!(clean_title("İİİ Mahdi Eklipse Official Video"), "İİİ Mahdi Eklipse");
+        assert_eq!(clean_title("İrem Derici ş official video"), "İrem Derici ş");
     }
 
     #[test]
@@ -700,6 +698,10 @@ mod tests {
         assert_eq!(parse_seek_timestamp("-15s", cur), Ok(Duration::from_secs(30)));
         // Negatif taşmada 0'a doyma
         assert_eq!(parse_seek_timestamp("-60", cur), Ok(Duration::ZERO));
+
+        // Aşırı büyük sayı çökertmez.
+        assert_eq!(parse_seek_timestamp("+18446744073709551615", cur), Ok(Duration::MAX));
+        assert_eq!(parse_seek_timestamp("18446744073709551615:00", None), Ok(Duration::from_secs(u64::MAX)));
 
         // Hatalı girdiler
         assert!(parse_seek_timestamp("1:75", None).is_err());

@@ -485,15 +485,18 @@ pub async fn prestij(
     }
     ctx.defer_ephemeral().await?;
     let delta = -i64::try_from(rank.total_xp)?;
-    let text = apply_xp_change(ctx, &user, delta).await?;
+    // Yıldız önce yazılır, XP silinince kesinleşir: hata olursa üye ikisini birden kaybetmez.
+    let mut tx = data.db.begin().await?;
     let new: i32 = sqlx::query_scalar(
         "INSERT INTO member_prestige (guild_id, user_id, prestige) VALUES ($1, $2, 1) \
          ON CONFLICT (guild_id, user_id) DO UPDATE SET prestige = member_prestige.prestige + 1 RETURNING prestige",
     )
     .bind(crate::db::snowflake(guild_id.get())?)
     .bind(crate::db::snowflake(user.id.get())?)
-    .fetch_one(&data.db)
+    .fetch_one(&mut *tx)
     .await?;
+    let text = apply_xp_change(ctx, &user, delta).await?;
+    tx.commit().await?;
     reply(ctx, format!("🌟 Prestij yaptın! Artık ⭐ {new}.\n{text}")).await
 }
 
