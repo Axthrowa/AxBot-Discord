@@ -121,12 +121,12 @@ pub async fn add_bans(http: &serenity::Http, guild_id: GuildId, snapshot: &mut S
     }
 }
 
-/// Metin kanallarının son mesajlarını ekler (botun okuyamadığı kanallar atlanır).
+/// Yedekteki metin kanallarının son mesajlarını ekler (botun okuyamadığı kanallar atlanır).
 pub async fn add_messages(http: &serenity::Http, cache: &serenity::Cache, guild_id: GuildId, snapshot: &mut Snapshot) {
     let channels: Vec<(ChannelId, String)> = cache
         .guild(guild_id)
         .map(|g| {
-            let mut list: Vec<&serenity::GuildChannel> = g.channels.values().filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !is_hidden(c)).collect();
+            let mut list: Vec<&serenity::GuildChannel> = g.channels.values().filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !is_hidden(c) && snapshot.channels.iter().any(|s| s.name == c.name)).collect();
             list.sort_by_key(|c| c.position);
             list.into_iter().map(|c| (c.id, c.name.clone())).collect()
         })
@@ -270,6 +270,28 @@ pub fn is_hidden(channel: &serenity::GuildChannel) -> bool {
     channel.name == "___hidden___"
 }
 
+/// Yedeklenecek yapı: geçici odalar, biletler ve sayaç kanalları alınmaz; geri kurulsalar bot onları tanımaz,
+/// ortada kalırlardı.
+pub async fn take_lasting(cache: &serenity::Cache, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<Snapshot>> {
+    let skip = passing_channels(db, guild_id).await?;
+    Ok(cache.guild(guild_id).map(|g| {
+        let channels = g.channels.iter().filter(|(id, _)| !skip.contains(&id.get())).map(|(id, c)| (*id, c.clone())).collect();
+        structure(guild_id, g.name.clone(), &g.roles, &channels)
+    }))
+}
+
+async fn passing_channels(db: &PgPool, guild_id: GuildId) -> anyhow::Result<HashSet<u64>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT channel_id FROM temp_voice_channels WHERE guild_id = $1
+         UNION SELECT channel_id FROM tickets WHERE guild_id = $1
+         UNION SELECT channel_id FROM stat_channels WHERE guild_id = $1",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(i64::unsigned_abs).collect())
+}
+
 /// Sunucunun şu anki yapısı (önbellekten; ağ isteği yok). Botun göremediği kanallar alınmaz.
 pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
     let guild = cache.guild(guild_id)?;
@@ -385,7 +407,14 @@ pub fn spawn_auto(ctx: serenity::Context, db: PgPool, settings: crate::settings:
                     if !auto_due(&current, now) {
                         continue;
                     }
-                    let Some(mut snapshot) = take(&ctx.cache, guild_id) else { continue };
+                    let mut snapshot = match take_lasting(&ctx.cache, &db, guild_id).await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            warn!(guild = %guild_id, error = ?e, "Otomatik sunucu yedeği alınamadı");
+                            continue;
+                        }
+                    };
                     let name = format!("{AUTO_PREFIX} {}", chrono::Utc::now().format("%Y-%m-%d"));
                     add_bans(&ctx.http, guild_id, &mut snapshot).await;
                     let saved = async {
@@ -856,6 +885,26 @@ mod tests {
         // forget_author bu kalıpla arar.
         assert!(json.contains("\"author\":9"));
         assert_eq!(serde_json::from_str::<Snapshot>(&json)?.message_count(), 1);
+        Ok(())
+    }
+
+    /// `cargo test live_backup_skips_passing -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_backup_skips_passing_channels() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 1 }).await?;
+        // Deneme satırları işlemle birlikte geri alınmaz: önce ve sonra yalnız kendi kanal numaraları silinir.
+        let clean = || async {
+            sqlx::query("DELETE FROM temp_voice_channels WHERE channel_id = 9101").execute(&db).await?;
+            sqlx::query("DELETE FROM stat_channels WHERE channel_id = 9102").execute(&db).await
+        };
+        clean().await?;
+        sqlx::query("INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES (9101, 1, 5)").execute(&db).await?;
+        sqlx::query("INSERT INTO stat_channels (channel_id, guild_id, kind, template) VALUES (9102, 1, 'members', 'x')").execute(&db).await?;
+        let skip = passing_channels(&db, GuildId::new(1)).await;
+        clean().await?;
+        let skip = skip?;
+        assert!(skip.contains(&9101) && skip.contains(&9102), "{skip:?}");
         Ok(())
     }
 

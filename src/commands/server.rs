@@ -178,10 +178,13 @@ async fn sayac_sil(
     kanal: serenity::GuildChannel,
 ) -> Result<(), Error> {
     let data = ctx.data();
-    if !statchannels::on_channel_deleted(&data.db, kanal.id).await? {
+    if !statchannels::list(&data.db, kanal.guild_id).await?.iter().any(|(channel, ..)| *channel == kanal.id) {
         return reply_private(ctx, "Bu bir sayaç kanalı değil.").await;
     }
-    let _ = kanal.id.delete(ctx).await;
+    if !crate::net::remove_channel(ctx.http(), kanal.id).await {
+        return reply_private(ctx, "❌ Kanal silinemedi. Botun **Kanalları Yönet** izni olduğundan emin ol ya da biraz sonra tekrar dene.").await;
+    }
+    statchannels::on_channel_deleted(&data.db, kanal.id).await?;
     reply_private(ctx, "🗑️ Sayaç kanalı silindi.").await
 }
 

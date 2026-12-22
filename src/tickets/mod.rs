@@ -506,14 +506,19 @@ async fn open_inner(
         .await
         .context("bilet kanalı oluşturulamadı")?;
 
-    sqlx::query("INSERT INTO tickets (guild_id, number, channel_id, opener_id, topic) VALUES ($1, $2, $3, $4, $5)")
+    let saved = sqlx::query("INSERT INTO tickets (guild_id, number, channel_id, opener_id, topic) VALUES ($1, $2, $3, $4, $5)")
         .bind(snowflake(guild_id.get())?)
         .bind(number)
         .bind(snowflake(channel.id.get())?)
         .bind(snowflake(user.id.get())?)
         .bind(topic)
         .execute(db)
-        .await?;
+        .await;
+    if let Err(e) = saved {
+        // Kaydı olmayan bilet kapatılamaz; kanal ortada kalmasın.
+        crate::net::remove_channel(&ctx.http, channel.id).await;
+        return Err(e.into());
+    }
 
     AWAITING_STAFF.insert(channel.id, (guild_id, user.id));
     crate::panel::publish(crate::panel::RealtimeEvent::Ticket {

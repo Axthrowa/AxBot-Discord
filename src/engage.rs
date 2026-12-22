@@ -352,16 +352,23 @@ pub async fn move_weekly_role(ctx: &serenity::Context, redis: &ConnectionManager
     }
     let key = format!("haftanin-uyesi:{guild_id}");
     let mut conn = redis.clone();
-    let previous: Option<u64> = redis::cmd("GET").arg(&key).query_async(&mut conn).await.unwrap_or(None);
-    if let Some(previous) = previous.filter(|p| *p != 0 && *p != winner.get()) {
-        // Üye ayrılmış olabilir; hata önemsiz.
-        let _ = ctx.http.remove_member_role(guild_id, UserId::new(previous), role, Some("Haftanın üyesi değişti")).await;
-    }
-    match ctx.http.add_member_role(guild_id, winner, role, Some("Haftanın üyesi")).await {
-        Ok(()) => {
-            let _: redis::RedisResult<()> = redis::cmd("SET").arg(&key).arg(winner.get()).query_async(&mut conn).await;
-            true
+    let previous: Option<String> = redis::cmd("GET").arg(&key).query_async(&mut conn).await.unwrap_or(None);
+    // Rolü alınamayanlar listede kalır, haftaya yeniden denenir; yoksa rol onlarda sonsuza dek kalırdı.
+    let mut holders = Vec::new();
+    for previous in previous.unwrap_or_default().split(',').filter_map(|p| p.parse::<u64>().ok()).filter(|p| *p != 0 && *p != winner.get()) {
+        let removed = ctx.http.remove_member_role(guild_id, UserId::new(previous), role, Some("Haftanın üyesi değişti")).await;
+        // Üye ayrılmışsa (Discord reddeder) yapacak bir şey yok.
+        if removed.is_err_and(|e| !crate::net::refused(&e)) {
+            holders.push(previous.to_string());
         }
+    }
+    let given = ctx.http.add_member_role(guild_id, winner, role, Some("Haftanın üyesi")).await;
+    if given.as_ref().map_or_else(|e| !crate::net::refused(e), |()| true) {
+        holders.push(winner.to_string());
+    }
+    let _: redis::RedisResult<()> = redis::cmd("SET").arg(&key).arg(holders.join(",")).query_async(&mut conn).await;
+    match given {
+        Ok(()) => true,
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "Haftanın üyesi rolü verilemedi");
             false

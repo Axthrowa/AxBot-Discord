@@ -195,7 +195,7 @@ pub async fn create_template(
         return forbidden();
     }
 
-    let Some(snapshot) = backup::take(&state.cache, guild_id) else {
+    let Ok(Some(snapshot)) = backup::take_lasting(&state.cache, &state.db, guild_id).await else {
         return forbidden();
     };
 
@@ -237,7 +237,7 @@ pub async fn export_json(
         return forbidden();
     }
 
-    let Some(snapshot) = backup::take(&state.cache, guild_id) else {
+    let Ok(Some(snapshot)) = backup::take_lasting(&state.cache, &state.db, guild_id).await else {
         return forbidden();
     };
 

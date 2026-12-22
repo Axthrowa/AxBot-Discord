@@ -175,6 +175,23 @@ pub fn dm_closed(error: &serenity::Error) -> bool {
     matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 403))
 }
 
+/// Kanalı siler. Kanal artık yoksa `true`; silinemediyse `false` (kaydı durmalı, yoksa kanal sahipsiz kalır).
+pub async fn remove_channel(http: &serenity::Http, channel: serenity::ChannelId) -> bool {
+    match channel.delete(http).await {
+        Ok(_) => true,
+        Err(e) if missing(&e) => true,
+        Err(e) => {
+            tracing::warn!(channel = %channel, error = %e, "Kanal silinemedi");
+            false
+        }
+    }
+}
+
+/// Silinecek şey (kanal, rol, mesaj) zaten yok mu?
+pub fn missing(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 404))
+}
+
 pub fn discord_http(token: &str, client: reqwest::Client) -> serenity::Http {
     serenity::HttpBuilder::new(token).client(client).build()
 }

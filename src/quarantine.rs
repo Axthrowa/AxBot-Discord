@@ -89,6 +89,47 @@ pub async fn release(
     Ok(true)
 }
 
+/// Üyenin rolleri değişti: karantinadayken gelen roller (Doğrula düğmesi, tepki rolü, başka bot…) alınır ve karantina
+/// kalkınca verilmek üzere saklanır; yoksa üye bu yolla karantinadan çıkardı. Karantina rolü varsa `true`.
+pub async fn hold_roles(ctx: &serenity::Context, data: &crate::data::Data, guild_id: GuildId, user: serenity::UserId, roles: &[RoleId]) -> bool {
+    let Ok(settings) = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await else { return false };
+    let Some(role) = settings.quarantine_role.filter(|r| *r != 0).map(RoleId::new).filter(|r| roles.contains(r)) else { return false };
+    let extra: Vec<RoleId> = match ctx.cache.guild(guild_id) {
+        Some(guild) => roles.iter().filter(|r| **r != role && guild.roles.get(r).is_some_and(|r| !r.managed)).copied().collect(),
+        None => Vec::new(),
+    };
+    if extra.is_empty() {
+        return true;
+    }
+    match keep(&data.db, guild_id, user, &extra).await {
+        Ok(true) => {}
+        // Rol elle verilmiş, karantina kaydı yok: dokunulmaz.
+        Ok(false) => return true,
+        Err(e) => {
+            tracing::warn!(guild = %guild_id, user = %user, error = ?e, "Karantinadaki üyenin yeni rolleri saklanamadı");
+            return true;
+        }
+    }
+    for extra in extra {
+        if let Err(e) = ctx.http.remove_member_role(guild_id, user, extra, Some("Karantinada: rol, karantina kalkınca verilir")).await {
+            tracing::warn!(guild = %guild_id, user = %user, role = %extra, error = %e, "Karantinadaki üyenin yeni rolü alınamadı");
+        }
+    }
+    true
+}
+
+/// Rolleri saklananlara ekler; üye karantinada değilse `false`.
+async fn keep(db: &PgPool, guild_id: GuildId, user: serenity::UserId, roles: &[RoleId]) -> anyhow::Result<bool> {
+    let roles: Vec<i64> = roles.iter().map(|r| snowflake(r.get())).collect::<Result<_, _>>()?;
+    let done = sqlx::query("UPDATE quarantines SET roles = ARRAY(SELECT DISTINCT unnest(roles || $3)) WHERE guild_id = $1 AND user_id = $2")
+        .bind(snowflake(guild_id.get())?)
+        .bind(snowflake(user.get())?)
+        .bind(roles)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 async fn forget(db: &PgPool, guild_id: GuildId, user: serenity::UserId) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM quarantines WHERE guild_id = $1 AND user_id = $2")
         .bind(snowflake(guild_id.get())?)
@@ -151,7 +192,13 @@ mod live_tests {
         let mut kept = saved().await?.unwrap_or_default();
         kept.sort_unstable();
         assert_eq!(kept, [5, 6, 7]);
+        // Karantinadayken gelen rol de saklanır; karantinada olmayana dokunulmaz.
+        assert!(keep(&db, guild, user, &[RoleId::new(7), RoleId::new(8)]).await?);
+        let mut kept = saved().await?.unwrap_or_default();
+        kept.sort_unstable();
+        assert_eq!(kept, [5, 6, 7, 8]);
         forget(&db, guild, user).await?;
+        assert!(!keep(&db, guild, user, &[RoleId::new(8)]).await?);
         Ok(())
     }
 }

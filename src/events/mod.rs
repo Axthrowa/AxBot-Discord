@@ -470,7 +470,9 @@ async fn handle_inner(
             ..
         } => {
             eventlog::member_updated(ctx, data, old_if_available.as_ref(), update).await;
-            crate::servertag::sync(ctx, data, update.guild_id, &update.user, &update.roles).await;
+            if !crate::quarantine::hold_roles(ctx, data, update.guild_id, update.user.id, &update.roles).await {
+                crate::servertag::sync(ctx, data, update.guild_id, &update.user, &update.roles).await;
+            }
             let name_changed = old_if_available.as_ref().is_none_or(|old| {
                 old.nick != update.nick || old.user.global_name != update.user.global_name || old.user.name != update.user.name
             });

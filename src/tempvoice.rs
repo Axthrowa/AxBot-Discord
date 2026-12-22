@@ -20,6 +20,7 @@ use crate::data::Data;
 use crate::db::snowflake;
 use crate::guild_config::to_id;
 use crate::modals;
+use crate::net::remove_channel;
 
 pub const PREFIX: &str = "tempvoice:";
 /// Butonla açılan odaya katılmak için süre; içine hiç girilmemiş oda bu süreden önce silinmez.
@@ -145,18 +146,6 @@ pub async fn rename(ctx: &serenity::Context, channel: ChannelId, name: &str) -> 
             Err(EDIT_FAILED)
         }
         Err(_) => Err(RENAME_LIMIT),
-    }
-}
-
-/// Kanalı siler. Kanal artık yoksa `true`; silinemediyse `false` (kayıt durmalı, yoksa oda sonsuza dek kalır).
-async fn remove_channel(http: &serenity::Http, channel: ChannelId) -> bool {
-    match channel.delete(http).await {
-        Ok(_) => true,
-        Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|s| s.as_u16() == 404) => true,
-        Err(e) => {
-            warn!(channel = %channel, error = %e, "Geçici oda silinemedi");
-            false
-        }
     }
 }
 

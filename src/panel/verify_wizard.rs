@@ -175,22 +175,27 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
         record.created_channel = Some(channel.id.get());
     }
     // 3. İzinler: önce rol @everyone'ın izinlerini alır, sonra @everyone görmeyi kaybeder (kimse kilitli kalmasın).
-    if input.checked("wz_gizle") && record.everyone_before.is_none() {
-        let (everyone, current) = state
+    // Eski izinler değiştirmeden ÖNCE kaydedilir: istek yarıda kalsa da "Geri al" onları bilir, sihirbaz da kaldığı yerden sürer.
+    if input.checked("wz_gizle") {
+        let (now, current) = state
             .cache
             .guild(guild_id)
             .and_then(|g| Some((g.roles.get(&guild_id.everyone_role())?.permissions, g.roles.get(&role)?.permissions)))
             .ok_or("hata")?;
-        guild_id
-            .edit_role(http, role, EditRole::new().permissions(current | everyone).audit_log_reason(REASON))
-            .await
-            .map_err(|e| code(&e))?;
-        record.role_before = Some(current.bits());
-        guild_id
-            .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(everyone - Permissions::VIEW_CHANNEL).audit_log_reason(REASON))
-            .await
-            .map_err(|e| code(&e))?;
-        record.everyone_before = Some(everyone.bits());
+        if record.everyone_before.is_none() || now.contains(Permissions::VIEW_CHANNEL) {
+            let everyone = record.everyone_before.map_or(now, Permissions::from_bits_truncate);
+            record.everyone_before = Some(everyone.bits());
+            record.role_before.get_or_insert(current.bits());
+            save(state, guild_id, record).await?;
+            guild_id
+                .edit_role(http, role, EditRole::new().permissions(current | everyone).audit_log_reason(REASON))
+                .await
+                .map_err(|e| code(&e))?;
+            guild_id
+                .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(everyone - Permissions::VIEW_CHANNEL).audit_log_reason(REASON))
+                .await
+                .map_err(|e| code(&e))?;
+        }
     }
     // 4. Doğrula butonlu mesaj.
     if input.checked("wz_yayinla") && record.panel.is_none() {
@@ -223,15 +228,18 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
     Ok(if input.checked("wz_ver") { "sz_ok_arka" } else { "sz_ok" })
 }
 
+/// Silme sonucu: zaten yoksa da tamamdır.
+fn removed<T>(result: serenity::Result<T>) -> Result<(), &'static str> {
+    match result {
+        Err(e) if !crate::net::missing(&e) => Err(code(&e)),
+        _ => Ok(()),
+    }
+}
+
 async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'static str> {
     let http = &state.http;
     let mut record = state.settings.get::<VerifySetup>(&state.db, guild_id).await.map(|r| (*r).clone()).map_err(|_| "hata")?;
     let result = async {
-        if let Some((channel, message)) = record.panel {
-            // Mesaj elle silinmiş olabilir; geri almayı durdurmaz.
-            let _ = ChannelId::new(channel).delete_message(http, MessageId::new(message)).await;
-            record.panel = None;
-        }
         if let Some(bits) = record.everyone_before {
             guild_id
                 .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(Permissions::from_bits_truncate(bits)).audit_log_reason(REASON))
@@ -240,7 +248,8 @@ async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'s
             record.everyone_before = None;
         }
         if let Some(role) = record.created_role {
-            let _ = guild_id.delete_role(http, RoleId::new(role)).await;
+            // Silinemeyen rol kayıtta kalır; "Geri al" yeniden kullanılabilir.
+            removed(guild_id.delete_role(http, RoleId::new(role)).await)?;
             let math = state.configs.get(&state.db, guild_id).await.map(|c| c.verify_math).unwrap_or(false);
             state.configs.set(&state.db, guild_id, Setting::Verify(None, math)).await.map_err(|_| "hata")?;
             record.created_role = None;
@@ -254,8 +263,12 @@ async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'s
             }
             record.role_before = None;
         }
+        if let Some((channel, message)) = record.panel {
+            removed(ChannelId::new(channel).delete_message(http, MessageId::new(message)).await)?;
+            record.panel = None;
+        }
         if let Some(channel) = record.created_channel {
-            let _ = ChannelId::new(channel).delete(http).await;
+            removed(ChannelId::new(channel).delete(http).await)?;
             record.created_channel = None;
         }
         Ok("sz_geri")

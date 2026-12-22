@@ -384,22 +384,40 @@ pub async fn create(
         builder = builder.category(category);
     }
     let channel = guild_id.create_channel(http, builder).await?;
+    let saved = remember(db, guild_id, channel.id, kind, goal, &name, role, coin).await;
+    if saved.is_err() {
+        // Kaydı olmayan sayaç hiç güncellenmez ve silinemez.
+        crate::net::remove_channel(http, channel.id).await;
+    }
+    saved.map(|()| channel.id)
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn remember(
+    db: &PgPool,
+    guild_id: GuildId,
+    channel: ChannelId,
+    kind: StatKind,
+    goal: Option<u32>,
+    name: &str,
+    role: Option<u64>,
+    coin: Option<(&str, &str)>,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO stat_channels (channel_id, guild_id, kind, template, goal, last_name, role_id, extra)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
-    .bind(snowflake(channel.id.get())?)
+    .bind(snowflake(channel.get())?)
     .bind(snowflake(guild_id.get())?)
     .bind(kind.db())
-    .bind(template)
+    .bind(kind.default_template())
     .bind(goal.map(i32::try_from).transpose()?)
-    .bind(&name)
+    .bind(name)
     .bind(role.map(snowflake).transpose()?)
     .bind(coin.map(|(id, _)| id))
     .execute(db)
     .await?;
-    Ok(channel.id)
+    Ok(())
 }
 
 pub async fn count(db: &PgPool, guild_id: GuildId) -> anyhow::Result<i64> {

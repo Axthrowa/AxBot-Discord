@@ -236,7 +236,7 @@ async fn yedek_al(
         return reply_private(ctx, format!("En fazla {} yedek tutulur; önce `/yedek sil` ile birini kaldır.", backup::MAX_BACKUPS)).await;
     }
     let cache = &ctx.serenity_context().cache;
-    let Some(mut snapshot) = backup::take(cache, guild_id) else {
+    let Some(mut snapshot) = backup::take_lasting(cache, db, guild_id).await? else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
     ctx.defer_ephemeral().await?;
@@ -413,7 +413,7 @@ async fn sablon_olustur(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let Some(snapshot) = backup::take(&ctx.serenity_context().cache, guild_id) else {
+    let Some(snapshot) = backup::take_lasting(&ctx.serenity_context().cache, &ctx.data().db, guild_id).await? else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
     let safe_settings = crate::panel::transfer::export_safe_settings(&ctx.data().db, guild_id).await.ok();

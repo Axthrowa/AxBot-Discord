@@ -66,13 +66,13 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
     let min_age = i64::from(cfg.min_account_age_days);
     if min_age > 0 && age_days < min_age {
         let reason = format!("Hesap çok yeni ({age_days} gün; en az {min_age} gün gerekli)");
-        kick(ctx, member, &reason).await;
+        let done = kick(ctx, member, &reason).await;
         eventlog::alert(
             ctx,
             data,
             guild_id,
             "🛡️ Giriş filtresi",
-            format!("{} atıldı: {reason}.", member.user.id.mention()),
+            format!("{} {done}: {reason}.", member.user.id.mention()),
         )
         .await;
         return Ok(());
@@ -80,8 +80,8 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
 
     // 2) Giriş kapısı (profil fotoğrafı, isim deseni).
     if let Some(reason) = data.settings.get::<crate::gate::GateSettings>(&data.db, guild_id).await.ok().and_then(|g| g.reason(&member.user)) {
-        kick(ctx, member, &reason).await;
-        eventlog::alert(ctx, data, guild_id, "🛡️ Giriş kapısı", format!("{} atıldı: {reason}.", member.user.id.mention())).await;
+        let done = kick(ctx, member, &reason).await;
+        eventlog::alert(ctx, data, guild_id, "🛡️ Giriş kapısı", format!("{} {done}: {reason}.", member.user.id.mention())).await;
         return Ok(());
     }
 
@@ -419,14 +419,26 @@ fn raid_mode_key(guild_id: GuildId) -> String {
     format!("raid:mode:{guild_id}")
 }
 
-/// Önce DM ile sebebi bildirir (atıldıktan sonra DM gönderilemez), sonra atar.
-async fn kick(ctx: &serenity::Context, member: &Member, reason: &str) {
+/// Önce DM ile sebebi bildirir (atıldıktan sonra DM gönderilemez), sonra atar. Sonuç yetkililere yazılacak metindir.
+async fn kick(ctx: &serenity::Context, member: &Member, reason: &str) -> &'static str {
     let guild = guild_name(ctx, member.guild_id);
     let dm = CreateMessage::new().content(format!("🛡️ **{guild}** sunucusuna şu an katılamıyorsun: {reason}."));
-    let _ = member.user.direct_message(ctx, dm).await;
-    match member.kick_with_reason(ctx, reason).await {
-        Ok(()) => info!(guild = %member.guild_id, user = %member.user.id, reason, "Koruma: üye atıldı"),
-        Err(e) => warn!(guild = %member.guild_id, user = %member.user.id, error = %e, "Koruma: üye atılamadı"),
+    // Baskında Discord DM'leri yavaşlatır; atma onu beklemez.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), member.user.direct_message(ctx, dm)).await;
+    let mut result = member.kick_with_reason(ctx, reason).await;
+    if result.as_ref().is_err_and(|e| !crate::net::refused(e)) {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        result = member.kick_with_reason(ctx, reason).await;
+    }
+    match result {
+        Ok(()) => {
+            info!(guild = %member.guild_id, user = %member.user.id, reason, "Koruma: üye atıldı");
+            "atıldı"
+        }
+        Err(e) => {
+            warn!(guild = %member.guild_id, user = %member.user.id, error = %e, "Koruma: üye atılamadı");
+            "⚠️ ATILAMADI (botun 'Üyeleri At' izni var mı?)"
+        }
     }
 }
 
