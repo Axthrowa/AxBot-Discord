@@ -1021,138 +1021,28 @@ async fn anket(
         ctx.send(CreateReply::default().poll(poll)).await?;
         return Ok(());
     }
-    if length > BUTTON_POLL_MAX {
-        return reply_private(
-            ctx,
-            "❌ Dakikalı anketler en fazla 6 saat sürebilir. Daha uzun anket için tam saat yaz (örn. `8sa`, `1g`).",
-        )
-        .await;
+    // Sonucu bot kanal üzerinden yazar; göremediği kanalda anket hiç kapanmazdı.
+    if let Context::Application(app) = ctx {
+        if app.interaction.app_permissions.is_some_and(|p| !p.view_channel()) {
+            return reply_private(ctx, "❌ Dakikalı anket için bu kanalı görme iznim olmalı. İzin ver ya da tam saatlik süre yaz (örn. `1sa`).").await;
+        }
     }
-    button_poll(ctx, &question, &list, length).await
+    let ends = serenity::Timestamp::now().unix_timestamp() + i64::try_from(length.as_secs())?;
+    let poll = crate::polls::Poll { question, options: list, ends };
+    let (data, id) = (ctx.data(), ctx.id());
+    // Mesajdan önce kaydedilir: ilk oy geldiğinde anket hazır olsun.
+    crate::polls::save(&data.redis, id, &poll).await?;
+    let reply = ctx
+        .send(CreateReply::default().content(format!("⏳ Anket <t:{ends}:R> bitiyor.")).embed(poll.embed(&HashMap::new(), false)).components(poll.buttons(id, false)))
+        .await?;
+    let message = reply.message().await?;
+    let task = crate::scheduler::Task::PollEnd { poll_id: id, channel_id: message.channel_id.get(), message_id: message.id.get() };
+    data.scheduler.schedule(ends, &task).await?;
+    Ok(())
 }
 
 /// Discord anketlerinin en uzun süresi (32 gün).
 const NATIVE_POLL_MAX: Duration = Duration::from_secs(32 * 24 * 3600);
-/// Butonlu anket bellekte yürür; bot yeniden başlarsa sonuç kaybolmasın diye kısa tutulur.
-const BUTTON_POLL_MAX: Duration = Duration::from_secs(6 * 3600);
-const NUMBER_EMOJIS: [&str; 10] = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
-
-/// Oy dağılımı çubukları: "1️⃣ Kedi ▰▰▰▱▱▱▱▱▱▱ %30 (3)"
-fn poll_results(options: &[String], votes: &HashMap<UserId, usize>) -> String {
-    let total = votes.len();
-    options
-        .iter()
-        .enumerate()
-        .map(|(i, option)| {
-            let count = votes.values().filter(|v| **v == i).count();
-            let percent = (count * 100).checked_div(total).unwrap_or(0);
-            let filled = percent / 10;
-            format!(
-                "{} **{option}**\n{}{} %{percent} ({count})",
-                NUMBER_EMOJIS.get(i).copied().unwrap_or("▫️"),
-                "▰".repeat(filled),
-                "▱".repeat(10 - filled)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Butonlu anket: her üye bir oy verir (başka şıkka basarak değiştirir, aynısına basarak geri alır).
-async fn button_poll(ctx: Context<'_>, question: &str, options: &[String], length: Duration) -> Result<(), Error> {
-    let id = ctx.id();
-    let buttons = |disabled: bool| -> Vec<CreateActionRow> {
-        options
-            .chunks(5)
-            .enumerate()
-            .map(|(row, chunk)| {
-                CreateActionRow::Buttons(
-                    chunk
-                        .iter()
-                        .enumerate()
-                        .map(|(j, option)| {
-                            let i = row * 5 + j;
-                            let label: String = option.chars().take(70).collect();
-                            CreateButton::new(format!("poll:{id}:{i}"))
-                                .label(label)
-                                .emoji(ReactionType::Unicode(NUMBER_EMOJIS.get(i).copied().unwrap_or("▫️").to_owned()))
-                                .style(ButtonStyle::Secondary)
-                                .disabled(disabled)
-                        })
-                        .collect(),
-                )
-            })
-            .collect()
-    };
-    let ends = serenity::Timestamp::now().unix_timestamp() + i64::try_from(length.as_secs())?;
-    let render = |votes: &HashMap<UserId, usize>, footer: String| {
-        CreateEmbed::new()
-            .title(format!("📊 {question}"))
-            .description(poll_results(options, votes))
-            .colour(serenity::Colour::BLURPLE)
-            .footer(CreateEmbedFooter::new(footer))
-    };
-    let open_footer = |n: usize| format!("{n} oy · Bitiş: {} · Oyunu değiştirmek için başka şıkka bas", crate::moderation::duration::format(length));
-
-    let mut votes: HashMap<UserId, usize> = HashMap::new();
-    let reply = ctx
-        .send(
-            CreateReply::default()
-                .content(format!("⏳ Anket <t:{ends}:R> bitiyor."))
-                .embed(render(&votes, open_footer(0)))
-                .components(buttons(false)),
-        )
-        .await?;
-    let message = reply.message().await?.id;
-    let deadline = Instant::now() + length;
-
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        let Some(press) = ComponentInteractionCollector::new(ctx.serenity_context())
-            .message_id(message)
-            .timeout(left)
-            .await
-        else {
-            break;
-        };
-        let Some(choice) = press.data.custom_id.rsplit(':').next().and_then(|s| s.parse::<usize>().ok()).filter(|i| *i < options.len()) else {
-            continue;
-        };
-        if votes.get(&press.user.id) == Some(&choice) {
-            votes.remove(&press.user.id);
-        } else {
-            votes.insert(press.user.id, choice);
-        }
-        update(ctx, &press, render(&votes, open_footer(votes.len())), buttons(false)).await;
-    }
-
-    // Sonuç: en çok oy alan(lar).
-    let counts: Vec<usize> = (0..options.len()).map(|i| votes.values().filter(|v| **v == i).count()).collect();
-    let best = counts.iter().copied().max().unwrap_or(0);
-    let summary = if best == 0 {
-        "Kimse oy vermedi.".to_owned()
-    } else {
-        let winners: Vec<&str> = options
-            .iter()
-            .zip(&counts)
-            .filter(|(_, c)| **c == best)
-            .map(|(o, _)| o.as_str())
-            .collect();
-        if winners.len() == 1 {
-            format!("🏆 Kazanan: **{}** ({best} oy)", winners.join(""))
-        } else {
-            format!("🤝 Berabere: **{}** ({best}'er oy)", winners.join("**, **"))
-        }
-    };
-    let closed = CreateReply::default()
-        .content(format!("✅ Anket bitti. {summary}"))
-        .embed(render(&votes, format!("Toplam {} oy · Anket sona erdi", votes.len())))
-        .components(buttons(true));
-    finish(ctx, &reply, message, closed).await
-}
 
 // ===================== /hayvan =====================
 
@@ -1479,23 +1369,4 @@ async fn hayvan_kanal(
         None => "Hayvan yakalama oyunu kapatıldı.".to_owned(),
     };
     reply_private(ctx, text).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn poll_bars_show_percentages() {
-        let options = vec!["Kedi".to_owned(), "Köpek".to_owned()];
-        let mut votes = HashMap::new();
-        votes.insert(UserId::new(1), 0);
-        votes.insert(UserId::new(2), 0);
-        votes.insert(UserId::new(3), 1);
-        votes.insert(UserId::new(4), 0);
-        let text = poll_results(&options, &votes);
-        assert!(text.contains("▰▰▰▰▰▰▰▱▱▱ %75 (3)"), "{text}");
-        assert!(text.contains("▰▰▱▱▱▱▱▱▱▱ %25 (1)"), "{text}");
-        assert!(poll_results(&options, &HashMap::new()).contains("%0 (0)"));
-    }
 }

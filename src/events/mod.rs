@@ -297,6 +297,8 @@ async fn handle_inner(
                 applications::handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::teamup::PREFIX) {
                 crate::teamup::handle_button(ctx, &data.redis, component).await?;
+            } else if id.starts_with(crate::polls::PREFIX) {
+                crate::polls::handle_button(ctx, &data.redis, component).await?;
             } else if id.starts_with(crate::economy::progress::CRATE_PREFIX) {
                 crate::economy::progress::on_button(ctx, &data.db, &data.redis, component).await?;
             } else if id.starts_with(crate::games::animals::PREFIX) {

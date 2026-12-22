@@ -66,6 +66,12 @@ pub enum Task {
         message_id: u64,
         title: String,
     },
+    /// Butonlu anketin süresi doldu.
+    PollEnd {
+        poll_id: u64,
+        channel_id: u64,
+        message_id: u64,
+    },
     /// Üyeye DM (bekleme hatırlatıcısı).
     DirectMessage {
         user_id: u64,
@@ -435,6 +441,9 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             Ok(())
         }
         Task::CountdownEnd { channel_id, message_id, title } => crate::teamup::finish_countdown(&ex.http, &ex.redis, *channel_id, *message_id, title).await,
+        Task::PollEnd { poll_id, channel_id, message_id } => {
+            crate::polls::finish(&ex.http, &ex.redis, *poll_id, nonzero(*channel_id)?.into(), nonzero(*message_id)?.into()).await
+        }
         Task::DirectMessage { user_id, text } => {
             let user = UserId::new(nonzero(*user_id)?);
             let dm = user.create_dm_channel(&ex.http).await.context("DM açılamadı")?;

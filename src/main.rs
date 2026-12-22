@@ -66,6 +66,7 @@ mod newsprefs;
 mod nativeautomod;
 mod nickguard;
 mod panel;
+mod polls;
 mod presence;
 mod quarantine;
 mod profile;
