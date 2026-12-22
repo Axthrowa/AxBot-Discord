@@ -36,12 +36,12 @@ use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Http, UserId};
 use redis::aio::ConnectionManager;
 use songbird::input::{Input, YoutubeDl};
-use songbird::tracks::Track;
+use songbird::tracks::{Track, TrackHandle};
 use tokio::sync::Mutex;
 use songbird::{Call, Event, Songbird, TrackEvent};
 use sqlx::PgPool;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::db::snowflake;
@@ -209,8 +209,8 @@ pub struct Shared {
     guild_names: DashMap<GuildId, String>,
     /// Sunucu başına ses filtresi (`/müzik filtre`).
     filters: filters::Filters,
-    /// seek_to nedeniyle elle durdurulan parçaların UUID'leri (TrackEvent::End bastırma).
-    pub(crate) suppressed_ends: Arc<dashmap::DashSet<Uuid>>,
+    /// Şu an sarılan parçalar: sarma başarısız olursa "çalınamadı" denmez, `seek_to` şarkıyı yeniden açar.
+    pub(crate) seeking: dashmap::DashSet<Uuid>,
     /// seek_to ile atlanan saniye ofseti (kart ve panel senkronizasyonu).
     pub(crate) position_offsets: Arc<DashMap<GuildId, Duration>>,
     /// Durumu yazılan ses kanalı: (kanal, yazılan metin, istemci); ayrılınca silinir.
@@ -481,7 +481,7 @@ impl Music {
             names: DashMap::new(),
             guild_names: DashMap::new(),
             filters: Arc::new(DashMap::new()),
-            suppressed_ends: Arc::new(dashmap::DashSet::new()),
+            seeking: dashmap::DashSet::new(),
             position_offsets: Arc::new(DashMap::new()),
             voice_status: DashMap::new(),
             boosted: DashMap::new(),
@@ -520,7 +520,7 @@ impl Music {
             names: DashMap::new(),
             guild_names: DashMap::new(),
             filters: Arc::new(DashMap::new()),
-            suppressed_ends: Arc::new(dashmap::DashSet::new()),
+            seeking: dashmap::DashSet::new(),
             position_offsets: Arc::new(DashMap::new()),
             voice_status: DashMap::new(),
             boosted: DashMap::new(),
@@ -724,7 +724,7 @@ impl Music {
             return Err("Şu an çalan bir şarkı yok.".to_owned());
         };
 
-        let (current, uuid, info) = {
+        let (current, uuid, mut info) = {
             let handler = call.lock().await;
             let queue = handler.queue().clone();
             let Some(current) = queue.current() else {
@@ -748,50 +748,105 @@ impl Music {
 
         let current_filter = self.filters.get(&guild_id).map(|f| *f).unwrap_or(filters::Filter::Off);
 
-        // Yol A: şarkı filtresiz çalıyorsa (ve hâlâ filtre seçili değilse) songbird'ün kendi sarması.
-        if current_filter == filters::Filter::Off && info.filter.get() == filters::Filter::Off && current.seek_async(target).await.is_ok() {
-            self.position_offsets.insert(guild_id, Duration::ZERO);
-            self.refresh_card_now(http, guild_id).await;
-            return Ok(());
+        let Ok(state) = current.get_info().await else {
+            return Err(SONG_CHANGED.to_owned());
+        };
+
+        // Yol A: songbird'ün kendi sarması. Başarısız olursa songbird şarkıyı DÜŞÜRÜR; bu yüzden yalnızca kaynak
+        // geri sarılabilirken (RAM'de, adressiz ya da daha açılmamış) ve filtre yokken denenir. Ofseti olan
+        // şarkı ffmpeg akışıdır: baştan değil sarıldığı yerden başlar, songbird onu yanlış yere sarar.
+        let seekable = info.url.as_deref().is_none_or(|url| cache::get_cached_audio(url).is_some())
+            || state.ready != songbird::tracks::ReadyState::Playable;
+        let plain = current_filter == filters::Filter::Off && info.filter.get() == filters::Filter::Off;
+        let mut died = false;
+        if plain && seekable && !self.position_offsets.contains_key(&guild_id) {
+            let result = {
+                let _held = SeekHold::new(&self.seeking, uuid);
+                current.seek_async(target).await
+            };
+            match result {
+                // Dropped: hemen ardından gelen yeni sarma bunun yerine geçti.
+                Ok(_) | Err(songbird::tracks::ControlError::Dropped) => {
+                    self.refresh_card_now(http, guild_id).await;
+                    return Ok(());
+                }
+                Err(songbird::tracks::ControlError::Play(e)) => {
+                    debug!(guild = %guild_id, error = %e, "Şarkı yerinde sarılamadı, yeniden açılıyor");
+                    // Bitiş olayı daha gelmediyse de "çalınamadı" denmesin.
+                    self.tracks.remove(&uuid);
+                    died = true;
+                }
+                Err(_) => return Err(SONG_CHANGED.to_owned()),
+            }
         }
 
         // Yol B: RAM veya doğrudan akış üzerinden FFmpeg input seeking ile taze akış başlatma
-        let Some(url) = info.url.clone() else {
-            return Err("Bu yayın/şarkı sarılamıyor.".to_owned());
-        };
-
-        let cached_ram = cache::get_cached_audio(&url);
-        let input = if let Some(bytes) = cached_ram {
-            filters::open_ram_seek(bytes, target, current_filter)
-                .map_err(|e| format!("RAM önbellek akışı açılamadı: {e}"))?
-        } else {
-            let direct_url = self.resolve_direct_stream_url(&url).await.unwrap_or_else(|| url.clone());
-            filters::open_direct_url_seek(&direct_url, &std::collections::HashMap::new(), target, current_filter)
-                .map_err(|e| format!("Doğrudan akış açılamadı: {e}"))?
+        let input = match self.open_at(info.url.as_deref(), target, current_filter).await {
+            Ok(input) => input,
+            Err(e) => {
+                // Şarkı düştü ve geri açılamadı: sıra boşsa otomatik çalma sürdürür.
+                if died && self.settings.get(&guild_id).is_some_and(|s| s.autoplay) {
+                    tokio::spawn(Shared::autoplay_after(Arc::clone(&self.0), Arc::clone(http), info, false));
+                }
+                return Err(e);
+            }
         };
 
         let mut handler = call.lock().await;
-        let queue = handler.queue().clone();
-        let volume = gain(self.volume_of(guild_id));
         // Yeni akış seçili filtreyle açıldı: konum bu filtrenin hızıyla sayılır.
-        let mut info = info;
         info.filter = filters::Applied::new(current_filter);
+        let Some(handle) = self.replace_current(&mut handler, http, uuid, died, input, info) else {
+            return Err(SONG_CHANGED.to_owned());
+        };
+        self.position_offsets.insert(guild_id, target);
+        // Sıraya eklenen parça duraklatılmış gelir ve öne alınanı songbird başlatmaz.
+        if state.playing != songbird::tracks::PlayMode::Pause {
+            let _ = handle.play();
+        }
+        drop(handler);
+        self.refresh_card_now(http, guild_id).await;
+        Ok(())
+    }
 
-        // Eski parçanın TrackEvent::End olayında autoplay tetiklenmemesi ve kuyruğun bozulmaması için bastır
-        self.suppressed_ends.insert(uuid);
-        let _ = current.stop();
-        self.tracks.remove(&uuid);
+    /// Şarkının sesini `target` anından başlayarak açar.
+    async fn open_at(&self, url: Option<&str>, target: Duration, filter: filters::Filter) -> Result<Input, String> {
+        let url = url.ok_or("Bu yayın/şarkı sarılamıyor.")?;
+        if let Some(bytes) = cache::get_cached_audio(url) {
+            return filters::open_ram_seek(bytes, target, filter).map_err(|e| format!("RAM önbellek akışı açılamadı: {e}"));
+        }
+        let direct_url = self.resolve_direct_stream_url(url).await.unwrap_or_else(|| url.to_owned());
+        filters::open_direct_url_seek(&direct_url, &std::collections::HashMap::new(), target, filter)
+            .map_err(|e| format!("Doğrudan akış açılamadı: {e}"))
+    }
 
-        let handle = queue.add_with_preload(Track::new(input).volume(volume), &mut handler, None);
+    /// Çalan `old` parçasının yerine aynı şarkının yeni akışını sıranın başına koyar (duraklatılmış).
+    /// `died`: eski parça sarılırken düştü ve sıradaki başladı; sıradaki duraklatılıp bekletilir.
+    /// Şarkı bu arada geçildiyse ya da bittiyse `None`, sıraya dokunulmaz.
+    fn replace_current(&self, handler: &mut Call, http: &Arc<Http>, old: Uuid, died: bool, input: Input, info: TrackInfo) -> Option<TrackHandle> {
+        let queue = handler.queue().clone();
+        let front = queue.current();
+        let still_playing = front.as_ref().is_some_and(|t| t.uuid() == old);
+        if !still_playing && !died {
+            return None;
+        }
+        // Önce unutulur: eski parçanın bitiş olayı otomatik çalmayı ve "önceki şarkı" geçmişini etkilemesin.
+        self.tracks.remove(&old);
+        let volume = gain(self.volume_of(info.guild_id));
+        let handle = queue.add_with_preload(Track::new(input).volume(volume), handler, None);
         queue.modify_queue(|q| {
-            if let Some(pos) = q.iter().position(|t| t.uuid() == handle.uuid()) {
-                if let Some(track) = q.remove(pos) {
-                    q.retain(|t| t.uuid() != uuid);
-                    q.push_front(track);
-                }
+            let new = q.pop_back();
+            q.retain(|t| t.uuid() != old);
+            if let Some(new) = new {
+                q.push_front(new);
             }
         });
+        if let Some(front) = front {
+            let _ = if still_playing { front.stop() } else { front.pause() };
+        }
         self.tracks.insert(handle.uuid(), info);
+        if self.autoplayed.remove(&old).is_some() {
+            self.autoplayed.insert(handle.uuid());
+        }
         for (event, notice) in [
             (TrackEvent::Play, TrackNotice::Started),
             (TrackEvent::End, TrackNotice::Ended),
@@ -804,11 +859,7 @@ impl Music {
             };
             let _ = handle.add_event(Event::Track(event), notifier);
         }
-
-        self.position_offsets.insert(guild_id, target);
-        drop(handler);
-        self.refresh_card_now(http, guild_id).await;
-        Ok(())
+        Some(handle)
     }
 
     /// Kuyruktan bir şarkıyı çıkarır (1 = sıradaki). Çıkarılanın bilgisini döner.
@@ -2410,6 +2461,25 @@ impl Shared {
 /// Otomatik çalma bu kadar şarkı üst üste çalınamayınca durur (YouTube engelinde sonsuza kadar şarkı değiştiriyordu).
 pub(crate) const MAX_FAILURES: u32 = 3;
 
+/// Sarma sürerken şarkı değişti (geçildi, bitti ya da başka biri sardı).
+const SONG_CHANGED: &str = "Şarkı bu arada değişti.";
+
+/// Parça sarılırken `seeking` içinde tutulur; sarma yarıda kesilse de çıkarılır.
+struct SeekHold<'a>(&'a dashmap::DashSet<Uuid>, Uuid);
+
+impl<'a> SeekHold<'a> {
+    fn new(seeking: &'a dashmap::DashSet<Uuid>, id: Uuid) -> Self {
+        seeking.insert(id);
+        Self(seeking, id)
+    }
+}
+
+impl Drop for SeekHold<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
 /// Canlı kart görevinin turlar arası durumu.
 #[derive(Default)]
 struct LiveCard {
@@ -2653,20 +2723,39 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(3723)), "1:02:03");
     }
 
+    /// Sarılan şarkı sıranın başına geçer, sıradakiler kaybolmaz; bu arada geçilen şarkı geri gelmez.
+    #[tokio::test]
+    async fn a_seeked_song_takes_the_place_of_the_old_one() -> anyhow::Result<()> {
+        let guild = GuildId::new(6);
+        let music = Music::test_queue(guild, &["bir", "iki", "üç"]).await?;
+        let http = Arc::new(Http::new(""));
+        let call = music.songbird.get(guild).ok_or_else(|| anyhow::anyhow!("ses bağlantısı yok"))?;
+        let titles = || async { music.queued(guild).await.into_iter().map(|(_, t)| t.title).collect::<Vec<_>>() };
+        let fresh = || music.lazy_track("https://youtu.be/dQw4w9WgXcQ".to_owned(), String::new(), None, None, UserId::new(1), guild).0;
+        let (old, info) = music.queued(guild).await.swap_remove(0);
+        music.autoplayed.insert(old);
+
+        let new = music.replace_current(&mut *call.lock().await, &http, old, false, fresh(), info.clone()).map(|h| h.uuid());
+        let new = new.ok_or_else(|| anyhow::anyhow!("yerine konmadı"))?;
+        assert_eq!(titles().await, ["bir", "iki", "üç"]);
+        assert_eq!(music.queued(guild).await[0].0, new);
+        assert!(music.track_info(old).is_none() && music.autoplayed.contains(&new));
+
+        // Eski parça artık çalmıyor: ikinci sarma onu geri getirmez.
+        assert!(music.replace_current(&mut *call.lock().await, &http, old, false, fresh(), info.clone()).is_none());
+        assert_eq!(titles().await, ["bir", "iki", "üç"]);
+
+        // Şarkı sarılırken düştü, "iki" başladı: şarkı yine başa gelir, "iki" sırada bekler.
+        let dead = call.lock().await.queue().dequeue(0).ok_or_else(|| anyhow::anyhow!("sıra boş"))?;
+        music.tracks.remove(&dead.uuid());
+        assert_eq!(titles().await, ["iki", "üç"]);
+        assert!(music.replace_current(&mut *call.lock().await, &http, dead.uuid(), true, fresh(), info).is_some());
+        assert_eq!(titles().await, ["bir", "iki", "üç"]);
+        Ok(())
+    }
+
     #[test]
-    fn suppressed_ends_and_position_offset_logic() {
-        let suppressed = dashmap::DashSet::new();
-        let track_uuid = Uuid::new_v4();
-
-        // Parça seek_to tarafından durdurulunca suppressed listesine eklenir
-        suppressed.insert(track_uuid);
-        assert!(suppressed.contains(&track_uuid));
-
-        // TrackEvent::End geldiğinde tek sefer kontrol edilip tüketilir
-        assert!(suppressed.remove(&track_uuid).is_some());
-        assert!(!suppressed.contains(&track_uuid));
-        assert!(suppressed.remove(&track_uuid).is_none());
-
+    fn position_offset_logic() {
         // Konum ofseti hesabı
         let offsets = DashMap::new();
         let guild_id = GuildId::new(42);

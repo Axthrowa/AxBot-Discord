@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use poise::serenity_prelude::{ChannelId, CreateMessage, GuildId, Http};
+use songbird::tracks::PlayMode;
 use songbird::{Event, EventContext, EventHandler};
 use tracing::{debug, info, warn};
 
@@ -39,7 +40,7 @@ impl EventHandler for TrackNotifier {
         };
         let music = self.music.upgrade()?;
 
-        for (_, handle) in *tracks {
+        for (state, handle) in *tracks {
             let id = handle.uuid();
             match self.notice {
                 TrackNotice::Audible => {
@@ -95,8 +96,8 @@ impl EventHandler for TrackNotifier {
                     }
                 }
                 TrackNotice::Ended => {
-                    // Eğer parça seek_to tarafından durdurulduysa olay bastırılır (kuyruk ve autoplay bozulmaz)
-                    if music.suppressed_ends.remove(&id).is_some() {
+                    // Sarılırken düşen şarkıyı `seek_to` yeniden açar. Sarma sürerken geçilen şarkı normal biter.
+                    if matches!(state.playing, PlayMode::Errored(_)) && music.seeking.contains(&id) {
                         return None;
                     }
                     music.autoplayed.remove(&id);
@@ -115,7 +116,7 @@ impl EventHandler for TrackNotifier {
                     }
                 }
                 TrackNotice::Failed => {
-                    if music.suppressed_ends.remove(&id).is_some() {
+                    if music.seeking.contains(&id) {
                         return None;
                     }
                     music.autoplayed.remove(&id);
@@ -123,8 +124,7 @@ impl EventHandler for TrackNotifier {
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         music.position_offsets.remove(&info.guild_id);
                         super::announce_change(info.guild_id);
-                        let err_detail = handle.get_info().await.map(|st| format!("{:?}", st.playing)).unwrap_or_default();
-                        warn!(title = %info.title, error = %err_detail, "Parça çalınamadı");
+                        warn!(title = %info.title, error = ?state.playing, "Parça çalınamadı");
                         let failures = {
                             let mut n = music.failures.entry(info.guild_id).or_insert(0);
                             *n += 1;
@@ -288,6 +288,33 @@ mod tests {
         let line = track_line(&info);
         assert!(line.contains("[Test Track](https://example.com/audio)"));
         assert!(line.contains("2:05"));
+    }
+
+    /// Sarılırken düşen şarkının bilgisi silinmez; aynı anda üye geçerse şarkı normal biter.
+    #[tokio::test]
+    async fn a_failed_seek_does_not_end_the_song() -> anyhow::Result<()> {
+        let guild = GuildId::new(8);
+        let music = crate::music::Music::test_queue(guild, &["bir"]).await?;
+        let handle = music.songbird.get(guild).ok_or_else(|| anyhow::anyhow!("ses bağlantısı yok"))?.lock().await.queue().current();
+        let handle = handle.ok_or_else(|| anyhow::anyhow!("sıra boş"))?;
+        let id = handle.uuid();
+        let fire = |notice, playing| {
+            let (music, handle) = (Arc::clone(&music.0), handle.clone());
+            async move {
+                let state = songbird::tracks::TrackState { playing, ..Default::default() };
+                let notifier = TrackNotifier { http: Arc::new(Http::new("")), music: Arc::downgrade(&music), notice };
+                notifier.act(&EventContext::Track(&[(&state, &handle)])).await;
+            }
+        };
+        let broken = || PlayMode::Errored(songbird::tracks::PlayError::Create(Arc::new(songbird::input::AudioStreamError::Unsupported)));
+
+        music.seeking.insert(id);
+        fire(TrackNotice::Failed, broken()).await;
+        fire(TrackNotice::Ended, broken()).await;
+        assert!(music.track_info(id).is_some());
+        fire(TrackNotice::Ended, PlayMode::Stop).await;
+        assert!(music.track_info(id).is_none());
+        Ok(())
     }
 
     #[test]
