@@ -1,5 +1,10 @@
 //! Merkezi gateway event yönlendiricisi. Her event ilgili modüle dağıtılır.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Mentionable, Message, RoleId};
 use tracing::{debug, info, warn};
 
@@ -105,6 +110,10 @@ async fn handle_inner(
             }
             let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
 
+            let (content, attachments, media) = scanned(msg);
+            if media.scan != 0 {
+                whats_new(msg.id, None, media.scan);
+            }
             let deleted = automod::inspect(
                 ctx,
                 data,
@@ -114,10 +123,10 @@ async fn handle_inner(
                     message_id: msg.id,
                     author: &msg.author,
                     roles,
-                    content: &msg.content,
+                    content: &content,
                     is_edit: false,
-                    media: media_of(&msg.attachments, &msg.embeds),
-                    attachments: &msg.attachments,
+                    media,
+                    attachments: &attachments,
                 },
             )
             .await?;
@@ -191,7 +200,6 @@ async fn handle_inner(
         // Mesajı gönderdikten sonra düzenleyerek filtreyi atlatmayı engeller.
         serenity::FullEvent::MessageUpdate {
             event: update,
-            new,
             ..
         } => {
             if let Some(guild_id) = update.guild_id {
@@ -213,6 +221,11 @@ async fn handle_inner(
                 .and_then(|m| m.as_deref())
                 .map_or(&[][..], |m| m.roles.as_slice());
 
+            // Discord bağlantı önizlemesi yüklenince de "düzenlendi" gönderir; aynı mesaj ikinci kez cezalandırılmasın.
+            let (edited, flagged) = whats_new(update.id, update.edited_timestamp, media.scan);
+            if !edited && !flagged {
+                return Ok(());
+            }
             automod::inspect(
                 ctx,
                 data,
@@ -229,17 +242,19 @@ async fn handle_inner(
                 },
             )
             .await?;
-            if update.content.is_some() && !author.bot {
+            if edited && update.content.is_some() && !author.bot {
+                let mut message = Message::default();
+                update.apply_to_message(&mut message);
                 let facts = Facts {
                     trigger: Trigger::MessageEdited,
                     channel: Some(update.channel_id.get()),
                     content,
                     member_roles: roles,
                     attachments: automations::attachment_bits(update.attachments.as_deref().unwrap_or_default()),
-                    is_reply: new.as_ref().is_some_and(|m| m.message_reference.is_some()),
+                    is_reply: message.message_reference.is_some(),
                     ..Facts::default()
                 };
-                automations::run(ctx, data, automations::Event { message: new.as_ref(), ..automations::Event::new(guild_id, author, facts) }).await;
+                automations::run(ctx, data, automations::Event { message: Some(&message), ..automations::Event::new(guild_id, author, facts) }).await;
             }
         }
         serenity::FullEvent::MessageDelete {
@@ -247,21 +262,13 @@ async fn handle_inner(
             deleted_message_id,
             guild_id: Some(guild_id),
         } => {
-            // Silinen mesaj serenity önbelleğinde kalır (silme olayı önbellekten düşürmez).
-            if let Some(msg) = ctx.cache.message(*channel_id, *deleted_message_id).map(|m| m.clone()).filter(|m| !m.author.bot) {
-                let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
-                let facts = Facts {
-                    trigger: Trigger::MessageDeleted,
-                    channel: Some(channel_id.get()),
-                    content: &msg.content,
-                    member_roles: roles,
-                    attachments: automations::attachment_bits(&msg.attachments),
-                    is_reply: msg.message_reference.is_some(),
-                    ..Facts::default()
-                };
-                automations::run(ctx, data, automations::Event::new(*guild_id, &msg.author, facts)).await;
+            let copy = eventlog::take_copy(data, *channel_id, *deleted_message_id).await;
+            if let Some(copy) = copy.as_ref().filter(|c| !c.bot) {
+                if automations::listens(data, *guild_id, Trigger::MessageDeleted).await {
+                    run_deleted(ctx, data, *guild_id, *channel_id, copy).await;
+                }
             }
-            eventlog::message_deleted(ctx, data, *guild_id, *channel_id, *deleted_message_id).await;
+            eventlog::message_deleted(ctx, data, *guild_id, *channel_id, *deleted_message_id, copy).await;
         }
         serenity::FullEvent::MessageDeleteBulk {
             channel_id,
@@ -625,6 +632,63 @@ async fn run_in_thread(ctx: &serenity::Context, data: &Data, event: automations:
 }
 
 /// Eklerin tür özeti (kısıtlı kanal denetimi için).
+/// "Mesaj silindiğinde" otomasyonları, mesajın Redis'teki kopyasıyla.
+async fn run_deleted(ctx: &serenity::Context, data: &Data, guild_id: GuildId, channel_id: ChannelId, copy: &eventlog::Remembered) {
+    let author = match serenity::UserId::new(copy.author_id.max(1)).to_user(ctx).await {
+        Ok(author) => author,
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Silinen mesajın yazarı alınamadı, otomasyon çalışmadı");
+            return;
+        }
+    };
+    let roles = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&author.id).map(|m| m.roles.clone())).unwrap_or_default();
+    let facts = Facts {
+        trigger: Trigger::MessageDeleted,
+        channel: Some(channel_id.get()),
+        content: &copy.content,
+        member_roles: &roles,
+        attachments: copy.attachments,
+        is_reply: copy.is_reply,
+        ..Facts::default()
+    };
+    automations::run(ctx, data, automations::Event::new(guild_id, &author, facts)).await;
+}
+
+/// Mesaj güncellemesinde yeni ne var: (üye düzenledi mi, içerik taraması yeni işaret koydu mu)? Discord bağlantı
+/// önizlemesi yüklenince ve mesaj sabitlenince de güncelleme gönderir; bunlar eski düzenleme zamanını taşır.
+fn whats_new(id: serenity::MessageId, edited: Option<serenity::Timestamp>, scan: u64) -> (bool, bool) {
+    type Seen = (Option<serenity::Timestamp>, u64, Instant);
+    static SEEN: LazyLock<DashMap<serenity::MessageId, Seen>> = LazyLock::new(DashMap::new);
+    const RECENT: Duration = Duration::from_secs(600);
+    if SEEN.len() > 1_000 {
+        SEEN.retain(|_, seen| seen.2.elapsed() < RECENT);
+    }
+    let edited = edited.filter(|at| at.unix_timestamp() > serenity::Timestamp::now().unix_timestamp() - 600);
+    let mut seen = SEEN.entry(id).or_insert((None, 0, Instant::now()));
+    let new = (edited.is_some() && edited != seen.0, scan & !seen.1 != 0);
+    *seen = (edited.or(seen.0), seen.1 | scan, Instant::now());
+    new
+}
+
+/// Otomatik moderasyonun bakacağı metin, ekler ve medya: iletilen mesajın içeriği de sayılır, yoksa yasaklı davet
+/// ya da resim başka yerden iletilerek paylaşılabilirdi.
+fn scanned(msg: &serenity::Message) -> (Cow<'_, str>, Cow<'_, [serenity::Attachment]>, crate::automod::rules::Media) {
+    if msg.message_snapshots.is_empty() {
+        return (Cow::Borrowed(&msg.content), Cow::Borrowed(&msg.attachments), media_of(&msg.attachments, &msg.embeds));
+    }
+    let (mut content, mut attachments, mut embeds) = (msg.content.clone(), msg.attachments.clone(), msg.embeds.clone());
+    for forwarded in &msg.message_snapshots {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&forwarded.content);
+        attachments.extend_from_slice(&forwarded.attachments);
+        embeds.extend_from_slice(&forwarded.embeds);
+    }
+    let media = media_of(&attachments, &embeds);
+    (Cow::Owned(content), Cow::Owned(attachments), media)
+}
+
 fn media_of(attachments: &[serenity::Attachment], embeds: &[serenity::Embed]) -> crate::automod::rules::Media {
     use crate::automod::rules::scan;
     let mut media = crate::automod::rules::Media::default();
@@ -848,4 +912,34 @@ pub async fn levelup_card(data: &Data, guild_id: serenity::GuildId, user: &seren
 /// Müzik kartının sahibi çalar (yardımcı botun kartı yardımcıyı yönetir).
 fn card_owner(data: &Data, guild_id: Option<serenity::GuildId>, message: serenity::MessageId) -> &crate::music::Music {
     guild_id.and_then(|g| data.players().find(|p| p.owns_card(g, message))).unwrap_or(&data.music)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_edits_and_new_flags_are_news() {
+        let id = serenity::MessageId::new(77);
+        let now = serenity::Timestamp::now().unix_timestamp();
+        let at = |secs: i64| serenity::Timestamp::from_unix_timestamp(now + secs).ok();
+        assert_eq!(whats_new(id, None, 0), (false, false), "bağlantı önizlemesi");
+        assert_eq!(whats_new(id, at(0), 0), (true, false), "düzenleme");
+        assert_eq!(whats_new(id, at(0), 0), (false, false), "düzenlenen mesajın önizlemesi");
+        assert_eq!(whats_new(id, at(5), 4), (true, true), "ikinci düzenleme");
+        assert_eq!(whats_new(id, at(5), 4), (false, false), "aynı işaret");
+        assert_eq!(whats_new(serenity::MessageId::new(78), at(-86_400), 0), (false, false), "eskiden düzenlenmiş mesaj sabitlendi");
+    }
+
+    #[test]
+    fn forwarded_content_is_scanned() -> anyhow::Result<()> {
+        let mut msg = Message::default();
+        msg.message_snapshots.push(serde_json::from_value(serde_json::json!({
+            "content": "gel discord.gg/abc", "timestamp": "2026-12-22T10:00:00Z", "edited_timestamp": null, "mentions": [], "embeds": [], "type": 0,
+            "attachments": [{ "id": "1", "filename": "a.png", "size": 5, "url": "u", "proxy_url": "u", "content_type": "image/png" }]
+        }))?);
+        let (content, attachments, media) = scanned(&msg);
+        assert_eq!((content.as_ref(), attachments.len(), media.images), ("gel discord.gg/abc", 1, 1));
+        Ok(())
+    }
 }

@@ -16,17 +16,17 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Mentionable as _, MessageId, UserId};
-use tracing::{info, warn};
+use tracing::info;
 
-use super::extra::punish;
+use super::extra::{claim_punishment, punish, recently_punished};
 use super::rules::{scan, ModSettings};
 use super::Candidate;
 use crate::data::Data;
 
 /// Yayılan resimlerin bakıldığı süre.
 const SPREAD_WINDOW: Duration = Duration::from_secs(120);
-/// Üye başına tutulan son resimli mesaj sayısı.
-const RECENT_PER_MEMBER: usize = 8;
+/// Üye başına tutulan son resimli mesaj sayısı (panelde seçilebilen en büyük kanal sayısından, 10'dan büyük olmalı).
+const RECENT_PER_MEMBER: usize = 20;
 
 /// Resim ve ekran görüntüsü dolandırıcılığında geçen ifadeler (küçük harf). Tek başına yetmez; en az 2 resimle birlikte aranır
 /// (tek resimle "@everyone bakın" yazan sıradan üye yakalanmasın).
@@ -137,21 +137,28 @@ pub async fn check(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, se
         return false;
     }
     let Some((sign, copies)) = detect(msg, settings, nsfw_channel) else {
-        return false;
+        // Ceza uygulanırken yoldaki son resimler de silinir.
+        return recently_punished(msg.guild_id, msg.author.id)
+            && print(msg.attachments).is_some()
+            && super::remove(ctx, data, msg.channel_id, msg.message_id, Some("Ele geçirilmiş hesap kalkanı")).await;
     };
     let reason = sign.reason();
+    // Aynı anda gelen kopyalar yalnız silinir; ceza, DM ve uyarı bir kez.
+    let first = claim_punishment(msg.guild_id, msg.author.id);
+    RECENT.remove(&(msg.guild_id, msg.author.id));
     let mut targets = copies;
     if !targets.contains(&(msg.channel_id, msg.message_id)) {
         targets.push((msg.channel_id, msg.message_id));
     }
     let mut deleted = 0;
     for (channel, message) in &targets {
-        match crate::net::twice(|| ctx.http.delete_message(*channel, *message, Some(reason))).await {
-            Err(e) if !crate::net::missing(&e) => warn!(guild = %msg.guild_id, error = %e, "Kalkan: mesaj silinemedi"),
-            _ => deleted += 1,
+        if super::remove(ctx, data, *channel, *message, Some(reason)).await {
+            deleted += 1;
         }
     }
-    RECENT.remove(&(msg.guild_id, msg.author.id));
+    if !first {
+        return true;
+    }
     let action = settings.hijack_action;
     let outcome = punish(ctx, data, msg, settings, action, reason, reason).await;
     info!(guild = %msg.guild_id, user = %msg.author.id, sign = ?sign, action = action.code(), "Ele geçirilmiş hesap kalkanı tetiklendi");
@@ -190,6 +197,14 @@ mod tests {
         // Farklı resimli mesaj (7) silinecekler listesine girmez.
         assert_eq!(copies.len(), 4);
         assert!(!copies.iter().any(|(_, id)| *id == m(3)));
+    }
+
+    /// Panelde seçilebilen en büyük sınır (10 kanal) da tetiklenmeli.
+    #[test]
+    fn highest_limit_still_fires() {
+        let (g, u) = (GuildId::new(92), UserId::new(1));
+        let fired: Vec<bool> = (1..=10).map(|c| spread(g, u, ChannelId::new(c), MessageId::new(c), 42, 10).is_some()).collect();
+        assert_eq!(fired.iter().position(|f| *f), Some(9));
     }
 
     #[test]

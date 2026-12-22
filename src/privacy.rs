@@ -268,7 +268,7 @@ pub const POLICY_TR: &str = "\
 
 ## Mesaj içerikleri
 Mesajlar kalıcı olarak saklanmaz. İstisnalar:
-- Sunucuda kayıt kanalı ve \"mesaj silindi\" kaydı açıksa, silinen mesajı kayda yazabilmek için mesajların bir kopyası **en fazla 6 saat** bellekte (Redis) tutulur.
+- Sunucuda kayıt kanalı ve \"mesaj silindi\" kaydı ya da \"mesaj silindiğinde\" otomasyonu açıksa, silinen mesajı kayda yazabilmek ve otomasyonu çalıştırabilmek için mesajların bir kopyası **en fazla 6 saat** bellekte (Redis) tutulur.
 - Yapay zekâ sohbetinde kanalın son mesajları, sohbetin devamı için **1 saat** tutulur.
 - Otomatik moderasyon, spam ve tekrar tespiti için kısa süreli sayaçlar tutar (dakikalar).
 - \"Yetkiliye bildir\" ile bildirilen ve otomatik moderasyona takılan mesajların bir kopyası, yetkililer kaydı kapatana kadar paneldeki gelen kutusunda durur (bildirimler en fazla **90 gün**, otomatik moderasyon kayıtları **7 gün**).
@@ -303,7 +303,7 @@ pub const POLICY_EN: &str = "\
 
 ## Message content
 Messages are not stored permanently. Exceptions:
-- If a server has a log channel with \"message deleted\" logging on, a copy of messages is kept in memory (Redis) for **at most 6 hours** so deleted messages can be logged.
+- If a server has a log channel with \"message deleted\" logging on or a \"message deleted\" automation, a copy of messages is kept in memory (Redis) for **at most 6 hours** so deleted messages can be logged and the automation can run.
 - If a server admin includes messages when taking a backup, the **last 20 messages** of each text channel (author, name, avatar, content, attachment links) stay in the backup until it is deleted. `/info delete-my-data` also removes your messages from every backup.
 - In AI chat, the channel's recent messages are kept for **1 hour** to continue the conversation.
 - Auto-moderation keeps short-lived counters (minutes) for spam and repetition checks.

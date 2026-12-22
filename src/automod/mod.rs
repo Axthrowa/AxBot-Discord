@@ -477,19 +477,22 @@ async fn notice(ctx: &serenity::Context, channel_id: ChannelId, text: String) {
 }
 
 async fn delete(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>) -> bool {
-    let deleted = crate::net::twice(|| msg.channel_id.delete_message(&ctx.http, msg.message_id)).await;
-    // Mesaj zaten yoksa (üye kendisi ya da başka bot sildi) uyarı ve ceza yine uygulanır.
-    if let Some(e) = deleted.err().filter(|e| !crate::net::missing(e)) {
-        warn!(
-            guild = %msg.guild_id,
-            channel = %msg.channel_id,
-            error = %e,
-            "Auto-mod mesajı silemedi (botun 'Mesajları Yönet' izni var mı?)"
-        );
-        return false;
+    remove(ctx, data, msg.channel_id, msg.message_id, None).await
+}
+
+/// Mesajı siler; olay kaydı onu ayrıca "silindi" diye yazmaz. Mesaj zaten yoksa (üye kendisi ya da başka bot sildi)
+/// silinmiş sayılır: uyarı ve ceza yine uygulanır.
+async fn remove(ctx: &serenity::Context, data: &Data, channel: ChannelId, message: MessageId, reason: Option<&str>) -> bool {
+    // Silme olayı Discord'un cevabından önce gelebilir: önce işaretlenir.
+    data.automod.mark_deleted(message);
+    match crate::net::twice(|| ctx.http.delete_message(channel, message, reason)).await {
+        Err(e) if !crate::net::missing(&e) => {
+            data.automod.recently_deleted.remove(&message);
+            warn!(channel = %channel, error = %e, "Auto-mod mesajı silemedi (botun 'Mesajları Yönet' izni var mı?)");
+            false
+        }
+        _ => true,
     }
-    data.automod.mark_deleted(msg.message_id);
-    true
 }
 
 /// Kısıtlı kanala uymayan mesajı siler; ayara göre kanalda ve/veya özelden haber verir.
@@ -530,7 +533,8 @@ async fn enforce(
     settings: &ModSettings,
 ) -> anyhow::Result<bool> {
     let deleted = action.deletes() && delete(ctx, data, msg).await;
-    if action.deletes() && !deleted {
+    // Dolandırıcı bağlantıda mesaj silinemese de uyarı ve susturma uygulanır: hesap başka kanallara da yazıyordur.
+    if action.deletes() && !deleted && violation != Violation::Phishing {
         return Ok(false);
     }
 

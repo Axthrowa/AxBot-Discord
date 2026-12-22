@@ -1291,6 +1291,11 @@ async fn fetch_message(ctx: &serenity::Context, guild_id: GuildId, channel: Chan
 }
 
 /// Olaya uyan otomasyonları çalıştırır.
+/// Sunucuda bu tetikleyiciyle açık bir kural var mı?
+pub async fn listens(data: &Data, guild_id: GuildId, trigger: Trigger) -> bool {
+    data.settings.get::<AutomationSettings>(&data.db, guild_id).await.is_ok_and(|s| s.automations.iter().any(|a| a.enabled && a.trigger == trigger))
+}
+
 pub async fn run(ctx: &serenity::Context, data: &Data, event: Event<'_>) {
     run_with_target(ctx, data, event, None).await;
 }

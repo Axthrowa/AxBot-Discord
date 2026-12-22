@@ -234,7 +234,7 @@ pub async fn gizlilik(ctx: Context<'_>) -> Result<(), Error> {
     let link = ctx.data().public_url.public().map(|base| format!("\n\n📄 Tam metin: {}/gizlilik · English: {}/privacy", base.trim_end_matches('/'), base.trim_end_matches('/')));
     let text = format!(
         "**Tutulanlar:** Discord kimlikleri, XP/seviye, ekonomi, başarımlar, doğum günü (verirsen), çalma listelerin, moderasyon ve bilet kayıtları, sunucu ayarları.\n\
-         **Mesajlar saklanmaz.** İstisna: silinen mesaj kaydı açık sunucularda kopya en fazla 6 saat, yapay zekâ sohbetinde son mesajlar 1 saat tutulur. \
+         **Mesajlar saklanmaz.** İstisna: silinen mesaj kaydı ya da otomasyonu açık sunucularda kopya en fazla 6 saat, yapay zekâ sohbetinde son mesajlar 1 saat tutulur. \
          Yapay zekâya yazdığın mesaj cevap için yapay zekâ sağlayıcısına gönderilir.\n\
          **Silme:** `/bilgi verilerimi-sil` kendi verini, sunucu sahibi `/bilgi sunucu-verisini-sil` sunucunun verisini siler. \
          Bot sunucudan çıkarılıp {} gün içinde geri eklenmezse sunucu verisi kendiliğinden silinir.{}",

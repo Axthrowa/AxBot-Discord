@@ -16,8 +16,10 @@ use super::rules::{BlockedImage, HoneypotAction, ModSettings};
 use super::Candidate;
 use crate::data::Data;
 
-/// Üye başına tutulan son mesaj özetleri (kanallar arası spam için).
-const RECENT_PER_MEMBER: usize = 5;
+/// Üye başına tutulan son mesaj özetleri (kanallar arası spam için; panelde seçilebilen en büyük kanal sayısından, 10'dan büyük olmalı).
+const RECENT_PER_MEMBER: usize = 20;
+/// Tuzak / kalkan cezasından sonra aynı üyenin yoldaki mesajlarının yeniden cezalandırılmadığı süre.
+const PUNISH_ONCE: Duration = Duration::from_secs(30);
 /// İndirilip özeti alınacak en büyük resim.
 pub const MAX_IMAGE_BYTES: u32 = 8 * 1024 * 1024;
 /// Özel regex kalıbının derlenmiş en büyük boyutu (aşırı büyük / yavaş kalıpları reddeder).
@@ -28,6 +30,30 @@ static RECENT: LazyLock<DashMap<(GuildId, UserId), Recent>> = LazyLock::new(Dash
 /// Sunucu başına derlenmiş kalıplar: (kalıpların özeti, derleme sonucu).
 type Compiled = (u64, Option<Arc<RegexSet>>);
 static REGEXES: LazyLock<DashMap<GuildId, Compiled>> = LazyLock::new(DashMap::new);
+
+static PUNISHED: LazyLock<DashMap<(GuildId, UserId), Instant>> = LazyLock::new(DashMap::new);
+
+/// Üyeye tuzak / kalkan cezası son 30 saniyede uygulandı mı?
+pub fn recently_punished(guild: GuildId, user: UserId) -> bool {
+    PUNISHED.get(&(guild, user)).is_some_and(|at| at.elapsed() < PUNISH_ONCE)
+}
+
+/// Cezayı üstlenir. `false`: aynı anda gelen başka mesajı için zaten uygulanıyor (ikinci atma "uygulanamadı" diye bildirilirdi).
+pub fn claim_punishment(guild: GuildId, user: UserId) -> bool {
+    if PUNISHED.len() > 1_000 {
+        PUNISHED.retain(|_, at| at.elapsed() < PUNISH_ONCE);
+    }
+    let mut first = false;
+    let mut at = PUNISHED.entry((guild, user)).or_insert_with(|| {
+        first = true;
+        Instant::now()
+    });
+    if at.elapsed() >= PUNISH_ONCE {
+        *at = Instant::now();
+        first = true;
+    }
+    first
+}
 
 fn text_hash(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -161,13 +187,11 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
     }
     let (guild_id, user) = (msg.guild_id, msg.author.id);
     let reason = "Tuzak kanala yazdı (ele geçirilmiş hesap ya da bot şüphesi)";
-    let deleted = match crate::net::twice(|| ctx.http.delete_message(msg.channel_id, msg.message_id, Some(reason))).await {
-        Err(e) if !crate::net::missing(&e) => {
-            warn!(guild = %guild_id, error = %e, "Tuzak kanal mesajı silinemedi");
-            false
-        }
-        _ => true,
-    };
+    let first = claim_punishment(guild_id, user);
+    let deleted = super::remove(ctx, data, msg.channel_id, msg.message_id, Some(reason)).await;
+    if !first {
+        return true;
+    }
     let action = settings.honeypot_action;
     let outcome = punish(ctx, data, msg, settings, action, reason, "yalnız botları yakalamak için açılmış bir kanala yazdın").await;
     info!(guild = %guild_id, user = %user, action = action.code(), "Tuzak kanal tetiklendi");
@@ -254,6 +278,16 @@ async fn quarantine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punishment_is_claimed_once() {
+        let (g, u) = (GuildId::new(78), UserId::new(1));
+        assert!(!recently_punished(g, u));
+        assert!(claim_punishment(g, u));
+        assert!(!claim_punishment(g, u), "aynı anda gelen ikinci mesaj");
+        assert!(recently_punished(g, u));
+        assert!(claim_punishment(g, UserId::new(2)));
+    }
 
     #[test]
     fn cross_channel_needs_distinct_channels() {

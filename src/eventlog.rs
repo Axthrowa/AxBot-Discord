@@ -16,6 +16,7 @@ use poise::serenity_prelude::{
 };
 use tracing::warn;
 
+use crate::automations;
 use crate::automod::rules::ModSettings;
 use crate::data::Data;
 use crate::modlog::user_line;
@@ -139,6 +140,7 @@ pub async fn message_deleted(
     guild_id: GuildId,
     channel_id: ChannelId,
     message_id: MessageId,
+    copy: Option<Remembered>,
 ) {
     // Auto-mod silmeleri zaten moderasyon loguna düşüyor.
     if data.automod.take_deleted(message_id) {
@@ -149,7 +151,7 @@ pub async fn message_deleted(
         return;
     }
     // Mesajın kısaltılmış kopyası Redis'te (bkz. `remember`); bellekte tam mesaj tutulmaz.
-    let saved = match recall(data, channel_id, message_id, true).await {
+    let saved = match copy {
         Some(r) if r.bot && log.settings.log.skip_bots => return,
         Some(r) => Some((format!("<@{}> ({})", r.author_id, r.author), r.author_id, r.content, r.files)),
         None => None,
@@ -186,30 +188,33 @@ const REMEMBER_SECS: u64 = 6 * 3600;
 const REMEMBER_CHARS: usize = 500;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Remembered {
-    author_id: u64,
+pub struct Remembered {
+    pub author_id: u64,
     author: String,
-    content: String,
+    pub content: String,
     files: Vec<String>,
     #[serde(default)]
-    bot: bool,
+    pub bot: bool,
+    /// `automations::attachment_bits`
+    #[serde(default)]
+    pub attachments: u8,
+    #[serde(default)]
+    pub is_reply: bool,
 }
 
 fn remembered_key(channel: ChannelId, message: MessageId) -> String {
     format!("silinen:{channel}:{message}")
 }
 
-/// Kayıt kanalı ve "mesaj silindi" ya da "mesaj düzenlendi" olayı açıksa mesajın kısaltılmış kopyası 6 saat
-/// Redis'te tutulur. Başka kanalların mesajı hiç saklanmaz; bot yeniden başlasa da kopya kalır.
+/// Kayıt kanalı ve "mesaj silindi" ya da "mesaj düzenlendi" olayı açıksa, ya da "mesaj silindiğinde" otomasyonu varsa
+/// mesajın kısaltılmış kopyası 6 saat Redis'te tutulur. Başka kanalların mesajı hiç saklanmaz; bot yeniden başlasa da kopya kalır.
 pub async fn remember(data: &Data, guild_id: GuildId, msg: &Message) {
     let log = match target(data, guild_id, "message_delete").await {
-        Some(log) => log,
-        None => match target(data, guild_id, "message_edit").await {
-            Some(log) => log,
-            None => return,
-        },
+        Some(log) => Some(log),
+        None => target(data, guild_id, "message_edit").await,
     };
-    if log.settings.log.ignores(msg.channel_id.get()) || log.skips_bot(&msg.author) {
+    let logged = log.is_some_and(|log| !log.settings.log.ignores(msg.channel_id.get()) && !log.skips_bot(&msg.author));
+    if !logged && !automations::listens(data, guild_id, automations::Trigger::MessageDeleted).await {
         return;
     }
     let copy = Remembered {
@@ -218,6 +223,8 @@ pub async fn remember(data: &Data, guild_id: GuildId, msg: &Message) {
         content: msg.content.chars().take(REMEMBER_CHARS).collect(),
         files: msg.attachments.iter().map(|a| a.filename.clone()).collect(),
         bot: msg.author.bot,
+        attachments: automations::attachment_bits(&msg.attachments),
+        is_reply: msg.message_reference.is_some(),
     };
     store(data, msg.channel_id, msg.id, &copy).await;
 }
@@ -232,10 +239,14 @@ async fn store(data: &Data, channel: ChannelId, message: MessageId, copy: &Remem
     }
 }
 
-/// Redis'teki kopyayı okur; `take` ise siler (silinen mesaj bir kez yazılır).
-async fn recall(data: &Data, channel: ChannelId, message: MessageId, take: bool) -> Option<Remembered> {
+/// Silinen mesajın kopyasını okuyup siler (bir kez kullanılır).
+pub async fn take_copy(data: &Data, channel: ChannelId, message: MessageId) -> Option<Remembered> {
+    recall(data, channel, message, "GETDEL").await
+}
+
+async fn recall(data: &Data, channel: ChannelId, message: MessageId, command: &str) -> Option<Remembered> {
     let mut conn = data.redis.clone();
-    let raw: Option<String> = redis::cmd(if take { "GETDEL" } else { "GET" }).arg(remembered_key(channel, message)).query_async(&mut conn).await.ok()?;
+    let raw: Option<String> = redis::cmd(command).arg(remembered_key(channel, message)).query_async(&mut conn).await.ok()?;
     serde_json::from_str(&raw?).ok()
 }
 
@@ -259,7 +270,7 @@ pub async fn messages_bulk_deleted(
 
 pub async fn message_edited(ctx: &serenity::Context, data: &Data, guild_id: GuildId, event: &MessageUpdateEvent) {
     let Some(new_content) = event.content.as_ref() else { return };
-    let Some(mut old) = recall(data, event.channel_id, event.id, false).await else { return };
+    let Some(mut old) = recall(data, event.channel_id, event.id, "GET").await else { return };
     let new_short: String = new_content.chars().take(REMEMBER_CHARS).collect();
     // İçerik değişmediyse (ör. sadece link önizlemesi eklendi) loglanmaz.
     if old.content == new_short {
