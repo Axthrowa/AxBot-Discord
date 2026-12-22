@@ -279,7 +279,7 @@ pub async fn grind(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id:
         Grind::Beg => (pick(BEGS), i64::try_from(rand_util::below(61))?),
     };
     let change = if change > 0 { change + boost_extra(settings, change).0 } else { change };
-    let wallet = super::add(db, guild_id, user, change).await?;
+    let wallet = crate::cache::or_forget(redis, &key, super::add(db, guild_id, user, change).await).await?;
     Ok(GrindResult::Done(text, change, wallet))
 }
 

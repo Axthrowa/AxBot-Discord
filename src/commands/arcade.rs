@@ -590,18 +590,20 @@ pub async fn baskin(ctx: Context<'_>) -> Result<(), Error> {
     if total >= BOSS_HP {
         return reply_private(ctx, format!("{emoji} **{name}** bu hafta yenildi! Yeni boss Pazartesi gelir.")).await;
     }
-    let cooldown: Option<String> = redis::cmd("SET").arg(format!("baskin-cd:{guild}:{user}")).arg(1).arg("NX").arg("EX").arg(3600).query_async(&mut conn).await.unwrap_or(None);
+    let wait_key = format!("baskin-cd:{guild}:{user}");
+    let cooldown: Option<String> = redis::cmd("SET").arg(&wait_key).arg(1).arg("NX").arg("EX").arg(3600).query_async(&mut conn).await?;
     if cooldown.is_none() {
         return reply_private(ctx, format!("⏳ Saatte bir vurabilirsin.\n{emoji} **{name}**\n{}", bar(total))).await;
     }
     let crit = crate::rand_util::below(10) == 0;
     let damage = (50 + crate::rand_util::below(201) as i64) * if crit { 2 } else { 1 };
-    let (now,): (i64,) = redis::pipe()
+    let hit: redis::RedisResult<(i64,)> = redis::pipe()
         .cmd("HINCRBY").arg(&key).arg("toplam").arg(damage)
         .cmd("HINCRBY").arg(&key).arg(user.get()).arg(damage).ignore()
         .cmd("EXPIRE").arg(&key).arg(14 * 86_400).ignore()
         .query_async(&mut conn)
-        .await?;
+        .await;
+    let (now,) = crate::cache::or_forget(&ctx.data().redis, &wait_key, hit).await?;
     let hit = format!("{} {} **{damage}** hasar verdi{}!", user.mention(), emoji, if crit { " (kritik 💥)" } else { "" });
     if now < BOSS_HP || now - damage >= BOSS_HP {
         ctx.send(CreateReply::default().embed(game_embed(&format!("{emoji} {name}"), format!("{hit}\n{}", bar(now))))).await?;

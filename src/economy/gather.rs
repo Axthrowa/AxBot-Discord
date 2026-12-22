@@ -113,7 +113,7 @@ pub async fn gather(db: &PgPool, redis: &ConnectionManager, guild_id: GuildId, u
     };
     let span = u64::try_from(found.max - found.min + 1).unwrap_or(1);
     let amount = found.min + i64::try_from(crate::rand_util::below(span)).unwrap_or(0);
-    let wallet = super::add(db, guild_id, user, amount).await?;
+    let wallet = crate::cache::or_forget(redis, &key, super::add(db, guild_id, user, amount).await).await?;
     Ok(Outcome::Found { find: found, amount, wallet })
 }
 
@@ -134,6 +134,20 @@ mod tests {
             }
         }
         assert!(pick(&[], 0).is_none());
+    }
+
+    /// `cargo test live_unpaid_job_does_not_wait -- --ignored` (`REDIS_URL` ve `DATABASE_URL` gerekir; yalnız kendi deneme anahtarını yazar).
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerekir"]
+    async fn live_unpaid_job_does_not_wait() -> anyhow::Result<()> {
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let db = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+        db.close().await;
+        let (guild, user) = (GuildId::new(1), UserId::new(crate::rand_util::random_u64() >> 1 | 1));
+        for _ in 0..2 {
+            assert!(gather(&db, &redis, guild, user, Job::Fishing).await.is_err(), "ödenmeyen iş bekleme başlatmaz");
+        }
+        Ok(())
     }
 
     #[test]

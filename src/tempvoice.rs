@@ -161,10 +161,15 @@ struct Room {
 #[derive(Default, Clone)]
 pub struct TempVoice {
     rooms: Arc<DashMap<ChannelId, Room>>,
-    lock: Arc<Mutex<()>>,
+    /// Sunucu başına: bir sunucunun yavaş oda açması diğerlerini bekletmez.
+    locks: Arc<DashMap<GuildId, Arc<Mutex<()>>>>,
 }
 
 impl TempVoice {
+    fn lock(&self, guild: GuildId) -> Arc<Mutex<()>> {
+        Arc::clone(&self.locks.entry(guild).or_default())
+    }
+
     /// Açılışta önceki odaları yükler (boş olanlar ilk ses olayında silinir).
     pub async fn load(&self, db: &PgPool) -> anyhow::Result<()> {
         let rows: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT channel_id, guild_id, owner_id FROM temp_voice_channels")
@@ -222,7 +227,8 @@ impl TempVoice {
         if let Some(mut room) = new.channel_id.and_then(|c| self.rooms.get_mut(&c)) {
             room.used = true;
         }
-        let _guard = self.lock.lock().await;
+        let lock = self.lock(guild_id);
+        let _guard = lock.lock().await;
         if let (Some(hub), Some(joined)) = (hub, new.channel_id) {
             if hub == joined {
                 let defaults = data.settings.get::<TempVoiceSettings>(&data.db, guild_id).await.unwrap_or_default();
@@ -335,7 +341,8 @@ impl TempVoice {
     }
 
     pub async fn clean(&self, ctx: &serenity::Context, db: &PgPool, guild_id: GuildId) -> usize {
-        let _guard = self.lock.lock().await;
+        let lock = self.lock(guild_id);
+        let _guard = lock.lock().await;
         self.sweep(ctx, db, guild_id).await
     }
 
@@ -555,7 +562,8 @@ pub async fn handle_component(ctx: &serenity::Context, data: &Data, interaction:
         let defaults = data.settings.get::<TempVoiceSettings>(&data.db, guild_id).await.unwrap_or_default();
         // Düğmeye iki kez basılırsa iki oda açılmasın.
         let opened = {
-            let _guard = data.tempvoice.lock.lock().await;
+            let lock = data.tempvoice.lock(guild_id);
+            let _guard = lock.lock().await;
             data.tempvoice.open_room(ctx, &data.db, &defaults, guild_id, hub, user, interaction.member.as_ref()).await
         };
         let channel_id = match opened {

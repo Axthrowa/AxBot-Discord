@@ -48,7 +48,8 @@ pub async fn run(ctx: Context<'_>) -> Result<(), Error> {
         return reply_private(ctx, format!("🚓 Banka alarmda; **{}** sonra yeni bir soygun planlanabilir.", economy::format_wait(Duration::from_secs(u64::try_from(left).unwrap_or(0))))).await;
     }
     // Başlatan ilk üyedir; payını yatıramıyorsa soygun başlamaz ve bekleme geri alınır.
-    let Some(hold) = data.scheduler.place_bet(guild_id, ctx.author().id, STAKE).await? else {
+    let hold = data.scheduler.place_bet(guild_id, ctx.author().id, STAKE).await;
+    let Some(hold) = crate::cache::or_forget(&data.redis, &key, hold).await? else {
         let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
         return reply_private(ctx, format!("Soygun için cüzdanında en az {} olmalı (giriş payı).", cash(guild_id, STAKE))).await;
     };

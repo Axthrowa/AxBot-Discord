@@ -188,6 +188,10 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
 pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings, action: HoneypotAction, reason: &str, why: &str) -> String {
     let (guild_id, user) = (msg.guild_id, msg.author.id);
     let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    // Karantina rolü seçilmemişse üye atılır (tuzak boşa çıkmasın).
+    let role = settings.quarantine_role.filter(|r| *r != 0).map(serenity::RoleId::new);
+    let action = if action == HoneypotAction::Quarantine && role.is_none() { HoneypotAction::Kick } else { action };
+    let mut notice = None;
     if action != HoneypotAction::Delete {
         let dm = format!(
             "🛡️ **{guild_name}** sunucusunda {why}; bu yüzden {}. \
@@ -198,24 +202,30 @@ pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, s
                 _ => "sunucudan çıkarıldın",
             }
         );
-        if let Err(e) = msg.author.direct_message(ctx, serenity::CreateMessage::new().content(dm)).await {
-            debug!(user = %user, error = %e, "Ceza DM'i gönderilemedi");
-        }
+        notice = msg
+            .author
+            .direct_message(ctx, serenity::CreateMessage::new().content(dm))
+            .await
+            .inspect_err(|e| debug!(user = %user, error = %e, "Ceza DM'i gönderilemedi"))
+            .ok();
     }
-    let applied = match action {
-        HoneypotAction::Kick => crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user, reason)).await.map(|()| Some(crate::moderation::ModAction::Kick)).map_err(anyhow::Error::from),
-        HoneypotAction::Ban => {
+    let applied = match (action, role) {
+        (HoneypotAction::Quarantine, Some(role)) => quarantine(ctx, data, guild_id, user, role, reason).await,
+        (HoneypotAction::Kick | HoneypotAction::Quarantine, _) => crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user, reason)).await.map(|()| Some(crate::moderation::ModAction::Kick)).map_err(anyhow::Error::from),
+        (HoneypotAction::Ban, _) => {
             // Üyenin eski süreli yasağının bitişi bu yasağı kaldırmasın.
             let ban = crate::net::twice(|| guild_id.ban_with_reason(&ctx.http, user, 1, reason));
             data.scheduler.ban_until(guild_id, user, None, ban).await.and_then(|done| Ok(done.map(|()| Some(crate::moderation::ModAction::Ban))?))
         }
-        HoneypotAction::Quarantine => quarantine(ctx, data, guild_id, user, settings, reason).await,
-        HoneypotAction::Delete => Ok(None),
+        (HoneypotAction::Delete, _) => Ok(None),
     };
     let case = match applied {
         Ok(case) => case,
         Err(e) => {
             warn!(guild = %guild_id, user = %user, error = %e, "Otomatik ceza uygulanamadı");
+            if let Some(e) = e.downcast_ref::<serenity::Error>() {
+                crate::moderation::take_back(&ctx.http, notice, e).await;
+            }
             return format!("⚠️ **{}** UYGULANAMADI (botun izinleri ve rol sırası kontrol edilmeli), elle müdahale edin", action.label());
         }
     };
@@ -232,14 +242,9 @@ async fn quarantine(
     data: &Data,
     guild_id: GuildId,
     user: UserId,
-    settings: &ModSettings,
+    role: serenity::RoleId,
     reason: &str,
 ) -> anyhow::Result<Option<crate::moderation::ModAction>> {
-    let Some(role) = settings.quarantine_role.filter(|r| *r != 0).map(serenity::RoleId::new) else {
-        // Karantina rolü seçilmemişse üye atılır (tuzak boşa çıkmasın).
-        crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user, reason)).await?;
-        return Ok(Some(crate::moderation::ModAction::Kick));
-    };
     let member = crate::net::twice(|| guild_id.member(ctx, user)).await?;
     let applied = crate::quarantine::apply(&ctx.cache, &ctx.http, &data.db, guild_id, &member, role, reason).await?;
     // Zaten karantinadaysa yeni vaka açılmaz.

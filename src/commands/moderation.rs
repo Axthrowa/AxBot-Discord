@@ -75,13 +75,12 @@ pub(super) async fn do_ban(ctx: Context<'_>, user: User, reason: Option<String>,
     };
     // Buradan sonra birkaç Discord isteği yapılır (DM, işlem, log); 3 sn sınırını aşmamak için erteleriz.
     ctx.defer().await?;
-    if in_guild {
-        notify(ctx, &user, ModAction::Ban, reason.as_deref(), length).await;
-    }
+    let notice = if in_guild { notify(ctx, &user, ModAction::Ban, reason.as_deref(), length).await } else { None };
 
     let until = length.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
     let ban = twice(|| guild_id.ban_with_reason(ctx.http(), user.id, delete_days, reason.as_deref().unwrap_or(DEFAULT_REASON)));
     if let Err(e) = ctx.data().scheduler.ban_until(guild_id, user.id, until, ban).await? {
+        moderation::take_back(ctx.http(), notice, &e).await;
         return reply_private(ctx, discord_error(&e)).await;
     }
 
@@ -150,10 +149,11 @@ pub(super) async fn do_kick(ctx: Context<'_>, member: Member, reason: Option<Str
     }
     // Buradan sonra birkaç Discord isteği yapılır (DM, işlem, log); 3 sn sınırını aşmamak için erteleriz.
     ctx.defer().await?;
-    notify(ctx, &member.user, ModAction::Kick, reason.as_deref(), None).await;
+    let notice = notify(ctx, &member.user, ModAction::Kick, reason.as_deref(), None).await;
 
     let result = twice(|| guild_id.kick_with_reason(ctx.http(), member.user.id, reason.as_deref().unwrap_or(DEFAULT_REASON))).await;
     if let Err(e) = result {
+        moderation::take_back(ctx.http(), notice, &e).await;
         return reply_private(ctx, discord_error(&e)).await;
     }
 
@@ -417,8 +417,8 @@ async fn auto_punish(ctx: Context<'_>, guild_id: GuildId, member: &Member, case:
         return Ok(());
     };
     let reason = moderation::auto::punishment_reason(count);
-    notify(ctx, &member.user, rule.punishment.action(), Some(&reason), rule.duration).await;
-    let outcome = moderation::auto::apply_punishment(ctx.serenity_context(), data, guild_id, &member.user, &rule, count).await?;
+    let notice = notify(ctx, &member.user, rule.punishment.action(), Some(&reason), rule.duration).await;
+    let outcome = moderation::auto::apply_punishment(ctx.serenity_context(), data, guild_id, &member.user, &rule, count, notice).await?;
     ctx.say(match outcome {
         Ok(text) | Err(text) => text,
     })
@@ -631,16 +631,16 @@ async fn hierarchy_problem(ctx: Context<'_>, guild_id: GuildId, target: &Member)
         .err()
 }
 
-/// Hedefe DM ile bilgi verir. DM'leri kapalıysa sessizce geçilir.
+/// Hedefe DM ile bilgi verir ve gönderilen mesajı döner. DM'leri kapalıysa sessizce geçilir.
 async fn notify(
     ctx: Context<'_>,
     user: &User,
     action: ModAction,
     reason: Option<&str>,
     length: Option<Duration>,
-) {
+) -> Option<serenity::Message> {
     if user.bot {
-        return;
+        return None;
     }
     let guild_name = ctx
         .guild()
@@ -688,12 +688,10 @@ async fn notify(
             }
         }
     }
-    if let Err(e) = user
-        .direct_message(ctx.serenity_context(), message)
+    user.direct_message(ctx.serenity_context(), message)
         .await
-    {
-        debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi");
-    }
+        .inspect_err(|e| debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi"))
+        .ok()
 }
 
 pub(super) fn guild_id(ctx: Context<'_>) -> Result<GuildId, Error> {

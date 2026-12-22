@@ -37,6 +37,14 @@ pub async fn first_time(redis: &ConnectionManager, key: &str, ttl_secs: u64) -> 
     set.is_some()
 }
 
+/// `work` başarısız olduysa önceden yazılan `key` beklemesini kaldırır: üye bir şey almadan beklemesin.
+pub async fn or_forget<T, E>(redis: &ConnectionManager, key: &str, work: Result<T, E>) -> Result<T, E> {
+    if work.is_err() {
+        forget(redis, key).await;
+    }
+    work
+}
+
 /// `first_time` işaretini geri alır.
 pub async fn forget(redis: &ConnectionManager, key: &str) {
     let gone: redis::RedisResult<()> = redis::cmd("DEL").arg(key).query_async(&mut redis.clone()).await;

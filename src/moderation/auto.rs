@@ -8,7 +8,7 @@ use poise::serenity_prelude::{self as serenity, CreateEmbed, CreateMessage, Edit
 use sqlx::PgPool;
 use tracing::{debug, warn};
 
-use super::{case_label, duration, record_applied, record_case, ModAction, NewCase, Punishment, PunishmentRule};
+use super::{case_label, duration, record_applied, record_case, take_back, ModAction, NewCase, Punishment, PunishmentRule};
 use crate::data::Data;
 use crate::modlog::CaseLog;
 
@@ -58,6 +58,7 @@ pub async fn apply_punishment(
     user: &User,
     rule: &PunishmentRule,
     count: i32,
+    notice: Option<serenity::Message>,
 ) -> anyhow::Result<Result<String, String>> {
     let reason = punishment_reason(count);
     let action = rule.punishment.action();
@@ -80,6 +81,7 @@ pub async fn apply_punishment(
     };
     if let Err(e) = result {
         warn!(guild = %guild_id, user = %user.id, error = %e, "Otomatik ceza uygulanamadı");
+        take_back(&ctx.http, notice, &e).await;
         return Ok(Err(format!("⚠️ Otomatik ceza uygulanamadı: {e}")));
     }
     let bot_id = ctx.cache.current_user().id;
@@ -101,8 +103,8 @@ pub async fn apply_punishment(
     Ok(Ok(text))
 }
 
-/// Hedefe özelden kısa bilgi verir; DM'leri kapalıysa sessizce geçilir.
-async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: ModAction, reason: &str, length: Option<Duration>) {
+/// Hedefe özelden kısa bilgi verir ve gönderilen mesajı döner; DM'leri kapalıysa sessizce geçilir.
+async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: ModAction, reason: &str, length: Option<Duration>) -> Option<serenity::Message> {
     let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_else(|| "sunucu".to_owned());
     let mut embed = CreateEmbed::new()
         .title(format!("{} — {guild_name}", action.title()))
@@ -111,9 +113,10 @@ async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: Mod
     if let Some(d) = length {
         embed = embed.field("Süre", duration::format(d), true);
     }
-    if let Err(e) = user.direct_message(ctx, CreateMessage::new().embed(embed)).await {
-        debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi");
-    }
+    user.direct_message(ctx, CreateMessage::new().embed(embed))
+        .await
+        .inspect_err(|e| debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi"))
+        .ok()
 }
 
 /// Otomatik moderasyon adına uyarı verir: vaka kaydı, log, DM ve gerekiyorsa otomatik ceza.
@@ -135,8 +138,8 @@ pub async fn warn_by_bot(ctx: &serenity::Context, data: &Data, guild_id: GuildId
     let Some((rule, count)) = due_punishment(&data.db, guild_id, user.id, case).await? else {
         return Ok(None);
     };
-    dm(ctx, guild_id, user, rule.punishment.action(), &punishment_reason(count), rule.duration).await;
-    let (Ok(text) | Err(text)) = apply_punishment(ctx, data, guild_id, user, &rule, count).await?;
+    let notice = dm(ctx, guild_id, user, rule.punishment.action(), &punishment_reason(count), rule.duration).await;
+    let (Ok(text) | Err(text)) = apply_punishment(ctx, data, guild_id, user, &rule, count, notice).await?;
     Ok(Some(text))
 }
 

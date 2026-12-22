@@ -6,7 +6,7 @@ pub mod hierarchy;
 
 use std::time::Duration;
 
-use poise::serenity_prelude::{Colour, GuildId, UserId};
+use poise::serenity_prelude::{self as serenity, Colour, GuildId, Message, UserId};
 use sqlx::PgPool;
 use tracing::warn;
 
@@ -14,6 +14,14 @@ use crate::db::snowflake;
 
 /// Discord'un denetim kaydı (audit log) sebep sınırı.
 pub const MAX_REASON_LEN: usize = 512;
+
+/// İşlemden önce üyeye giden haberi, Discord işlemi reddettiyse siler. Ağ hatasında işlem uygulanmış olabilir: haber kalır.
+pub async fn take_back(http: &serenity::Http, notice: Option<Message>, error: &serenity::Error) {
+    let Some(notice) = notice.filter(|_| crate::net::refused(error)) else { return };
+    if let Err(e) = notice.channel_id.delete_message(http, notice.id).await {
+        warn!(error = %e, "Uygulanmayan cezanın DM'i silinemedi");
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModAction {
