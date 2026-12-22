@@ -15,6 +15,21 @@ use crate::db::snowflake;
 /// Discord'un denetim kaydı (audit log) sebep sınırı.
 pub const MAX_REASON_LEN: usize = 512;
 
+/// Üyeye haber verir (`notice`), sonra işlemi uygular; atılan üyeye sonradan DM gidemez. Discord reddederse haber silinir.
+#[allow(clippy::result_large_err)]
+pub async fn notify_then(
+    http: &serenity::Http,
+    notice: impl std::future::Future<Output = Option<Message>>,
+    action: impl std::future::Future<Output = serenity::Result<()>>,
+) -> serenity::Result<()> {
+    let notice = notice.await;
+    let done = action.await;
+    if let Err(e) = &done {
+        take_back(http, notice, e).await;
+    }
+    done
+}
+
 /// İşlemden önce üyeye giden haberi, Discord işlemi reddettiyse siler. Ağ hatasında işlem uygulanmış olabilir: haber kalır.
 pub async fn take_back(http: &serenity::Http, notice: Option<Message>, error: &serenity::Error) {
     let Some(notice) = notice.filter(|_| crate::net::refused(error)) else { return };

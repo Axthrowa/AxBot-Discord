@@ -762,15 +762,8 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     let earned = reaction_roles::safe_roles(ctx, guild_id, earned);
     let mut granted = Vec::new();
     for role in earned {
-        // Seviye bir kez atlanır: geçici hatada rol sonsuza dek verilmemiş kalırdı.
-        match crate::net::twice(|| ctx.http.add_member_role(guild_id, msg.author.id, role, Some("Seviye ödülü"))).await {
-            Ok(()) => granted.push(role),
-            Err(e) => warn!(
-                guild = %guild_id,
-                role = %role,
-                error = %e,
-                "Seviye ödül rolü verilemedi (botun rolü ödül rolünün üstünde mi?)"
-            ),
+        if crate::members::reward_role(&ctx.http, &data.db, guild_id, msg.author.id, role, "Seviye ödülü").await {
+            granted.push(role);
         }
     }
 

@@ -586,6 +586,21 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn unsaved_timed_ban_is_never_started() -> anyhow::Result<()> {
+        let db = PgPool::connect_lazy("postgres://x@127.0.0.1:1/x")?;
+        db.close().await;
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let ban = async {
+            started.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        };
+        let until = Utc::now().timestamp() + 60;
+        assert!(Scheduler::new(db).ban_until(GuildId::new(1), UserId::new(1), Some(until), ban).await.is_err());
+        assert!(!started.into_inner(), "üyeye haber de gitmez");
+        Ok(())
+    }
+
     /// `cargo test live_temp_roles_always_end -- --ignored` (önizleme veritabanında).
     #[tokio::test]
     #[ignore = "canlı veritabanı gerekir"]

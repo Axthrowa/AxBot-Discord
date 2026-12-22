@@ -215,6 +215,19 @@ pub async fn give_or_retry(http: &serenity::Http, scheduler: &crate::scheduler::
     give_later(scheduler, guild_id, user, &left, 60).await;
 }
 
+/// Bir kez kazanılan ödül rolünü (seviye, başarım, takviye) verir; verildiyse `true`. Kesintide kaybolmasın diye
+/// Discord'un reddetmediği hata zamanlanır ve rol bağlantı düzelince verilir.
+pub async fn reward_role(http: &serenity::Http, db: &sqlx::PgPool, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId, reason: &str) -> bool {
+    let Err(e) = crate::net::twice(|| http.add_member_role(guild_id, user, role, Some(reason))).await else { return true };
+    if crate::net::refused(&e) {
+        warn!(guild = %guild_id, role = %role, reason, error = %e, "Ödül rolü verilemedi (botun rolü ödül rolünün üstünde mi?)");
+    } else {
+        warn!(guild = %guild_id, role = %role, reason, error = %e, "Ödül rolü verilemedi, yeniden denenecek");
+        give_later(&crate::scheduler::Scheduler::new(db.clone()), guild_id, user, &[role], 60).await;
+    }
+    false
+}
+
 async fn give_later(scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId], secs: i64) {
     if roles.is_empty() {
         return;
@@ -451,6 +464,21 @@ fn member_count(ctx: &serenity::Context, guild_id: GuildId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_reward_roles_survive_an_outage -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_reward_roles_survive_an_outage() -> anyhow::Result<()> {
+        let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+        let (guild, user, role) = (GuildId::new(9302), serenity::UserId::new(71), serenity::RoleId::new(81));
+        for (status, expected) in [(Some("403 Forbidden"), 0), (None, 1)] {
+            let http = crate::net::tests::fake_discord(status).await?;
+            assert!(!reward_role(&http, &db, guild, user, role, "deneme").await);
+            let waiting = sqlx::query("DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'join_roles' AND payload->>'guild_id' = '9302'").execute(&db).await?;
+            assert_eq!(waiting.rows_affected(), expected, "yalnız ağ hatası yeniden denenir");
+        }
+        Ok(())
+    }
 
     #[test]
     fn renders_all_placeholders() {

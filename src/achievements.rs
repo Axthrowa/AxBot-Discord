@@ -612,9 +612,8 @@ async fn grant_rewards(actx: &AchievementContext<'_>, guild_id: GuildId, user: U
         role.is_some_and(|role| reaction_roles::check_role(actx.ctx, guild_id, &role).is_ok())
     };
     if let Some(role_id) = definition.reward_role.filter(|id| *id != 0).map(RoleId::new).filter(|r| usable(*r)) {
-        match crate::net::twice(|| actx.ctx.http.add_member_role(guild_id, user, role_id, Some("Başarım ödülü"))).await {
-            Ok(()) => rewards.push(role_id.mention().to_string()),
-            Err(e) => warn!(guild = %guild_id, role = %role_id, error = %e, "Başarım ödül rolü verilemedi"),
+        if crate::members::reward_role(&actx.ctx.http, actx.db, guild_id, user, role_id, "Başarım ödülü").await {
+            rewards.push(role_id.mention().to_string());
         }
     }
     if let Some(role_id) = definition.remove_role.filter(|id| *id != 0).map(RoleId::new).filter(|r| usable(*r)) {

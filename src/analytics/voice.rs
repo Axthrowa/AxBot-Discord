@@ -227,9 +227,7 @@ async fn handle_level_up(
     };
 
     for role in crate::reaction_roles::safe_roles(ctx, event.guild_id, earned) {
-        if let Err(e) = crate::net::twice(|| ctx.http.add_member_role(event.guild_id, event.user_id, role, Some("Ses seviyesi atlama"))).await {
-            tracing::warn!(guild = %event.guild_id, role = %role, error = %e, "Ödül rolü verilemedi");
-        }
+        crate::members::reward_role(&ctx.http, db, event.guild_id, event.user_id, role, "Ses seviyesi atlama").await;
     }
     for role in outdated {
         if let Err(e) = crate::net::twice(|| ctx.http.remove_member_role(event.guild_id, event.user_id, role, Some("Eski seviye ödülü"))).await {
