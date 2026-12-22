@@ -15,7 +15,7 @@ use poise::serenity_prelude::{
     CreateMessage, EditMessage, GuildId, Mentionable, MessageId, UserId,
 };
 use sqlx::PgPool;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::content::{self, Animal};
 use crate::data::Data;
@@ -218,8 +218,8 @@ impl Animals {
         let caught = self
             .active
             .remove_if(&channel, |_, s| s.id == id && s.appeared.elapsed() < ESCAPE_AFTER)
-            .map(|(_, s)| s.animal);
-        let Some(animal) = caught else {
+            .map(|(_, s)| s);
+        let Some(spawn) = caught else {
             interaction
                 .create_response(
                     ctx,
@@ -232,11 +232,23 @@ impl Animals {
         };
 
         let user = interaction.user.id;
-        let count = record_catch(&data.db, guild_id, user, animal.id).await?;
+        let animal = spawn.animal;
         let reward = animal.rarity.reward();
-        if let Err(e) = economy::add(&data.db, guild_id, user, reward).await {
-            warn!(error = ?e, "Yakalama ödülü verilemedi");
-        }
+        // Hayvan ve para tek işlemde; yazılamazsa hayvan kaçmaz, düğmeye yeniden basılabilir.
+        let saved = async {
+            let mut tx = data.db.begin().await?;
+            let count = record_catch(&mut *tx, guild_id, user, animal.id).await?;
+            economy::add(&mut *tx, guild_id, user, reward).await?;
+            tx.commit().await?;
+            anyhow::Ok(count)
+        };
+        let count = match saved.await {
+            Ok(count) => count,
+            Err(e) => {
+                self.active.entry(channel).or_insert(spawn);
+                return Err(e);
+            }
+        };
         let (r, g, b) = animal.rarity.colour();
         let embed = CreateEmbed::new()
             .title(format!("{} {} yakalandı!", animal.emoji, animal.name))
@@ -273,7 +285,7 @@ async fn escaped(ctx: &serenity::Context, channel: ChannelId, message: MessageId
 }
 
 /// Yakalamayı kaydeder; o hayvandan kaç tane olduğunu döner.
-pub async fn record_catch(db: &PgPool, guild_id: GuildId, user: UserId, animal: &str) -> anyhow::Result<i32> {
+pub async fn record_catch(db: impl sqlx::PgExecutor<'_>, guild_id: GuildId, user: UserId, animal: &str) -> anyhow::Result<i32> {
     Ok(sqlx::query_scalar(
         "INSERT INTO animal_catches (guild_id, user_id, animal, count) VALUES ($1, $2, $3, 1)
          ON CONFLICT (guild_id, user_id, animal) DO UPDATE SET count = animal_catches.count + 1

@@ -540,11 +540,22 @@ pub async fn bump_with(
     let old = new.saturating_sub(amount);
     let now = serenity::Timestamp::now().unix_timestamp();
     let definitions = settings.definitions();
+    let mut failed = false;
     for (definition, step) in crossed(&definitions, kind, old, new, now) {
         match unlock_with(&actx, guild_id, user, definition, &step, &settings, channel).await {
             Ok(true) => unlocked.push(definition.title(&step)),
             Ok(false) => {}
-            Err(e) => warn!(guild = %guild_id, user = %user.id, key = definition.key, error = ?e, "Başarım kaydedilemedi"),
+            Err(e) => {
+                warn!(guild = %guild_id, user = %user.id, key = definition.key, error = ?e, "Başarım kaydedilemedi; üyenin sonraki olayında yeniden denenecek");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        // Eşik bir kez geçilir: sayaç geri alınmazsa başarım sonsuza dek kaybolurdu. Verilmiş olanlar ikinci kez verilmez.
+        let undone: redis::RedisResult<()> = redis::cmd("HINCRBY").arg(counter_key(guild_id, user.id)).arg(kind.code()).arg(-new.saturating_sub(old).cast_signed()).query_async(&mut conn).await;
+        if let Err(e) = undone {
+            warn!(guild = %guild_id, user = %user.id, error = %e, "Başarım sayacı geri alınamadı");
         }
     }
     if settings.near_notice && settings.announce {
@@ -565,21 +576,11 @@ async fn unlock_with(
     settings: &AchievementSettings,
     channel: Option<ChannelId>,
 ) -> anyhow::Result<bool> {
-    let inserted = sqlx::query("INSERT INTO member_achievements (guild_id, user_id, key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-        .bind(snowflake(guild_id.get())?)
-        .bind(snowflake(user.id.get())?)
-        .bind(definition.step_key(step.index))
-        .execute(actx.db)
-        .await?
-        .rows_affected();
-    // Sayaç sıfırlanıp yeniden geçildiyse başarım ikinci kez verilmez.
-    if inserted == 0 {
+    let Some(mut rewards) = record(actx.db, actx.redis, actx.leveling, guild_id, user.id, definition, step).await? else {
         return Ok(false);
-    }
-
-    let mut rewards = Vec::new();
+    };
     if definition.is_last(step) {
-        rewards = grant_rewards(actx, guild_id, user.id, definition).await;
+        rewards.extend(role_rewards(actx, guild_id, user.id, definition).await);
     }
     if settings.announce {
         let template = definition.message.as_deref().or(settings.message.as_deref()).filter(|t| !t.trim().is_empty()).unwrap_or(DEFAULT_MESSAGE);
@@ -591,21 +592,47 @@ async fn unlock_with(
     Ok(true)
 }
 
-/// Ödülleri verir; duyuruda gösterilecek açıklamaları döner.
-async fn grant_rewards(actx: &AchievementContext<'_>, guild_id: GuildId, user: UserId, definition: &Definition) -> Vec<String> {
+/// Başarımı kaydeder, son kademedeyse para ve XP ödülünü verir; duyuruda gösterilecek açıklamaları döner. Tek işlem: ödül
+/// verilemezse başarım da kazanılmış sayılmaz. Üyede zaten varsa (sayaç sıfırlanıp yeniden geçildi) `None`.
+async fn record(
+    db: &PgPool,
+    redis: &ConnectionManager,
+    leveling: &crate::leveling::Leveling,
+    guild_id: GuildId,
+    user: UserId,
+    definition: &Definition,
+    step: &Step,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let mut tx = db.begin().await?;
+    let inserted = sqlx::query("INSERT INTO member_achievements (guild_id, user_id, key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+        .bind(snowflake(guild_id.get())?)
+        .bind(snowflake(user.get())?)
+        .bind(definition.step_key(step.index))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if inserted == 0 {
+        return Ok(None);
+    }
     let mut rewards = Vec::new();
-    if definition.reward_xp > 0 {
-        match actx.leveling.add_xp(actx.db, actx.redis, guild_id, user, i64::from(definition.reward_xp)).await {
-            Ok(_) => rewards.push(format!("+{} XP", definition.reward_xp)),
-            Err(e) => warn!(guild = %guild_id, error = ?e, "Başarım XP ödülü verilemedi"),
+    if definition.is_last(step) {
+        if definition.reward_money > 0 {
+            crate::economy::add(&mut *tx, guild_id, user, i64::from(definition.reward_money)).await?;
+            rewards.push(format!("+{} para", definition.reward_money));
+        }
+        // XP Redis'te ve geri alınmaz: en sonda.
+        if definition.reward_xp > 0 {
+            leveling.add_xp(db, redis, guild_id, user, i64::from(definition.reward_xp)).await?;
+            rewards.push(format!("+{} XP", definition.reward_xp));
         }
     }
-    if definition.reward_money > 0 {
-        match crate::economy::add(actx.db, guild_id, user, i64::from(definition.reward_money)).await {
-            Ok(_) => rewards.push(format!("+{} para", definition.reward_money)),
-            Err(e) => warn!(guild = %guild_id, error = ?e, "Başarım para ödülü verilemedi"),
-        }
-    }
+    tx.commit().await?;
+    Ok(Some(rewards))
+}
+
+/// Rol ödüllerini verir; duyuruda gösterilecek açıklamaları döner.
+async fn role_rewards(actx: &AchievementContext<'_>, guild_id: GuildId, user: UserId, definition: &Definition) -> Vec<String> {
+    let mut rewards = Vec::new();
     let usable = |role_id: RoleId| {
         let role = actx.ctx.cache.guild(guild_id).and_then(|g| g.roles.get(&role_id).cloned());
         // Yetkili roller ödül olarak verilmez / alınmaz.
@@ -617,9 +644,8 @@ async fn grant_rewards(actx: &AchievementContext<'_>, guild_id: GuildId, user: U
         }
     }
     if let Some(role_id) = definition.remove_role.filter(|id| *id != 0).map(RoleId::new).filter(|r| usable(*r)) {
-        match crate::net::twice(|| actx.ctx.http.remove_member_role(guild_id, user, role_id, Some("Başarım ödülü (rol alındı)"))).await {
-            Ok(()) => rewards.push(format!("{} kaldırıldı", role_id.mention())),
-            Err(e) => warn!(guild = %guild_id, role = %role_id, error = %e, "Başarım rolü alınamadı"),
+        if crate::members::take_role(&actx.ctx.http, actx.db, guild_id, user, role_id, "Başarım ödülü (rol alındı)").await {
+            rewards.push(format!("{} kaldırıldı", role_id.mention()));
         }
     }
     rewards
@@ -814,6 +840,35 @@ mod tests {
 
     fn keys(list: Vec<(&Definition, Step)>) -> Vec<String> {
         list.into_iter().map(|(d, s)| d.step_key(s.index)).collect()
+    }
+
+    /// `cargo test live_unpaid_achievement -- --ignored` (`DATABASE_URL` ve `REDIS_URL`; önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_unpaid_achievement_is_not_unlocked() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let leveling = crate::leveling::Leveling::new();
+        let (guild, user) = (GuildId::new(9303), UserId::new(91));
+        let definition = Definition { key: "deneme".into(), threshold: 1, reward_money: 50, reward_xp: 20, ..Definition::default() };
+        let steps = definition.steps();
+        let step = steps.first().ok_or_else(|| anyhow::anyhow!("kademe yok"))?;
+        let try_record = || record(&db, &redis, &leveling, guild, user, &definition, step);
+        let clean = || async {
+            sqlx::query("DELETE FROM member_achievements WHERE guild_id = 9303").execute(&db).await?;
+            sqlx::query("DELETE FROM economy_accounts WHERE guild_id = 9303").execute(&db).await?;
+            leveling.reset_member(&db, &redis, guild, user).await
+        };
+        clean().await?;
+        // Cüzdan taşar: para verilemez.
+        crate::economy::add(&db, guild, user, i64::MAX).await?;
+        assert!(try_record().await.is_err());
+        sqlx::query("UPDATE economy_accounts SET wallet = 0 WHERE guild_id = 9303").execute(&db).await?;
+        // Sonraki denemede ikisi de verilir, üçüncüde hiçbiri.
+        assert_eq!(try_record().await?, Some(vec!["+50 para".to_owned(), "+20 XP".to_owned()]));
+        assert_eq!(try_record().await?, None);
+        assert_eq!(crate::economy::account(&db, guild, user).await?.wallet, 50);
+        clean().await
     }
 
     #[test]

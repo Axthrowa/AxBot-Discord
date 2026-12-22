@@ -75,7 +75,7 @@ pub fn period_key(guild_id: GuildId, period: Period, unix: i64) -> String {
     }
 }
 
-fn xp_key(guild_id: u64) -> String {
+pub(crate) fn xp_key(guild_id: u64) -> String {
     format!("xp:{guild_id}")
 }
 

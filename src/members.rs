@@ -238,6 +238,19 @@ async fn give_later(scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, 
     }
 }
 
+/// Rolü geri alır (eski seviye ödülü, başarım); alındıysa `true`. Discord'un reddetmediği hata zamanlanır.
+pub async fn take_role(http: &serenity::Http, db: &sqlx::PgPool, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId, reason: &str) -> bool {
+    let Err(e) = crate::net::twice(|| http.remove_member_role(guild_id, user, role, Some(reason))).await else { return true };
+    warn!(guild = %guild_id, role = %role, reason, error = %e, "Rol geri alınamadı");
+    if !crate::net::refused(&e) {
+        let task = crate::scheduler::Task::TempRoleEnd { guild_id: guild_id.get(), user_id: user.get(), role_id: role.get() };
+        if let Err(e) = crate::scheduler::Scheduler::new(db.clone()).schedule(serenity::Timestamp::now().unix_timestamp() + 60, &task).await {
+            warn!(guild = %guild_id, role = %role, error = ?e, "Rolün geri alınması kaydedilemedi");
+        }
+    }
+    false
+}
+
 static AVATAR_CACHE: std::sync::LazyLock<dashmap::DashMap<String, (std::time::Instant, image::RgbaImage)>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 const AVATAR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);

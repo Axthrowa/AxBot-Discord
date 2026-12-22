@@ -754,9 +754,7 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     };
     // "Sadece en yüksek ödül" ayarında eski ödül rolleri geri alınır.
     for role in outdated.into_iter().filter(|r| roles.contains(r)) {
-        if let Err(e) = crate::net::twice(|| ctx.http.remove_member_role(guild_id, msg.author.id, role, Some("Daha yüksek seviye ödülü kazanıldı"))).await {
-            warn!(guild = %guild_id, role = %role, error = %e, "Eski seviye ödül rolü alınamadı");
-        }
+        crate::members::take_role(&ctx.http, &data.db, guild_id, msg.author.id, role, "Daha yüksek seviye ödülü kazanıldı").await;
     }
 
     let earned = reaction_roles::safe_roles(ctx, guild_id, earned);

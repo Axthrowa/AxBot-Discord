@@ -308,8 +308,8 @@ pub async fn end(http: &Http, db: &PgPool, payout: &Payout<'_>, id: i64) -> anyh
     } else {
         let winners = draw(&mut *tx, id, usize::try_from(row.winner_count).unwrap_or(1), &[]).await?;
         crown(&mut tx, guild_id, id, &[], &winners, row.money_prize).await?;
+        give_xp(db, payout, guild_id, &winners, row.xp_prize).await?;
         tx.commit().await?;
-        give_xp(db, payout, guild_id, &winners, row.xp_prize).await;
         winners
     };
 
@@ -359,8 +359,8 @@ pub async fn reroll(http: &Http, db: &PgPool, payout: &Payout<'_>, guild_id: Gui
     let winners = draw(&mut *tx, id, usize::try_from(count).unwrap_or(1), &previous).await?;
     // Yeni kazananlar da ödülü alır; sonraki yeniden çekmede tekrar seçilmesinler diye listeye eklenir.
     crown(&mut tx, guild_id, id, &previous, &winners, money).await?;
+    give_xp(db, payout, guild_id, &winners, xp).await?;
     tx.commit().await?;
-    give_xp(db, payout, guild_id, &winners, xp).await;
     if let Err(e) = announce(http, channel, id, &prize, &winners, true).await {
         warn!(guild = %guild_id, giveaway = id, error = %e, "Yeni kazanan duyurulamadı");
         let names = winners.iter().map(|w| w.mention().to_string()).collect::<Vec<_>>().join(", ");
@@ -382,16 +382,21 @@ async fn crown(db: &mut sqlx::PgConnection, guild_id: GuildId, id: i64, previous
     Ok(())
 }
 
-/// XP Redis'te tutulduğu için para ile aynı işlemde verilemez; biri verilemezse öbürleri etkilenmez.
-async fn give_xp(db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, winners: &[UserId], xp: i64) {
+/// XP Redis'te ve geri alınmaz: ilk kazanana bile verilemiyorsa hata döner (çekiliş bitmiş sayılmaz, yeniden denenir);
+/// sonrakilerin hatası yalnız loglanır, yoksa ilk kazanan XP'yi iki kez alırdı.
+async fn give_xp(db: &PgPool, payout: &Payout<'_>, guild_id: GuildId, winners: &[UserId], xp: i64) -> anyhow::Result<()> {
     if xp <= 0 {
-        return;
+        return Ok(());
     }
-    for winner in winners {
+    for (n, winner) in winners.iter().enumerate() {
         if let Err(e) = payout.leveling.add_xp(db, payout.redis, guild_id, *winner, xp).await {
+            if n == 0 {
+                return Err(e.context("çekiliş XP ödülü verilemedi"));
+            }
             warn!(guild = %guild_id, user = %winner, xp, error = ?e, "Çekiliş XP ödülü verilemedi");
         }
     }
+    Ok(())
 }
 
 /// Verilen ödülleri kanala tek satır yazar.
@@ -613,7 +618,23 @@ mod live_tests {
         end(&forbidden, &db, &payout, second).await?;
         assert_eq!(wallet().await?, start + 1400);
 
-        sqlx::query("DELETE FROM giveaways WHERE id = ANY($1)").bind([id, second]).execute(&db).await?;
+        // Kazananın XP'si verilemiyor (anahtar bozuk): para da verilmez, çekiliş bitmez; düzelince biter.
+        let third = new().await?;
+        sqlx::query("UPDATE giveaways SET guild_id = 9304, xp_prize = 40 WHERE id = $1").bind(third).execute(&db).await?;
+        let other = GuildId::new(9304);
+        payout.leveling.add_xp(&db, &redis, other, winner, 1).await?;
+        let key = crate::leveling::xp_key(other.get());
+        let _: () = redis::cmd("SET").arg(&key).arg("bozuk").query_async(&mut redis.clone()).await?;
+        let failed = end(&forbidden, &db, &payout, third).await;
+        let _: () = redis::cmd("DEL").arg(&key).query_async(&mut redis.clone()).await?;
+        assert!(failed.is_err());
+        assert_eq!(crate::economy::account(&db, other, winner).await?.wallet, 0);
+        end(&forbidden, &db, &payout, third).await?;
+        assert_eq!(crate::economy::account(&db, other, winner).await?.wallet, 700);
+        payout.leveling.reset_member(&db, &redis, other, winner).await?;
+
+        sqlx::query("DELETE FROM economy_accounts WHERE guild_id = 9304").execute(&db).await?;
+        sqlx::query("DELETE FROM giveaways WHERE id = ANY($1)").bind([id, second, third]).execute(&db).await?;
         sqlx::query("DELETE FROM economy_accounts WHERE guild_id = 1 AND user_id = 31").execute(&db).await?;
         Ok(())
     }
