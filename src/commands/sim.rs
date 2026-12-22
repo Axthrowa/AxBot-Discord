@@ -266,7 +266,19 @@ pub async fn evcil(
             if t - played < collect::PLAY_COOLDOWN_SECS {
                 return reply_private(ctx, format!("{name} biraz dinleniyor; <t:{}:R> tekrar oynayabilirsin.", played + collect::PLAY_COOLDOWN_SECS)).await;
             }
-            sqlx::query("UPDATE game_pets SET last_played = now(), xp = xp + 10 WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).execute(db).await?;
+            // Süre veritabanında da denetlenir: aynı anda iki kez kullanılırsa ödül bir kez verilir.
+            let rested = sqlx::query(
+                "UPDATE game_pets SET last_played = now(), xp = xp + 10
+                 WHERE guild_id = $1 AND user_id = $2 AND EXTRACT(EPOCH FROM now() - last_played) >= $3 - 1",
+            )
+            .bind(g)
+            .bind(u)
+            .bind(collect::PLAY_COOLDOWN_SECS)
+            .execute(db)
+            .await?;
+            if rested.rows_affected() == 0 {
+                return reply_private(ctx, format!("{name} biraz dinleniyor; az önce oynadınız.")).await;
+            }
             // Tok ve mutlu hayvan sahibine ufak bir hediye getirir.
             let gift = if collect::fullness(t - fed) >= 50 { reward(ctx, user, 15).await } else { String::new() };
             let line = format!("🎾 {name} ile oynadın! (+10 XP){gift}");

@@ -300,13 +300,9 @@ impl TempVoice {
             warn!(guild = %guild_id, channel = %channel.id, error = ?e, "Geçici oda kaydedilemedi");
         }
 
-        match guild_id.move_member(ctx, user, channel.id).await {
-            Ok(_) => {
-                if let Some(mut room) = self.rooms.get_mut(&channel.id) {
-                    room.used = true;
-                }
-            }
-            Err(e) => debug!(error = %e, "Üye geçici odaya taşınamadı"),
+        // `used` burada açılmaz: üyenin odaya girdiği önbelleğe henüz işlenmediyse yeni oda boş sanılıp silinirdi. Giriş olayı açar.
+        if let Err(e) = guild_id.move_member(ctx, user, channel.id).await {
+            debug!(error = %e, "Üye geçici odaya taşınamadı");
         }
         // Kimse girmezse ya da hemen çıkılırsa başka ses olayı gelmeyebilir; süre dolunca yeniden bak.
         let this = self.clone();
@@ -411,7 +407,7 @@ pub async fn build_settings_card(
         let member = guild.as_ref().and_then(|g| g.members.get(&owner_id));
         let display = member
             .map(|m| m.display_name().to_owned())
-            .unwrap_or_else(|| "AxthrowA".to_owned());
+            .unwrap_or_else(|| "Üye".to_owned());
         let avatar = member
             .and_then(|m| m.user.avatar_url())
             .unwrap_or_else(|| "https://cdn.discordapp.com/embed/avatars/0.png".to_owned());
@@ -824,7 +820,11 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
 
     match action {
         "modal_limit" => {
-            let limit = value.trim().parse::<u32>().unwrap_or(0).min(99);
+            let Ok(limit) = value.trim().parse::<u32>().map(|n| n.min(99)) else {
+                let reply = CreateInteractionResponseMessage::new().content("❌ 0 ile 99 arasında bir sayı yaz (0 = sınırsız).").ephemeral(true);
+                modal.create_response(ctx, CreateInteractionResponse::Message(reply)).await?;
+                return Ok(());
+            };
             modal.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
             let changed = channel_id.edit(ctx, EditChannel::new().user_limit(limit)).await.map_err(|_| EDIT_FAILED);
             modal.edit_response(ctx, updated_card(ctx, guild_id, channel_id, modal.user.id, changed).await).await?;

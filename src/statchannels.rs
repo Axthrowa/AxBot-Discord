@@ -545,6 +545,10 @@ async fn update_all(ctx: &serenity::Context, db: &PgPool, client: &reqwest::Clie
                     .execute(db)
                     .await?;
             }
+            // Bot kapalıyken silinmiş: kayıt kalsa sunucunun sayaç hakkını boşuna doldurur.
+            Err(e) if crate::net::missing(&e) => {
+                on_channel_deleted(db, channel).await?;
+            }
             Err(e) => debug!(channel = %channel, error = %e, "Sayaç kanalı yeniden adlandırılamadı"),
         }
     }

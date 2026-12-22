@@ -160,7 +160,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
                 COALESCE(SUM(members_joined), 0)::BIGINT,
                 COALESCE(SUM(members_left), 0)::BIGINT
          FROM server_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)",
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int",
     )
     .bind(db_id)
     .bind(days_i32)
@@ -173,7 +173,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
                 COALESCE(messages_count, 0)::BIGINT,
                 COALESCE(voice_seconds, 0)::BIGINT
          FROM server_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
          ORDER BY stat_date ASC",
     )
     .bind(db_id)
@@ -181,7 +181,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
     .fetch_all(&state.db)
     .await?;
 
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::analytics::today();
     let mut daily_points = Vec::with_capacity(days as usize);
     let mut max_daily_messages = 0_u64;
     let mut max_daily_voice_seconds = 0_u64;
@@ -228,7 +228,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
     let text_channels_raw: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT channel_id, COALESCE(SUM(messages_count), 0)::BIGINT AS total
          FROM channel_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int) AND NOT is_voice
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int AND NOT is_voice
          GROUP BY channel_id
          ORDER BY total DESC
          LIMIT 10",
@@ -250,7 +250,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
     let voice_channels_raw: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT channel_id, COALESCE(SUM(voice_seconds), 0)::BIGINT AS total
          FROM channel_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int) AND is_voice
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int AND is_voice
          GROUP BY channel_id
          ORDER BY total DESC
          LIMIT 10",
@@ -273,7 +273,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
     let msg_members_raw: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT user_id, COALESCE(SUM(messages_count), 0)::BIGINT AS total
          FROM member_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
          GROUP BY user_id
          ORDER BY total DESC
          LIMIT 10",
@@ -295,7 +295,7 @@ async fn load_analytics(state: &WebState, guild_id: GuildId, days: u32) -> anyho
     let voice_members_raw: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT user_id, COALESCE(SUM(voice_seconds), 0)::BIGINT AS total
          FROM member_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
          GROUP BY user_id
          ORDER BY total DESC
          LIMIT 10",

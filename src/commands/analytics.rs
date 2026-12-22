@@ -88,7 +88,7 @@ pub async fn genel(
                 COALESCE(SUM(members_joined), 0)::BIGINT,
                 COALESCE(SUM(members_left), 0)::BIGINT
          FROM server_daily_stats
-         WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)",
+         WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int",
     )
     .bind(snowflake(guild_id.get())?)
     .bind(i32::try_from(days).unwrap_or(7))
@@ -117,7 +117,7 @@ pub async fn genel(
     let text_channels: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT channel_id, COALESCE(SUM(messages_count), 0)::BIGINT AS total
          FROM channel_daily_stats
-         WHERE guild_id = $1 AND is_voice = FALSE AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+         WHERE guild_id = $1 AND is_voice = FALSE AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
          GROUP BY channel_id
          HAVING SUM(messages_count) > 0
          ORDER BY total DESC
@@ -131,7 +131,7 @@ pub async fn genel(
     let voice_channels: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT channel_id, COALESCE(SUM(voice_seconds), 0)::BIGINT AS total
          FROM channel_daily_stats
-         WHERE guild_id = $1 AND is_voice = TRUE AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+         WHERE guild_id = $1 AND is_voice = TRUE AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
          GROUP BY channel_id
          HAVING SUM(voice_seconds) > 0
          ORDER BY total DESC
@@ -212,7 +212,7 @@ pub async fn mesaj(
             "SELECT COALESCE(SUM(messages_count), 0)::BIGINT,
                     COUNT(DISTINCT stat_date) FILTER (WHERE messages_count > 0)::BIGINT
              FROM member_daily_stats
-             WHERE guild_id = $1 AND user_id = $2 AND stat_date >= CURRENT_DATE - make_interval(days => $3::int)",
+             WHERE guild_id = $1 AND user_id = $2 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $3::int",
         )
         .bind(snowflake(guild_id.get())?)
         .bind(snowflake(user.id.get())?)
@@ -235,7 +235,7 @@ pub async fn mesaj(
         let (total_msgs,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(messages_count), 0)::BIGINT
              FROM server_daily_stats
-             WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)",
+             WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int",
         )
         .bind(snowflake(guild_id.get())?)
         .bind(i32::try_from(days).unwrap_or(7))
@@ -247,7 +247,7 @@ pub async fn mesaj(
         let top_channels: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT channel_id, COALESCE(SUM(messages_count), 0)::BIGINT AS total
              FROM channel_daily_stats
-             WHERE guild_id = $1 AND is_voice = FALSE AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+             WHERE guild_id = $1 AND is_voice = FALSE AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
              GROUP BY channel_id
              HAVING SUM(messages_count) > 0
              ORDER BY total DESC
@@ -307,7 +307,7 @@ pub async fn ses(
             "SELECT COALESCE(SUM(voice_seconds), 0)::BIGINT,
                     COALESCE(SUM(voice_xp_earned), 0)::BIGINT
              FROM member_daily_stats
-             WHERE guild_id = $1 AND user_id = $2 AND stat_date >= CURRENT_DATE - make_interval(days => $3::int)",
+             WHERE guild_id = $1 AND user_id = $2 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $3::int",
         )
         .bind(snowflake(guild_id.get())?)
         .bind(snowflake(user.id.get())?)
@@ -341,7 +341,7 @@ pub async fn ses(
         let (total_sec,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(voice_seconds), 0)::BIGINT
              FROM server_daily_stats
-             WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)",
+             WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int",
         )
         .bind(snowflake(guild_id.get())?)
         .bind(i32::try_from(days).unwrap_or(7))
@@ -351,7 +351,7 @@ pub async fn ses(
         let (total_xp,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(SUM(voice_xp_earned), 0)::BIGINT
              FROM member_daily_stats
-             WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)",
+             WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int",
         )
         .bind(snowflake(guild_id.get())?)
         .bind(i32::try_from(days).unwrap_or(7))
@@ -361,7 +361,7 @@ pub async fn ses(
         let top_channels: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT channel_id, COALESCE(SUM(voice_seconds), 0)::BIGINT AS total
              FROM channel_daily_stats
-             WHERE guild_id = $1 AND is_voice = TRUE AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+             WHERE guild_id = $1 AND is_voice = TRUE AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
              GROUP BY channel_id
              HAVING SUM(voice_seconds) > 0
              ORDER BY total DESC
@@ -421,7 +421,7 @@ pub async fn siralama(
             let rows: Vec<(i64, i64)> = sqlx::query_as(
                 "SELECT user_id, COALESCE(SUM(messages_count), 0)::BIGINT AS total
                  FROM member_daily_stats
-                 WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+                 WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
                  GROUP BY user_id
                  HAVING SUM(messages_count) > 0
                  ORDER BY total DESC
@@ -453,7 +453,7 @@ pub async fn siralama(
                         COALESCE(SUM(voice_seconds), 0)::BIGINT AS total_sec,
                         COALESCE(SUM(voice_xp_earned), 0)::BIGINT AS total_xp
                  FROM member_daily_stats
-                 WHERE guild_id = $1 AND stat_date >= CURRENT_DATE - make_interval(days => $2::int)
+                 WHERE guild_id = $1 AND stat_date > (now() AT TIME ZONE 'Europe/Istanbul')::date - $2::int
                  GROUP BY user_id
                  HAVING SUM(voice_seconds) > 0
                  ORDER BY total_sec DESC

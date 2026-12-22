@@ -439,7 +439,7 @@ fn unwrap_cdata(raw: &str) -> String {
 }
 
 /// HTML kaçışları (çift kaçışlı `&amp;lt;` ve sayısal `&#34;` / `&#x27;` dahil).
-fn decode(text: &str) -> String {
+pub fn decode(text: &str) -> String {
     let mut out = text.to_owned();
     for _ in 0..2 {
         out = decode_numeric(&out);

@@ -17,6 +17,9 @@ const TEMPLATE_HELP: &str = concat!(
     "kendi metinlerini `|` ile ayırarak birden fazla yazabilirsin.",
 );
 
+/// Uzun metnin önizlemesi açıklamayla birlikte 2000 karakteri aşınca ayar kaydedildiği hâlde hata görünüyordu.
+const PREVIEW_CHARS: usize = 700;
+
 /// Yeni üyeleri karşılama ve ayrılanlara veda mesajları.
 #[poise::command(
     slash_command,
@@ -51,6 +54,7 @@ async fn karsilama_ayarla(
         .set(&data.db, guild_id, Setting::Welcome(Some(kanal.id), mesaj.clone()))
         .await?;
     let preview = members::render(&greetings::pick_welcome(mesaj.as_deref(), &[]).template, ctx.author(), "Sunucu", 42);
+    let preview: String = preview.chars().take(PREVIEW_CHARS).collect();
     reply_private(
         ctx,
         format!(
@@ -82,6 +86,7 @@ async fn veda_ayarla(
         .set(&data.db, guild_id, Setting::Goodbye(Some(kanal.id), mesaj.clone()))
         .await?;
     let preview = members::render(&greetings::pick_goodbye(mesaj.as_deref(), &[]).template, ctx.author(), "Sunucu", 41);
+    let preview: String = preview.chars().take(PREVIEW_CHARS).collect();
     reply_private(
         ctx,
         format!(

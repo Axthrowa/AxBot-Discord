@@ -182,20 +182,7 @@ pub const BRIDGE_MISSING: &str = "X, Instagram ve TikTok herkese açık akış s
 fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<(String, String), &'static str> {
     let input = input.trim();
     match kind {
-        Kind::Tiktok => {
-            let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches('@');
-            let valid = (1..=30).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            if !valid {
-                return Err("Kullanıcı adını yaz (ör. `nasa`); harf, rakam, nokta ve alt çizgi içerebilir.");
-            }
-            if let Some(bridge) = bridge {
-                if let Some(path) = kind.bridge_path(name) {
-                    return Ok((format!("{bridge}{path}"), format!("@{name}")));
-                }
-            }
-            Ok((format!("https://www.tiktok.com/@{name}"), format!("@{name}")))
-        }
-        Kind::X | Kind::Instagram => {
+        Kind::X | Kind::Instagram | Kind::Tiktok => {
             let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches('@');
             let valid = (1..=30).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
             if !valid {
@@ -267,24 +254,6 @@ pub fn extract_bluesky_handle(url: &str) -> Option<String> {
     }
 }
 
-pub fn extract_tiktok_user(url: &str) -> Option<String> {
-    let idx = url.to_ascii_lowercase().find("tiktok.com/@")?;
-    let rest = &url[idx + "tiktok.com/@".len()..];
-    let user = rest.split(['/', '?', '#']).next()?;
-    if (1..=30).contains(&user.len()) {
-        Some(user.to_owned())
-    } else {
-        None
-    }
-}
-
-fn hash_str(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
-}
-
 pub fn parse_bluesky_json(json_str: &str) -> anyhow::Result<Parsed> {
     let val: serde_json::Value = serde_json::from_str(json_str)?;
     let feed = val
@@ -294,7 +263,8 @@ pub fn parse_bluesky_json(json_str: &str) -> anyhow::Result<Parsed> {
 
     let mut items = Vec::new();
     for item in feed {
-        if item.get("reply").is_some() {
+        // Yanıtlar ve başkasının yeniden paylaşılan gönderileri (`reason`) bu hesabın yeni gönderisi değildir.
+        if item.get("reply").is_some() || item.get("reason").is_some() {
             continue;
         }
         let Some(post) = item.get("post") else { continue };
@@ -344,46 +314,6 @@ pub async fn fetch_bluesky_feed(handle: &str) -> anyhow::Result<Parsed> {
     }
     let text = res.text().await?;
     parse_bluesky_json(&text)
-}
-
-pub fn parse_tiktok_oembed(json_str: &str, user: &str) -> anyhow::Result<Parsed> {
-    let val: serde_json::Value = serde_json::from_str(json_str)?;
-    let title = val
-        .get("title")
-        .and_then(|t| t.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Yeni TikTok videosu");
-    let author = val
-        .get("author_unique_id")
-        .or_else(|| val.get("author_name"))
-        .and_then(|a| a.as_str())
-        .unwrap_or(user);
-    let link = format!("https://www.tiktok.com/@{author}");
-    let id = format!("tiktok_{author}_{:x}", hash_str(title));
-    Ok(Parsed {
-        title: Some(format!("@{author}")),
-        items: vec![Item {
-            id,
-            title: title.to_owned(),
-            link,
-        }],
-    })
-}
-
-pub async fn fetch_tiktok_oembed(user: &str) -> anyhow::Result<Parsed> {
-    let client = crate::net::fetch_client()?;
-    let url = format!("https://www.tiktok.com/oembed?url=https://www.tiktok.com/@{user}");
-    let res = client
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await?;
-    if !res.status().is_success() {
-        bail!("TikTok HTTP {}", res.status());
-    }
-    let text = res.text().await?;
-    parse_tiktok_oembed(&text, user)
 }
 
 /// Rumble kanal sayfasındaki video listesi (`<rum-videos-grid>` içindeki JSON). Planlanmış yayınlar atlanır;
@@ -451,17 +381,8 @@ async fn fetch_any(url: &str) -> anyhow::Result<Parsed> {
         return fetch_rumble(url).await;
     }
     if let Some(handle) = extract_bluesky_handle(url) {
-        if let Ok(parsed) = fetch_bluesky_feed(&handle).await {
-            if !parsed.items.is_empty() {
-                return Ok(parsed);
-            }
-        }
-    } else if let Some(user) = extract_tiktok_user(url) {
-        if let Ok(parsed) = fetch_tiktok_oembed(&user).await {
-            if !parsed.items.is_empty() {
-                return Ok(parsed);
-            }
-        }
+        // Yedek olarak sayfanın RSS'i okunmaz: gönderi kimlikleri farklıdır, eski gönderiler yeni sanılır.
+        return fetch_bluesky_feed(&handle).await;
     }
 
     parse(&fetch_text(url).await?)
@@ -560,7 +481,7 @@ pub fn parse(xml: &str) -> anyhow::Result<Parsed> {
         bail!("bu bir RSS/Atom akışı değil");
     }
     let head_end = item_re.find(xml).map_or(xml.len(), |m| m.start());
-    let title = first(&title_re, &xml[..head_end]);
+    let title = first(&title_re, &xml[..head_end]).map(|t| crate::news::decode(&t));
 
     let items = item_re
         .captures_iter(xml)
@@ -576,7 +497,8 @@ pub fn parse(xml: &str) -> anyhow::Result<Parsed> {
                 .filter(|l| l.starts_with("http://") || l.starts_with("https://"))?;
             let id = first(&guid_re, body).or_else(|| first(&id_re, body)).unwrap_or_else(|| link.clone());
             let title = first(&title_re, body).unwrap_or_default();
-            Some(Item { id, title, link })
+            // Kimlik eski yazımıyla kalır; değişirse eski paylaşımlar yeni sanılır.
+            Some(Item { id, title: crate::news::decode(&title), link: crate::news::decode(&link) })
         })
         .collect();
     Ok(Parsed { title, items })
@@ -612,6 +534,8 @@ fn clean(raw: &str) -> String {
 /// İlk okumada (`seen` boş) hiçbiri duyurulmaz.
 pub fn take_new(seen: &mut Vec<String>, items: &[Item]) -> Vec<Item> {
     let first_read = seen.is_empty();
+    // Akış hatırlanan sayıdan uzunsa (podcast arşivi) sondaki eskiler her turda yeni sanılır, asıl yeniler de unutulurdu.
+    let items = &items[..items.len().min(MAX_SEEN)];
     let mut fresh: Vec<Item> = items.iter().filter(|i| !seen.contains(&i.id)).cloned().collect();
     // Akışta en yeni başta durur: görülenler listesine eskiden yeniye eklenir.
     for item in fresh.iter().rev() {
@@ -834,6 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn long_archives_are_not_announced_again() {
+        let archive: Vec<Item> = (0..400).map(|i| item(&format!("n{i}"))).collect();
+        let mut seen = Vec::new();
+        assert!(take_new(&mut seen, &archive).is_empty());
+        assert!(take_new(&mut seen, &archive).is_empty(), "arşivdeki eski bölümler yeni sanılmaz");
+        let next: Vec<Item> = std::iter::once(item("yeni")).chain(archive).collect();
+        assert_eq!(take_new(&mut seen, &next), [item("yeni")]);
+        assert!(take_new(&mut seen, &next).is_empty());
+    }
+
+    #[test]
+    fn titles_and_links_are_decoded_but_ids_stay() -> anyhow::Result<()> {
+        let parsed = parse(
+            "<rss><channel><title>A &#8211; B</title><item><title>It&#8217;s new</title>\
+             <link>https://x.com/?a=1&#038;b=2</link><guid>https://x.com/?t=y&#038;p=3</guid></item></channel></rss>",
+        )?;
+        assert_eq!(parsed.title.as_deref(), Some("A – B"));
+        let expected = Item { id: "https://x.com/?t=y&#038;p=3".to_owned(), title: "It’s new".to_owned(), link: "https://x.com/?a=1&b=2".to_owned() };
+        assert_eq!(parsed.items, [expected]);
+        Ok(())
+    }
+
+    #[test]
     fn resolves_sources() {
         assert_eq!(
             resolve_source(Kind::Bluesky, "@Ad.bsky.social"),
@@ -848,6 +795,7 @@ mod tests {
     #[test]
     fn social_kinds_need_a_bridge() {
         assert_eq!(resolve_with_bridge(Kind::X, "@nasa", None), Err(BRIDGE_MISSING));
+        assert_eq!(resolve_with_bridge(Kind::Tiktok, "@nasa", None), Err(BRIDGE_MISSING));
         assert_eq!(
             resolve_with_bridge(Kind::X, "https://x.com/NASA/", Some("http://rsshub:1200")),
             Ok(("http://rsshub:1200/twitter/user/NASA".to_owned(), "@NASA".to_owned()))
@@ -945,10 +893,6 @@ mod tests {
         assert_eq!(extract_bluesky_handle("https://bsky.app/profile/user.bsky.social/rss"), Some("user.bsky.social".to_owned()));
         assert_eq!(extract_bluesky_handle("https://bsky.app/profile/handle.com"), Some("handle.com".to_owned()));
         assert_eq!(extract_bluesky_handle("https://other.com/profile/test"), None);
-
-        assert_eq!(extract_tiktok_user("https://www.tiktok.com/@creator"), Some("creator".to_owned()));
-        assert_eq!(extract_tiktok_user("https://tiktok.com/@cool.dancer"), Some("cool.dancer".to_owned()));
-        assert_eq!(extract_tiktok_user("https://other.com/@creator"), None);
     }
 
     #[test]
@@ -971,6 +915,15 @@ mod tests {
                         "record": { "text": "This is a reply", "createdAt": "2026-11-21T12:05:00Z" }
                     },
                     "reply": { "root": { "uri": "..." } }
+                },
+                {
+                    "post": {
+                        "uri": "at://did:plc:456/app.bsky.feed.post/3repost",
+                        "cid": "bafyreicid3",
+                        "author": { "handle": "baskasi.bsky.social" },
+                        "record": { "text": "Başkasının gönderisi" }
+                    },
+                    "reason": { "$type": "app.bsky.feed.defs#reasonRepost" }
                 }
             ]
         }"#;
@@ -980,22 +933,6 @@ mod tests {
         assert_eq!(parsed.items[0].id, "bafyreicid1");
         assert_eq!(parsed.items[0].title, "First main post!");
         assert_eq!(parsed.items[0].link, "https://bsky.app/profile/author.bsky.social/post/3abcdef");
-        Ok(())
-    }
-
-    #[test]
-    fn parses_tiktok_oembed_feed() -> anyhow::Result<()> {
-        let json = r#"{
-            "title": "Fun dance video #trending",
-            "author_unique_id": "dancer",
-            "author_name": "Dancer Pro"
-        }"#;
-
-        let parsed = parse_tiktok_oembed(json, "dancer")?;
-        assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].title, "Fun dance video #trending");
-        assert_eq!(parsed.items[0].link, "https://www.tiktok.com/@dancer");
-        assert!(parsed.items[0].id.starts_with("tiktok_dancer_"));
         Ok(())
     }
 

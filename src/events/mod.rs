@@ -78,7 +78,7 @@ async fn handle_inner(
         }
         serenity::FullEvent::InviteCreate { data: invite } => {
             if let Some(guild_id) = invite.guild_id {
-                data.invites.on_create(guild_id, &invite.code, invite.inviter.as_ref().map(|u| u.id), invite.uses);
+                data.invites.on_create(guild_id, &invite.code, invite.inviter.as_ref().map(|u| u.id), invite.uses, invite.max_uses);
                 eventlog::invite_changed(ctx, data, guild_id, &invite.code, invite.channel_id, invite.inviter.as_ref(), true).await;
             }
         }

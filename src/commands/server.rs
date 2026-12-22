@@ -453,16 +453,20 @@ pub async fn gecici_oda(
         }
     };
     data.guild_configs.set(&data.db, guild_id, Setting::TempVoiceHub(Some(hub))).await?;
+    let mut note = "";
     if panel == Some(true) {
         let (embed, components) = crate::tempvoice::build_main_hub_message();
         let msg = serenity::CreateMessage::new().embed(embed).components(components);
-        let _ = ctx.channel_id().send_message(ctx.http(), msg).await;
+        if let Err(e) = ctx.channel_id().send_message(ctx.http(), msg).await {
+            tracing::warn!(guild = %guild_id, error = %e, "Geçici oda paneli gönderilemedi");
+            note = "\n⚠️ Panel mesajı bu kanala gönderilemedi; botun buraya yazma izni olduğundan emin olup komutu yeniden kullan.";
+        }
     }
     reply_private(
         ctx,
         format!(
             "✅ {} kanalına giren üyelere kendi ses odası açılacak; oda boşalınca silinir.\n\
-             Oda sahibi `/oda isim`, `/oda limit`, `/oda kilitle`, `/oda aç` komutlarını kullanabilir.",
+             Oda sahibi `/oda isim`, `/oda limit`, `/oda kilitle`, `/oda aç` komutlarını kullanabilir.{note}",
             hub.mention()
         ),
     )
