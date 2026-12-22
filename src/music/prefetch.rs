@@ -18,6 +18,8 @@ use symphonia::core::io::MediaSource;
 
 /// Saklanan akış adresinin güvenle kullanılabileceği süre (YouTube adresleri ~6 saat geçerli).
 const FRESH_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+/// YouTube dışında (SoundCloud) adresler ~2 saat geçerli; şarkı çalarken bitmesin diye pay bırakılır.
+const FRESH_ELSEWHERE: Duration = Duration::from_secs(30 * 60);
 /// yt-dlp takılırsa komut sonsuza kadar beklemesin.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -102,6 +104,17 @@ impl Prefetched {
         let target = result.webpage_url.as_deref().unwrap_or(&result.url).to_owned();
         let args = self.args.clone();
         let seek = self.seek_to;
+        // HLS'i ffmpeg adresinden okur: hemen başlar ve diske yazmaz (yt-dlp önce bütün parçaları dosyaya indirir).
+        if super::cache::is_hls_stream(&result.url) {
+            let (url, headers) = (result.url.clone(), result.http_headers.clone().unwrap_or_default());
+            match tokio::task::spawn_blocking(move || super::filters::open_url_with_seek(&url, &headers, seek.unwrap_or_default()))
+                .await
+                .map_err(|e| AudioStreamError::Fail(e.into()))?
+            {
+                Ok(stream) => return Ok(stream),
+                Err(e) => tracing::debug!(error = %e, "HLS akışı açılamadı, yt-dlp deneniyor"),
+            }
+        }
         match tokio::task::spawn_blocking(move || super::filters::open_ytdlp_pipeline(&target, &args, seek))
             .await
             .map_err(|e| AudioStreamError::Fail(e.into()))?
@@ -174,8 +187,17 @@ impl Prefetched {
             }
         }
 
+        // YouTube dışı bağlantı: akış adresi önce öğrenilir; HLS ise (SoundCloud) indirilmeden çalınır.
+        let elsewhere = self.target.starts_with("http") && super::extra::youtube_video_id(&self.target).is_none();
+        if elsewhere && self.result.as_ref().is_none_or(|(_, at)| at.elapsed() >= FRESH_ELSEWHERE) {
+            if let Some(inner) = &mut self.inner {
+                self.result = query(inner).await.ok().map(|found| (found, Instant::now()));
+            }
+        }
+        let streams = self.result.as_ref().is_some_and(|(found, _)| super::cache::is_hls_stream(&found.url));
+
         // 2. RAM önbelleğinde yoksa ve arama/sarma yoksa doğrudan RAM önbelleğine indir.
-        if !self.target.is_empty() && self.seek_to.is_none() {
+        if !self.target.is_empty() && self.seek_to.is_none() && !streams {
             let ytdlp_bin = super::filters::ytdlp();
             let (direct_url, headers, duration) = self
                 .result
@@ -213,7 +235,11 @@ impl Prefetched {
             had_cached_result = true;
             if fetched_at.elapsed() < FRESH_FOR {
                 match self.open(&result).await {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        // Tekrarda ve sarmada yt-dlp yeniden çalıştırılmasın.
+                        self.result = Some((result, fetched_at));
+                        return Ok(stream);
+                    }
                     Err(e) => tracing::debug!(error = %e, "Saklanan akış adresi açılamadı"),
                 }
             }

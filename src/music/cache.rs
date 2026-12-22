@@ -280,12 +280,19 @@ async fn try_direct_http_ram_download(
     Ok(Bytes::from(buf))
 }
 
+/// yt-dlp parçalı akışı (HLS: SoundCloud) çıktısı stdout'ken bile bulunduğu klasöre `--Frag1.part` gibi, her şarkıda AYNI adla
+/// yazar. Yarıda kesilen indirmenin artığı sonraki şarkıya eklenir ve o silinene kadar hiçbir SoundCloud şarkısı çözülmezdi.
+pub const NO_LEFTOVERS: &str = "--no-continue";
+/// Aynı adlı parçalar yüzünden parçalı olabilen (YouTube dışı) indirmeler birbirini bekler.
+static FRAGMENTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn ytdlp_command(ytdlp: &str, user_args: &[String]) -> Command {
     let mut cmd = Command::new(ytdlp);
     cmd.args([
         "-q",
         "--no-warnings",
         "--no-playlist",
+        NO_LEFTOVERS,
         "--buffer-size",
         "1024k",
         "-f",
@@ -444,6 +451,10 @@ pub async fn download_to_ram_cache(
     if configured_ram_cache_limit() == 0 {
         return Err("RAM önbelleği kapalı (MUSIC_RAM_CACHE_MB=0).".to_owned());
     }
+    // yt-dlp bunu parça parça diske yazıp ~18 sn'de indirir; ffmpeg ise doğrudan akıştan ~1 sn'de çalar (`prefetch`).
+    if target.contains("soundcloud.com/") {
+        return Err("SoundCloud şarkısı indirilmeden akıştan çalınır".to_owned());
+    }
     if let Some(dur) = duration {
         if dur.as_secs() > MAX_CACHEABLE_SECS {
             return Err(format!(
@@ -502,6 +513,7 @@ pub async fn download_to_ram_cache(
     }
 
     // 2. Yol: yt-dlp stdout indirmesi
+    let _alone = if super::extra::youtube_video_id(target).is_none() { Some(FRAGMENTS.lock().await) } else { None };
     debug!(target, "yt-dlp stdout ile RAM önbelleğe indirme başlatılıyor");
     let quick = match fast_client_args(user_args, target) {
         Some(args) => try_ytdlp_ram_download(ytdlp, &args, target, QUICK_FIRST_BYTE).await.map_err(|e| debug!(target, error = %e, "Hızlı YouTube istemcisi olmadı, varsayılanla deneniyor")).ok(),

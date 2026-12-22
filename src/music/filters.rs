@@ -220,7 +220,7 @@ impl PrebufferedPipeReader {
             state = self.inner.1.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if state.data.is_empty() {
-            return Err(AudioStreamError::Fail("yt-dlp ses vermeden kapandı".into()));
+            return Err(AudioStreamError::Fail("kaynak ses vermeden kapandı".into()));
         }
         Ok(())
     }
@@ -401,7 +401,7 @@ pub fn open_ytdlp_pipeline(
 ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
     let mut ytdl_cmd = Command::new(ytdlp());
     ytdl_cmd
-        .args(["-q", "--no-warnings", "--no-playlist", "--buffer-size", "1024k"])
+        .args(["-q", "--no-warnings", "--no-playlist", super::cache::NO_LEFTOVERS, "--buffer-size", "1024k"])
         .args(user_args)
         .args(["-f", "ba/b[acodec!=none]/ba/b", "-o", "-", target])
         .stdin(Stdio::null())
@@ -478,11 +478,14 @@ pub fn open_url_with_seek(url: &str, headers: &HashMap<String, String>, seek: Du
         seek_str = seek.as_secs_f64().to_string();
         args.extend(["-ss", &seek_str]);
     }
-    args.extend(["-i", url, "-vn"]);
+    // Cevap vermeyen adres şarkıyı süresiz bekletmesin.
+    args.extend(["-rw_timeout", "15000000", "-i", url, "-vn"]);
     args.extend(["-af", BASE_RESAMPLE_AF]);
     args.extend(PCM_OUT);
-    let child = spawn(&args, Stdio::null())?;
-    pcm_stream_prebuffered(vec![child])
+    // Açılamayan adres boş akış verir ve şarkı sessizce geçilirdi; ilk ses beklenir ki çağıran başka yol denesin.
+    let reader = PrebufferedPipeReader::new(vec![spawn(&args, Stdio::null())?])?;
+    reader.wait_first()?;
+    Ok(pcm_stream(reader))
 }
 
 /// Kaynağı filtre zincirinden geçirir. `raw_pcm`: kaynak başlıksız 48 kHz stereo f32 PCM.
@@ -705,10 +708,11 @@ mod tests {
     #[ignore = "gerçek yt-dlp, ffmpeg ve SoundCloud'a istek atar"]
     async fn live_soundcloud_plays() -> anyhow::Result<()> {
         use poise::serenity_prelude::UserId;
+        const URL: &str = "https://soundcloud.com/forss/flickermood";
         let music = super::super::Music::new(songbird::Songbird::serenity(), reqwest::Client::new());
         for filter in [Filter::Off, Filter::Nightcore] {
             let (input, info) = music
-                .resolve("https://soundcloud.com/forss/flickermood", UserId::new(1), GuildId::new(1))
+                .resolve(URL, UserId::new(1), GuildId::new(1))
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("{} {:?} {filter:?}", info.title, info.duration);
@@ -717,6 +721,21 @@ mod tests {
             let n = decoded_packets(wrap(input, GuildId::new(1), &filters, &Applied::default())).await?;
             anyhow::ensure!(n >= 40, "{filter:?}: yalnızca {n} paket");
         }
+        anyhow::ensure!(!super::super::cache::has_cached_audio(URL), "HLS şarkısı indirilmeden çalınmalı");
+        anyhow::ensure!(open_url("https://playback.media-streaming.soundcloud.cloud/yok/playlist.m3u8", &HashMap::new()).is_err());
+
+        // Yarıda kesilmiş bir indirmenin artığı şarkıyı bozmaz ve geride kalmaz.
+        let leftover = std::path::Path::new("--Frag1.part");
+        std::fs::write(leftover, [0u8; 761])?;
+        let played = tokio::task::spawn_blocking(|| -> anyhow::Result<u64> {
+            let mut stream = open_ytdlp_pipeline(URL, &[], None)?;
+            Ok(std::io::copy(&mut stream.input, &mut std::io::sink())?)
+        })
+        .await?;
+        let cleaned = !leftover.exists();
+        let _ = std::fs::remove_file(leftover);
+        // 213 sn'lik şarkının tamamı: 48 kHz stereo f32.
+        anyhow::ensure!(cleaned && played? > 210 * 48_000 * 8, "artık şarkıya karıştı");
         Ok(())
     }
 
