@@ -52,7 +52,7 @@ pub struct RoleBoost {
     pub percent: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LevelSettings {
     pub enabled: bool,

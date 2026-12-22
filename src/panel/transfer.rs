@@ -30,7 +30,12 @@ macro_rules! typed {
                 known = true;
                 let parsed: $t = serde_json::from_value($value.clone()).map_err(|_| "ice")?;
                 if $write {
-                    $state.settings.set(&$state.db, $guild, parsed).await.map_err(|e| {
+                    let now = chrono::Utc::now().timestamp();
+                    let saved = $state.settings.try_update(&$state.db, $guild, |s: &mut $t| {
+                        *s = serde_json::from_value(keep_running($key, serde_json::to_value(&parsed)?, &serde_json::to_value(&*s)?, now))?;
+                        Ok::<_, serde_json::Error>(())
+                    });
+                    saved.await.and_then(|r| r.map_err(Into::into)).map_err(|e| {
                         tracing::warn!(guild = %$guild, error = ?e, "Panel: içe aktarılan ayar kaydedilemedi");
                         "hata"
                     })?;
@@ -39,6 +44,59 @@ macro_rules! typed {
         )*
         Ok::<bool, &'static str>(known)
     }};
+}
+
+/// Botun ayarın içinde tuttuğu "nerede kaldım" bilgisi dosyadan alınmaz: eski hâli yazılsaydı bot aynı mesajları yeniden
+/// atar, başka sunucunun AutoMod kurallarını düzenlemeye çalışırdı.
+fn keep_running(key: &str, mut value: Value, current: &Value, now: i64) -> Value {
+    let kept = match key {
+        "backup" => "last_unix",
+        "birthdays" => "anniversary_done",
+        "discord_automod" => "rule_ids",
+        "feeds" => {
+            for feed in value["feeds"].as_array_mut().into_iter().flatten() {
+                let known = current["feeds"].as_array().into_iter().flatten().find(|f| f["url"] == feed["url"]);
+                // Yeni akışta boş liste: ilk okumada var olanlar duyurulmadan görülmüş sayılır.
+                feed["seen"] = known.map_or_else(|| Value::Array(Vec::new()), |f| f["seen"].clone());
+            }
+            return value;
+        }
+        "timers" => {
+            for timer in value["timers"].as_array_mut().into_iter().flatten() {
+                if let Ok(parsed) = serde_json::from_value::<crate::scheduler::recurring::Timer>(timer.clone()) {
+                    timer["next_unix"] = parsed.next_after(now).into();
+                }
+            }
+            return value;
+        }
+        _ => return value,
+    };
+    value[kept] = current[kept].clone();
+    value
+}
+
+/// Yazılan ayarın bot tarafındaki karşılığı (yoksa bot yeniden başlayana ya da sayfa kaydedilene kadar etkisiz kalırdı).
+async fn after_write(state: &WebState, guild_id: GuildId, key: &str) {
+    match key {
+        "timers" => crate::scheduler::recurring::mark_active(guild_id),
+        "modules" => {
+            let modules = crate::commands::modules_of(&state.db, &state.settings, guild_id).await;
+            let http = std::sync::Arc::clone(&state.http);
+            tokio::spawn(async move { crate::commands::register_guild(http, &crate::commands::all(), guild_id, &modules).await });
+        }
+        "discord_automod" => {
+            use crate::nativeautomod::{self, NativeAutomodSettings};
+            let applied = async {
+                let mut rules = (*state.settings.get::<NativeAutomodSettings>(&state.db, guild_id).await?).clone();
+                nativeautomod::apply(&state.http, guild_id, &mut rules).await;
+                state.settings.update(&state.db, guild_id, |s: &mut NativeAutomodSettings| s.rule_ids = rules.rule_ids).await
+            };
+            if let Err(e) = applied.await {
+                tracing::warn!(guild = %guild_id, error = ?e, "Panel: içe aktarılan Discord AutoMod kuralları uygulanamadı");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Panelin tanıdığı ayar türleri; verilen makroyu bu listeyle çağırır.
@@ -88,7 +146,11 @@ pub(super) async fn apply(state: &WebState, guild_id: GuildId, key: &str, value:
         })?;
         return Ok(true);
     }
-    known_settings!(typed!(state, guild_id, key, value, write))
+    let known = known_settings!(typed!(state, guild_id, key, value, write))?;
+    if write {
+        after_write(state, guild_id, key).await;
+    }
+    Ok(known)
 }
 
 /// Bilinen bir ayarın varsayılan değeri (ayar geçmişi, henüz kaydı olmayan ayarın eski hâlini bununla gösterir).
@@ -173,4 +235,31 @@ pub async fn export(State(state): State<WebState>, headers: HeaderMap, Path(guil
         text,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn import_keeps_where_the_bot_left_off() {
+        let feeds = keep_running(
+            "feeds",
+            json!({ "feeds": [{ "url": "a", "seen": ["eski"] }, { "url": "b", "seen": ["eski"] }] }),
+            &json!({ "feeds": [{ "url": "a", "seen": ["eski", "yeni"] }] }),
+            0,
+        );
+        assert_eq!(feeds, json!({ "feeds": [{ "url": "a", "seen": ["eski", "yeni"] }, { "url": "b", "seen": [] }] }));
+
+        let timer = json!({ "id": 1, "channel": 5, "message": "m", "interval_mins": 60, "next_unix": 100 });
+        let timers = keep_running("timers", json!({ "timers": [timer] }), &json!({}), 10_000);
+        assert_eq!(timers["timers"][0]["next_unix"], 100 + 3 * 3600, "kaçan turlar hemen gönderilmez, düzen korunur");
+
+        let backup = keep_running("backup", json!({ "every_days": 7, "last_unix": 1 }), &json!({ "every_days": 0, "last_unix": 9 }), 0);
+        assert_eq!(backup, json!({ "every_days": 7, "last_unix": 9 }));
+        let rules = keep_running("discord_automod", json!({ "spam": true, "rule_ids": { "spam": 7 } }), &json!({ "rule_ids": { "spam": null } }), 0);
+        assert_eq!(rules, json!({ "spam": true, "rule_ids": { "spam": null } }));
+        assert_eq!(keep_running("music", json!({ "autoplay": true }), &json!({}), 0), json!({ "autoplay": true }));
+    }
 }

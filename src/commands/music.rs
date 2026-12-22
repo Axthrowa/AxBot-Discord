@@ -594,8 +594,7 @@ pub async fn ses(
     if varsayilan.unwrap_or(false) {
         let mut settings = data.music.settings(guild_id);
         settings.default_volume = lvl;
-        let _ = data.music.save_settings(&data.db, guild_id, settings.clone()).await;
-        let _ = data.settings.set(&data.db, guild_id, settings).await;
+        data.music.save_settings(&data.db, guild_id, settings).await?;
         ctx.say(format!("🔊 Ses seviyesi **%{lvl}** olarak ayarlandı ve sunucu varsayılanı yapıldı.")).await?;
     } else {
         let icon = match lvl {
@@ -1099,7 +1098,6 @@ async fn m_dj(
         settings.max_length_secs = m;
     }
     data.music.save_settings(&data.db, guild_id, settings.clone()).await?;
-    let _ = data.settings.set(&data.db, guild_id, settings.clone()).await;
     let text = match &rol {
         Some(role) => format!(
             "🎧 DJ rolü: **{}**. Müziği artık bu roldekiler, yöneticiler ve kanalda tek başına olan üye yönetebilir; şarkı eklemek herkese açık. (Maks süre: {})",

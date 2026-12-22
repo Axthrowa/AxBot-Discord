@@ -425,20 +425,22 @@ pub async fn automation_save(state: &WebState, guild_id: GuildId, input: &Input<
     };
     let numbers = |key: &str| -> Result<Vec<u32>, &'static str> { input.all(key).into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect() };
     let (removed, on) = (numbers("auto_del")?, numbers("auto_on")?);
-    let current = state.settings.get::<AutomationSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    let new = parse_automation(input, settings.next_id())?;
-    settings.automations.retain(|a| !removed.contains(&a.id));
-    for automation in &mut settings.automations {
-        automation.enabled = on.contains(&automation.id);
-    }
-    if let Some(automation) = new {
-        if settings.automations.len() >= automations::MAX_AUTOMATIONS {
-            return Err("limit");
+    let new = parse_automation(input, 0)?;
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut AutomationSettings| {
+        let id = settings.next_id();
+        settings.automations.retain(|a| !removed.contains(&a.id));
+        for automation in &mut settings.automations {
+            automation.enabled = on.contains(&automation.id);
         }
-        settings.automations.push(automation);
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)
+        if let Some(automation) = new {
+            if settings.automations.len() >= automations::MAX_AUTOMATIONS {
+                return Err("limit");
+            }
+            settings.automations.push(Automation { id, ..automation });
+        }
+        Ok(())
+    });
+    saved.await.map_err(failed)?
 }
 
 #[derive(Debug, Deserialize)]
@@ -796,37 +798,37 @@ pub async fn achievement_save(state: &WebState, guild_id: GuildId, input: &Input
         return Err("hata");
     }
     let removed = input.all("custom_del");
-    let current = state.settings.get::<AchievementSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    let new = parse_achievement(input, next_key(&settings))?;
     let reset_target = input.raw("reset_target");
     if !reset_target.is_empty() && input.raw("reset_confirm") != "SIFIRLA" {
         return Err("sifirla");
     }
 
-    settings.enabled = input.checked("enabled");
-    settings.announce = input.checked("announce");
-    settings.dm = input.checked("dm");
-    settings.near_notice = input.checked("near_notice");
-    settings.public_page = input.checked("public_page");
-    settings.message = short(input, "message", 300)?;
-    settings.channel = pick(input, "channel", &input.options.channels, "kanal")?;
-    settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
-    settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
-    settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
-    apply_badges(input, &mut settings)?;
-    let mut backfill = None;
-    if let Some(definition) = new {
-        if settings.custom.len() >= achievements::MAX_CUSTOM {
-            return Err("limit");
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut AchievementSettings| {
+        let new = parse_achievement(input, next_key(settings))?;
+        settings.enabled = input.checked("enabled");
+        settings.announce = input.checked("announce");
+        settings.dm = input.checked("dm");
+        settings.near_notice = input.checked("near_notice");
+        settings.public_page = input.checked("public_page");
+        settings.message = short(input, "message", 300)?;
+        settings.channel = pick(input, "channel", &input.options.channels, "kanal")?;
+        settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
+        settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
+        settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
+        apply_badges(input, settings)?;
+        let mut backfill = None;
+        if let Some(definition) = new {
+            if settings.custom.len() >= achievements::MAX_CUSTOM {
+                return Err("limit");
+            }
+            if input.checked("c_past") {
+                backfill = Some(definition.clone());
+            }
+            settings.custom.push(definition);
         }
-        if input.checked("c_past") {
-            backfill = Some(definition.clone());
-        }
-        settings.custom.push(definition);
-    }
-    let reset_definition = settings.definitions().into_iter().find(|d| d.key == reset_target);
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+        Ok((backfill, settings.definitions().into_iter().find(|d| d.key == reset_target)))
+    });
+    let (backfill, reset_definition) = saved.await.map_err(failed)??;
     if let Some(definition) = backfill {
         achievements::backfill(&state.db, &state.redis, guild_id, &definition).await.map_err(failed)?;
     }

@@ -79,25 +79,29 @@ async fn karakter(
     let guild_id = guild_id(ctx)?;
     let data = ctx.data();
     let channel = ctx.channel_id();
-    let mut settings = (*data.settings.get::<AiSettings>(&data.db, guild_id).await?).clone();
-    let (key, text) = match ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        None => (None, "✅ Bu kanal varsayılan kişiliğe döndü.".to_owned()),
-        Some(name) => match settings.find_by_name(name) {
-            Some(key) => {
-                let shown = settings.resolve(&key).map_or_else(String::new, |(name, _)| name.to_owned());
-                (Some(key), format!("✅ Bu kanalda artık **{shown}** konuşuyor."))
-            }
-            None => {
-                let names: Vec<String> = settings.choices().into_iter().map(|(_, name)| name).collect();
-                return reply(ctx, format!("Böyle bir karakter yok. Seçenekler: {}", names.join(", "))).await;
-            }
-        },
+    let saved = data.settings.try_update(&data.db, guild_id, |settings: &mut AiSettings| {
+        let (key, text) = match ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            None => (None, "✅ Bu kanal varsayılan kişiliğe döndü.".to_owned()),
+            Some(name) => match settings.find_by_name(name) {
+                Some(key) => {
+                    let shown = settings.resolve(&key).map_or_else(String::new, |(name, _)| name.to_owned());
+                    (Some(key), format!("✅ Bu kanalda artık **{shown}** konuşuyor."))
+                }
+                None => {
+                    let names: Vec<String> = settings.choices().into_iter().map(|(_, name)| name).collect();
+                    return Err(format!("Böyle bir karakter yok. Seçenekler: {}", names.join(", ")));
+                }
+            },
+        };
+        Ok((settings.assign(channel.get(), key), text))
+    });
+    let (changed, mut text) = match saved.await? {
+        Ok(saved) => saved,
+        Err(problem) => return reply(ctx, problem).await,
     };
-    if settings.assign(channel.get(), key) {
-        data.settings.set(&data.db, guild_id, settings).await?;
+    if changed {
         ai::clear_history(&data.redis, channel).await?;
     }
-    let mut text = text;
     if !data.ai.channels(&data.db, guild_id).await?.contains(&channel) {
         text.push_str("\nℹ️ Bu kanal henüz yapay zekâ kanalı değil; `/ai kanal-ekle` ile açabilirsin.");
     }

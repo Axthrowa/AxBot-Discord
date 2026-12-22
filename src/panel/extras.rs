@@ -360,18 +360,19 @@ pub async fn command_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
     let failed = failed(guild_id, "özel komut");
     let removed = input.all("cmd_del");
     let new_command = parse_command(input)?;
-    let current = state.settings.get::<CustomCommandSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    settings.commands.retain(|c| !removed.contains(&c.name.as_str()));
-    if let Some(command) = new_command {
-        settings.commands.retain(|c| c.name != command.name);
-        if settings.commands.len() >= customcmd::MAX_COMMANDS {
-            return Err("limit");
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut CustomCommandSettings| {
+        settings.commands.retain(|c| !removed.contains(&c.name.as_str()));
+        if let Some(command) = new_command {
+            settings.commands.retain(|c| c.name != command.name);
+            if settings.commands.len() >= customcmd::MAX_COMMANDS {
+                return Err("limit");
+            }
+            settings.commands.push(command);
+            settings.commands.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        settings.commands.push(command);
-        settings.commands.sort_by(|a, b| a.name.cmp(&b.name));
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+        Ok(())
+    });
+    saved.await.map_err(&failed)?
 }
 
 // ---------------------------------------------------------------- Tekrarlı mesajlar
@@ -498,12 +499,13 @@ pub async fn timer_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     }
     // Zamanlayıcı bu sırada çalışmış olabilir: sıradaki gönderim zamanları eskisiyle ezilmesin.
     let saved = state.settings.try_update(&state.db, guild_id, |s: &mut TimerSettings| {
+        let id = s.next_id();
         s.timers.retain(|t| !removed.contains(&t.id));
         if let Some(timer) = new_timer {
             if s.timers.len() >= recurring::MAX_TIMERS {
                 return Err("limit");
             }
-            s.timers.push(Timer { id: s.next_id(), ..timer });
+            s.timers.push(Timer { id, ..timer });
         }
         Ok(s.timers.is_empty())
     });
@@ -1065,6 +1067,7 @@ pub async fn feed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
 
     // Bot bu sırada yeni paylaşımları "görüldü" yazmış olabilir: güncel hâli değiştirilir, yoksa aynı paylaşım yine duyurulurdu.
     let saved = state.settings.try_update(&state.db, guild_id, |s: &mut FeedSettings| {
+        let id = s.next_id();
         s.feeds.retain(|f| !removed.contains(&f.id));
         let Some(feed) = new_feed else { return Ok(()) };
         if s.feeds.len() >= feeds::MAX_FEEDS {
@@ -1073,7 +1076,7 @@ pub async fn feed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
         if s.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
             return Err("tekrar");
         }
-        s.feeds.push(feeds::Feed { id: s.next_id(), ..feed });
+        s.feeds.push(feeds::Feed { id, ..feed });
         Ok(())
     });
     saved.await.map_err(&failed)?

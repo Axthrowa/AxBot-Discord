@@ -143,9 +143,8 @@ async fn karsilama_tema(
 ) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let data = ctx.data();
-    let mut settings = (*members::welcome_settings(data, guild_id).await).clone();
-    settings.themes = tema.key().map(|k| vec![k.to_owned()]).unwrap_or_default();
-    data.settings.set(&data.db, guild_id, settings).await?;
+    let themes = tema.key().map(|k| vec![k.to_owned()]).unwrap_or_default();
+    data.settings.update(&data.db, guild_id, |s: &mut crate::cards::WelcomeSettings| s.themes = themes).await?;
     let text = match tema.key() {
         Some(_) => format!("🎬 Hazır karşılama ve veda mesajları artık **{}** temalı. Denemek için `/karşılama test`.", poise::ChoiceParameter::name(&tema)),
         None => "🎬 Hazır mesajlar artık bütün temalardan karışık seçilecek. Birden fazla tema seçmek için web paneli (`/panel`).".to_owned(),

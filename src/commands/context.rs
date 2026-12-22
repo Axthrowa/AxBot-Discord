@@ -147,23 +147,25 @@ pub async fn resim_kara_liste(ctx: Context<'_>, message: serenity::Message) -> R
             Err(e) => return reply_private(ctx, format!("❌ Resim okunamadı: {e}.")).await,
         }
     }
-    let current = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await?;
-    let mut settings = (*current).clone();
-    let before = settings.blocked_images.len();
-    for entry in entries {
-        if !settings.blocked_images.iter().any(|b| b.hash == entry.hash) {
-            settings.blocked_images.push(entry);
+    let saved = data.settings.try_update(&data.db, guild_id, |settings: &mut crate::automod::rules::ModSettings| {
+        let before = settings.blocked_images.len();
+        for entry in entries {
+            if !settings.blocked_images.iter().any(|b| b.hash == entry.hash) {
+                settings.blocked_images.push(entry);
+            }
         }
-    }
-    if settings.blocked_images.len() > crate::automod::rules::MAX_BLOCKED_IMAGES {
-        return reply_private(ctx, "Kara liste dolu (en fazla 100 resim); panelden eskileri kaldır.").await;
-    }
-    let added = settings.blocked_images.len() - before;
-    data.settings.set(&data.db, guild_id, settings).await?;
+        if settings.blocked_images.len() > crate::automod::rules::MAX_BLOCKED_IMAGES {
+            return Err("Kara liste dolu (en fazla 100 resim); panelden eskileri kaldır.");
+        }
+        Ok((settings.blocked_images.len() - before, settings.actions.blocked_images == crate::automod::rules::RuleAction::Off))
+    });
+    let (added, off) = match saved.await? {
+        Ok(saved) => saved,
+        Err(full) => return reply_private(ctx, full).await,
+    };
     if let Err(e) = message.delete(ctx.http()).await {
         tracing::debug!(error = %e, "Kara listeye alınan resmin mesajı silinemedi");
     }
-    let off = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await.is_ok_and(|s| s.actions.blocked_images == crate::automod::rules::RuleAction::Off);
     let hint = if off { " Panel → Moderasyon → Kurallar'da \"Kara listedeki resimler\" kuralını açmayı unutma." } else { "" };
     reply_private(ctx, format!("✅ {added} resim kara listeye alındı ve mesaj silindi.{hint}")).await
 }

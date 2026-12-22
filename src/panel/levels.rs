@@ -327,8 +327,6 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         voice_ignore_muted: input.checked("voice_ignore_muted"),
         voice_ignore_deafened: input.checked("voice_ignore_deafened"),
         voice_ignore_afk: input.checked("voice_ignore_afk"),
-        // Sıralama sayfasındaki yönetici araçlarından ayarlanır.
-        join_invite: current.join_invite.clone(),
         levelup_card: input.checked("levelup_card"),
         ..LevelSettings::default()
     };
@@ -356,7 +354,9 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         warn!(guild = %guild_id, error = ?e, "Panel: seviye ayarı kaydedilemedi");
         "hata"
     };
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    // Davet, sıralama sayfasındaki yönetici araçlarından ayarlanır.
+    let save = |s: &mut LevelSettings| *s = LevelSettings { join_invite: s.join_invite.take(), ..settings };
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)?;
     state.leveling.set_exclusions(&state.db, guild_id, &xp_channels, &xp_roles).await.map_err(failed)?;
     for level in deletions {
         state.leveling.remove_reward(&state.db, guild_id, level).await.map_err(failed)?;

@@ -182,12 +182,7 @@ async fn run(state: &WebState, guild_id: GuildId, form: &[(String, String)]) -> 
 }
 
 async fn set_invite(state: &WebState, guild_id: GuildId, code: Option<String>, done: &'static str) -> &'static str {
-    let saved = async {
-        let mut settings: LevelSettings = (*state.settings.get::<LevelSettings>(&state.db, guild_id).await?).clone();
-        settings.join_invite = code;
-        state.settings.set(&state.db, guild_id, settings).await
-    }
-    .await;
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut LevelSettings| s.join_invite = code).await;
     ok(saved, guild_id, done)
 }
 

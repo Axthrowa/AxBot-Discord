@@ -248,11 +248,6 @@ async fn revert(state: &WebState, guild_id: GuildId, id: i64) -> Result<(), &'st
     for (key, value) in &plugins {
         super::transfer::apply(state, guild_id, key, value, true).await?;
     }
-    if plugins.iter().any(|(key, _)| *key == "modules") {
-        let modules = crate::commands::modules_of(&state.db, &state.settings, guild_id).await;
-        let http = std::sync::Arc::clone(&state.http);
-        tokio::spawn(async move { crate::commands::register_guild(http, &crate::commands::all(), guild_id, &modules).await });
-    }
     Ok(())
 }
 

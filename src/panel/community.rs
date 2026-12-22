@@ -221,40 +221,42 @@ pub async fn community_save(state: &WebState, guild_id: GuildId, input: &Input<'
     let bump_reward = if input.raw("bump_reward").is_empty() { 0 } else { input.number("bump_reward", 0, crate::engage::MAX_BUMP_REWARD)? };
     let bump_xp = if input.raw("bump_xp").is_empty() { 0 } else { input.number("bump_xp", 0, crate::engage::MAX_BUMP_REWARD)? };
 
-    let current = state.settings.get::<CommunitySettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    let sticky = schema::list_apply(&STICKY, input, &serde_json::to_value(&settings.sticky).map_err(|_| "hata")?)?;
-    settings.sticky = serde_json::from_value(sticky).map_err(|_| "hata")?;
-    settings.counting_channel = counting_channel;
-    if settings.word_chain_channel != word_chain_channel {
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut CommunitySettings| {
+        let sticky = schema::list_apply(&STICKY, input, &serde_json::to_value(&settings.sticky).map_err(|_| "hata")?)?;
+        settings.sticky = serde_json::from_value(sticky).map_err(|_| "hata")?;
+        settings.counting_channel = counting_channel;
+        let chain_moved = settings.word_chain_channel != word_chain_channel;
+        settings.word_chain_channel = word_chain_channel;
+        settings.confession_channel = confession_channel;
+        settings.confession_log_channel = confession_log_channel;
+        settings.persist_roles = input.checked("persist_roles");
+        settings.voice_xp_per_min = voice_xp_per_min;
+        settings.voice_xp_idle = input.checked("voice_xp_idle");
+        settings.season_channel = season_channel;
+        settings.clip_channel = clip_channel;
+        settings.season_reward = season_reward;
+        settings.boost_channel = boost_channel;
+        settings.boost_message = boost_message;
+        settings.boost_role = boost_role;
+        settings.qotd_channel = input.channel("qotd_channel")?.map(ChannelId::get);
+        settings.qotd_mode = crate::engage::QuestionMode::from_key(input.raw("qotd_mode")).key().to_owned();
+        settings.qotd_hour = Some(qotd_hour);
+        settings.qotd_thread = input.checked("qotd_thread");
+        settings.qotd_questions = qotd_questions;
+        settings.recap_channel = input.channel("recap_channel")?.map(ChannelId::get);
+        settings.weekly_role = input.id("weekly_role", &input.options.roles, "rol")?;
+        settings.bump_enabled = input.checked("bump_enabled");
+        settings.recap_ai = input.checked("recap_ai");
+        settings.thanks_rep = input.checked("thanks_rep");
+        settings.bump_role = input.id("bump_role", &input.options.roles, "rol")?;
+        settings.bump_reward = bump_reward;
+        settings.bump_xp = bump_xp;
+        Ok::<_, &'static str>(chain_moved)
+    });
+    if saved.await.map_err(&failed)?? {
         community::reset_word_chain(&state.redis, guild_id).await;
     }
-    settings.word_chain_channel = word_chain_channel;
-    settings.confession_channel = confession_channel;
-    settings.confession_log_channel = confession_log_channel;
-    settings.persist_roles = input.checked("persist_roles");
-    settings.voice_xp_per_min = voice_xp_per_min;
-    settings.voice_xp_idle = input.checked("voice_xp_idle");
-    settings.season_channel = season_channel;
-    settings.clip_channel = clip_channel;
-    settings.season_reward = season_reward;
-    settings.boost_channel = boost_channel;
-    settings.boost_message = boost_message;
-    settings.boost_role = boost_role;
-    settings.qotd_channel = input.channel("qotd_channel")?.map(ChannelId::get);
-    settings.qotd_mode = crate::engage::QuestionMode::from_key(input.raw("qotd_mode")).key().to_owned();
-    settings.qotd_hour = Some(qotd_hour);
-    settings.qotd_thread = input.checked("qotd_thread");
-    settings.qotd_questions = qotd_questions;
-    settings.recap_channel = input.channel("recap_channel")?.map(ChannelId::get);
-    settings.weekly_role = input.id("weekly_role", &input.options.roles, "rol")?;
-    settings.bump_enabled = input.checked("bump_enabled");
-    settings.recap_ai = input.checked("recap_ai");
-    settings.thanks_rep = input.checked("thanks_rep");
-    settings.bump_role = input.id("bump_role", &input.options.roles, "rol")?;
-    settings.bump_reward = bump_reward;
-    settings.bump_xp = bump_xp;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Panel ayarları
@@ -319,9 +321,6 @@ pub async fn settings_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     if manager_roles.len() > 15 {
         return Err("limit");
     }
-    let current = state.settings.get::<CommunitySettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    settings.manager_roles = manager_roles;
     let every_days: u32 = input.raw("backup_every").parse().ok().filter(|d| crate::backup::AUTO_DAYS.contains(d)).unwrap_or(0);
     let import = input.raw("import_json").trim().to_owned();
     // İçe aktarma önce doğrulanır; hatalıysa bu sayfadaki diğer değişiklikler de yazılmaz.
@@ -330,7 +329,7 @@ pub async fn settings_save(state: &WebState, guild_id: GuildId, input: &Input<'_
         // Dosyadaki yönetici rolleri / yedek ayarı yazıldı; formdakiler onların üzerine yazılmasın.
         return Ok(());
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
+    state.settings.update(&state.db, guild_id, |s: &mut CommunitySettings| s.manager_roles = manager_roles).await.map_err(&failed)?;
     state.settings.update(&state.db, guild_id, |s: &mut crate::backup::BackupSettings| s.every_days = every_days).await.map_err(&failed)
 }
 

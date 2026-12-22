@@ -416,8 +416,6 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
         return Err("limit");
     }
     extra::compile(&settings.regex_patterns).map_err(|_| "kalip")?;
-    let images_removed = input.all("image_del");
-    settings.blocked_images.retain(|image| !images_removed.contains(&image.hash.as_str()));
     settings.honeypot_channels = input.ids("honeypot_channel", &input.options.channels, "kanal")?;
     settings.honeypot_action = HoneypotAction::from_code(input.raw("honeypot_action")).unwrap_or_default();
     settings.hijack_shield = input.checked("hijack_shield");
@@ -466,7 +464,14 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     sync_words(state, guild_id, WordList::Allowed, &legacy.allowed_words, &allowed).await.map_err(failed)?;
     state.automod.refresh(&state.db, &state.redis, guild_id).await.map_err(failed)?;
     let phishing_on = settings.actions.get(Rule::Phishing) != RuleAction::Off;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    // Olay kayıtları kendi sayfasından, kara listedeki resimler komutla da değişir: ikisi güncel hâlinden alınır.
+    let images_removed = input.all("image_del");
+    let save = |s: &mut ModSettings| {
+        let mut blocked_images = std::mem::take(&mut s.blocked_images);
+        blocked_images.retain(|image| !images_removed.contains(&image.hash.as_str()));
+        *s = ModSettings { log: std::mem::take(&mut s.log), blocked_images, ..settings };
+    };
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)?;
     if phishing_on {
         // Kural ilk kez açıldıysa liste 6 saat beklemeden indirilir.
         crate::phishing::refresh_soon();
@@ -572,18 +577,16 @@ pub async fn log_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) ->
         }
     }
 
-    let current = state.settings.get::<ModSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    settings.log.disabled = LOG_EVENTS.iter().map(|(key, _, _)| *key).filter(|key| !enabled.contains(key)).map(str::to_owned).collect();
-    settings.log.ignored_channels = ignored;
-    settings.log.skip_bots = input.checked("skip_bots");
-    settings.log.hide_avatars = input.checked("hide_avatars");
-    settings.log.group_channels = group_channels;
-
     state.configs.set(&state.db, guild_id, Setting::EventLog(channel)).await.map_err(failed)?;
     state.modlog.set_channel(&state.db, guild_id, mod_channel).await.map_err(failed)?;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
-    Ok(())
+    let save = |s: &mut ModSettings| {
+        s.log.disabled = LOG_EVENTS.iter().map(|(key, _, _)| *key).filter(|key| !enabled.contains(key)).map(str::to_owned).collect();
+        s.log.ignored_channels = ignored;
+        s.log.skip_bots = input.checked("skip_bots");
+        s.log.hide_avatars = input.checked("hide_avatars");
+        s.log.group_channels = group_channels;
+    };
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)
 }
 
 // ---------------------------------------------------------------- Discord AutoMod
