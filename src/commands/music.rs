@@ -617,7 +617,7 @@ pub async fn dongu(ctx: Context<'_>) -> Result<(), Error> {
     let Some(current) = call.lock().await.queue().current() else {
         return private(ctx, "Şu an çalan bir şarkı yok.").await;
     };
-    let looping = current.get_info().await?.loops != LoopState::default();
+    let looping = crate::music::track_state(&current).await?.loops != LoopState::default();
     if looping {
         current.disable_loop()?;
         ctx.say("➡️ Döngü kapatıldı.").await?;
@@ -903,7 +903,7 @@ async fn m_sar(
     };
     let music = player(ctx, guild_id).await;
     let playing = music.track_info(current.uuid());
-    let cur_pos = current.get_info().await.ok().map(|s| playing.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
+    let cur_pos = crate::music::track_state(&current).await.ok().map(|s| playing.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
     let target = match crate::music::extra::parse_seek_timestamp(&position, cur_pos) {
         Ok(t) => t,
         Err(msg) => return private(ctx, &format!("❌ {msg}")).await,

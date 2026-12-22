@@ -590,7 +590,7 @@ async fn run_fixed(session: &Session, guild: GuildId, fixed: Fixed) -> anyhow::R
             "🔀 Sıra karıştırıldı."
         }
         Fixed::Loop => {
-            if current.get_info().await?.loops != LoopState::default() {
+            if crate::music::track_state(&current).await?.loops != LoopState::default() {
                 current.disable_loop()?;
                 "🔁 Tekrar kapandı."
             } else {

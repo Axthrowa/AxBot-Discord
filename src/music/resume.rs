@@ -118,7 +118,7 @@ async fn state(music: &Music, guild: GuildId) -> State {
         (call.queue().clone(), call.current_channel())
     };
     let (Some(current), Some(voice)) = (queue.current(), voice) else { return State::Gone };
-    let Ok(Ok(now)) = tokio::time::timeout(Duration::from_secs(2), current.get_info()).await else { return State::Unknown };
+    let Ok(now) = super::track_state(&current).await else { return State::Unknown };
     let Some(playing) = music.track_info(current.uuid()) else { return State::Unknown };
     // Otomatik çalmanın sıraya koyduğu dolgu saklanmaz; açılışta yenisi seçilir.
     let upcoming = queue.current_queue().into_iter().skip(1).filter(|t| !music.autoplayed.contains(&t.uuid()));

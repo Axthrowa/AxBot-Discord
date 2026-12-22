@@ -233,10 +233,10 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
 
     match action {
         "pause" => {
-            if matches!(current.get_info().await?.playing, PlayMode::Pause) { queue.resume()? } else { queue.pause()? }
+            if matches!(super::track_state(&current).await?.playing, PlayMode::Pause) { queue.resume()? } else { queue.pause()? }
         }
         "loop" => {
-            if current.get_info().await?.loops != LoopState::default() { current.disable_loop()? } else { current.enable_loop()? }
+            if super::track_state(&current).await?.loops != LoopState::default() { current.disable_loop()? } else { current.enable_loop()? }
         }
         "back" | "forward" | "seekto" | "restart" => {
             let total = music.track_info(current.uuid()).and_then(|i| i.duration);
@@ -252,7 +252,7 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
                 };
                 Duration::from_secs(secs)
             } else {
-                let played = current.get_info().await?.position;
+                let played = super::track_state(&current).await?.position;
                 let position = music.track_info(current.uuid()).map_or(played, |info| music.track_position(guild_id, played, &info));
                 shifted(position, total, action == "forward")
             };
@@ -392,7 +392,7 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
                     return Ok(());
                 };
                 let info = music.track_info(current.uuid());
-                let cur = current.get_info().await.ok().map(|s| info.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
+                let cur = super::track_state(&current).await.ok().map(|s| info.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
                 let tot = info.and_then(|i| i.duration);
                 (cur, tot)
             };

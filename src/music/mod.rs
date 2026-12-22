@@ -27,8 +27,10 @@ pub mod blocklist;
 pub mod tidy;
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -195,6 +197,7 @@ pub struct Shared {
     cards: DashMap<GuildId, (ChannelId, serenity::MessageId)>,
     /// Kartı en alta taşıma isteklerinin sayacı: yalnız son istek taşır.
     card_bumps: DashMap<GuildId, CardBump>,
+    card_edits: DashMap<GuildId, Arc<CardEdits>>,
     /// Kartını canlı güncelleyen görevi çalışan sunucular (sunucu başına tek görev).
     card_tasks: dashmap::DashSet<GuildId>,
     /// Otomatik çalma sorgusu çalışan sunucular (çift istek/çakışma engeli).
@@ -471,6 +474,7 @@ impl Music {
             history: DashMap::new(),
             cards: DashMap::new(),
             card_bumps: DashMap::new(),
+            card_edits: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
             failures: DashMap::new(),
@@ -510,6 +514,7 @@ impl Music {
             history: DashMap::new(),
             cards: DashMap::new(),
             card_bumps: DashMap::new(),
+            card_edits: DashMap::new(),
             card_tasks: dashmap::DashSet::new(),
             autoplay_tasks: Arc::new(dashmap::DashSet::new()),
             failures: DashMap::new(),
@@ -746,7 +751,7 @@ impl Music {
 
         let current_filter = self.filters.get(&guild_id).map(|f| *f).unwrap_or(filters::Filter::Off);
 
-        let Ok(state) = current.get_info().await else {
+        let Ok(state) = track_state(&current).await else {
             return Err(SONG_CHANGED.to_owned());
         };
 
@@ -1946,7 +1951,7 @@ impl Shared {
         let current = queue.current()?;
         let mut info = self.tracks.get(&current.uuid()).map(|t| t.value().clone())?;
         self.ensure_cover(current.uuid(), &mut info).await;
-        let state = current.get_info().await.ok()?;
+        let state = track_state(&current).await.ok()?;
         let next = queue
             .current_queue()
             .get(1)
@@ -2232,6 +2237,18 @@ impl Shared {
     /// Kartı hemen yeniden çizer (buton/ses değişikliğinden sonra).
     pub(crate) async fn refresh_card_now(&self, http: &Http, guild_id: GuildId) {
         announce_change(guild_id);
+        let edits = self.card_edits(guild_id);
+        // Takılan istek kilidi bırakmasaydı kart bir daha güncellenmezdi.
+        if tokio::time::timeout(CARD_ROUND_LIMIT, edits.latest(self.edit_card(http, guild_id))).await.is_err() {
+            warn!(guild = %guild_id, "Şarkı kartı güncellemesi takıldı");
+        }
+    }
+
+    fn card_edits(&self, guild_id: GuildId) -> Arc<CardEdits> {
+        Arc::clone(&self.card_edits.entry(guild_id).or_default())
+    }
+
+    async fn edit_card(&self, http: &Http, guild_id: GuildId) {
         let Some((channel, message)) = self.cards.get(&guild_id).map(|c| *c) else {
             return;
         };
@@ -2324,6 +2341,11 @@ impl Shared {
         if live.last_key.as_ref() == Some(&key) {
             return false;
         }
+        // Kart şu an başka yerden güncelleniyorsa (düğme, panel) arkasında beklenmez; sonraki tur bakar.
+        let edits = this.card_edits(guild_id);
+        let Ok(_busy) = edits.busy.try_lock() else {
+            return false;
+        };
         let Some((jpeg, content, buttons)) = this.render_card(http, guild_id).await else {
             return false;
         };
@@ -2544,6 +2566,33 @@ impl CardBump {
     }
 }
 
+/// Kart düzenlemelerinin sırası. Discord kanal başına düzenlemeyi sınırlar: her tık ayrı istek atsaydı (ses çubuğu)
+/// istekler dizilir, kart dakikaya yakın geride kalırdı.
+#[derive(Default)]
+struct CardEdits {
+    asked: AtomicU64,
+    busy: Mutex<()>,
+}
+
+impl CardEdits {
+    /// Süren düzenleme bitince `edit`'i çalıştırır; beklerken yenisi istendiyse yalnız sonuncusu çalışır (güncel hâli o çizer).
+    async fn latest(&self, edit: impl Future<Output = ()>) {
+        let ticket = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        let _busy = self.busy.lock().await;
+        if self.asked.load(Ordering::Relaxed) == ticket {
+            edit.await;
+        }
+    }
+}
+
+/// Parçanın anlık durumu. Ses bağlantısı kopukken songbird hiç cevap vermez; süresiz beklenirse düğmeler ve kart takılır.
+pub async fn track_state(track: &TrackHandle) -> anyhow::Result<songbird::tracks::TrackState> {
+    match tokio::time::timeout(Duration::from_secs(2), track.get_info()).await {
+        Ok(state) => Ok(state?),
+        Err(_) => anyhow::bail!("ses motoru cevap vermedi"),
+    }
+}
+
 /// Canlı kart görevinin turlar arası durumu.
 #[derive(Default)]
 struct LiveCard {
@@ -2735,6 +2784,21 @@ fn reorder<T>(queue: &mut VecDeque<T>, from: usize, to: usize) -> Option<&T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn burst_of_clicks_edits_the_card_twice() {
+        let (edits, done) = (CardEdits::default(), AtomicU64::new(0));
+        let edit = || {
+            edits.latest(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                done.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        tokio::join!(edit(), edit(), edit(), edit(), edit(), edit());
+        assert_eq!(done.load(Ordering::Relaxed), 2, "ilk tık hemen, sonuncusu en güncel hâliyle");
+        edit().await;
+        assert_eq!(done.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn previous_tracks_go_right_after_current() {
