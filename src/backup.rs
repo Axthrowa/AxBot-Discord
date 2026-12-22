@@ -620,8 +620,6 @@ pub struct ServerTemplate {
     #[serde(default = "default_template_category")]
     pub category: String,
     pub snapshot: Snapshot,
-    #[serde(default)]
-    pub settings: Option<serde_json::Value>,
 }
 
 fn default_template_category() -> String {
@@ -833,7 +831,6 @@ mod tests {
                 channels: vec![channel("genel-sohbet", "text"), channel("ses-odasi", "voice")],
                 ..Snapshot::default()
             },
-            settings: Some(serde_json::json!({"leveling": {"rate": 1.5}})),
         };
         let json = serde_json::to_string(&tmpl)?;
         let parsed: ServerTemplate = serde_json::from_str(&json)?;
@@ -841,11 +838,10 @@ mod tests {
         assert_eq!(parsed.category, "oyun");
         assert_eq!(parsed.snapshot.roles.len(), 2);
 
-        // Kategori ve ayarlar alanı olmayan minimal JSON varsayılanlarla açılır
-        let minimal_json = r#"{"id":"test1234","name":"Basit","snapshot":{"guild_name":"B","roles":[],"channels":[]}}"#;
+        // Kategorisi olmayan ve eski sürümün ayar kopyasını taşıyan kayıt da açılır
+        let minimal_json = r#"{"id":"test1234","name":"Basit","snapshot":{"guild_name":"B","roles":[],"channels":[]},"settings":{"automations":{}}}"#;
         let minimal_parsed: ServerTemplate = serde_json::from_str(minimal_json)?;
         assert_eq!(minimal_parsed.category, "genel");
-        assert_eq!(minimal_parsed.settings, None);
         Ok(())
     }
 

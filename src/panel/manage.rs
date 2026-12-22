@@ -414,9 +414,7 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
     }
     let previous = economy::load_settings(&state.settings, &state.db, guild_id).await.map_err(&failed)?;
     let boosts = economy::perks::parse_boosts(input.raw("eco_boosts")).map_err(|_| "artis")?;
-    let icon = input.raw("eco_icon_data").trim();
-    let currency = if icon.is_empty() { currency } else { currency_emoji(state, guild_id, icon).await? };
-    let settings = economy::EconomySettings {
+    let mut settings = economy::EconomySettings {
         lottery_ticket: i64::from(input.number("eco_lottery", 0, 1_000_000)?),
         lottery_channel: input.channel("eco_lottery_ch")?.map(ChannelId::get),
         crate_reward: i64::from(input.number("eco_crate", 0, 1_000_000)?),
@@ -491,6 +489,11 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
             name,
         })
     };
+    // Emoji en son: başka bir alan hatalıyken yüklenseydi her denemede bir emoji yeri dolardı.
+    let icon = input.raw("eco_icon_data").trim();
+    if !icon.is_empty() {
+        settings.currency = currency_emoji(state, guild_id, icon).await?;
+    }
     for item in items.iter().filter(|i| removed.contains(&i.id)) {
         economy::remove_item(&state.db, guild_id, &item.name).await.map_err(&failed)?;
     }

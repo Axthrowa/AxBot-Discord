@@ -6,7 +6,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use poise::serenity_prelude::GuildId;
 use serde_json::{Map, Value};
 
@@ -190,8 +190,8 @@ pub async fn import(state: &WebState, guild_id: GuildId, raw: &str) -> Result<us
     Ok(wanted.len())
 }
 
-/// Güvenli eklenti ayarlarını JSON nesnesi olarak çeker.
-pub async fn export_safe_settings(db: &sqlx::PgPool, guild_id: GuildId) -> anyhow::Result<Value> {
+/// Taşınabilir eklenti ayarları. Gizli anahtar içerebilir (webhook); yalnız sunucunun kendi yöneticisine verilir.
+async fn exported(db: &sqlx::PgPool, guild_id: GuildId) -> anyhow::Result<Map<String, Value>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT plugin, data FROM plugin_settings WHERE guild_id = $1 ORDER BY plugin",
     )
@@ -207,7 +207,7 @@ pub async fn export_safe_settings(db: &sqlx::PgPool, guild_id: GuildId) -> anyho
             plugins.insert(key, value);
         }
     }
-    Ok(Value::Object(plugins))
+    Ok(plugins)
 }
 
 /// `GET /panel/sunucu/{id}/ayarlar-disa-aktar`: yalnızca gerçek sunucu yöneticileri.
@@ -221,9 +221,13 @@ pub async fn export(State(state): State<WebState>, headers: HeaderMap, Path(guil
     if !is_guild_admin(&state, session.user, guild_id).await {
         return forbidden();
     }
-    let plugins = match export_safe_settings(&state.db, guild_id).await {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
+    let plugins = match exported(&state.db, guild_id).await {
+        Ok(plugins) => plugins,
+        // Boş dosya verilmez: yönetici ayarlarını yedeklediğini sanırdı.
+        Err(e) => {
+            tracing::warn!(guild = %guild_id, error = ?e, "Panel: ayarlar dışa aktarılamadı");
+            return Redirect::to(&format!("/panel/sunucu/{guild_id}/eklenti/ayarlar?durum=hata")).into_response();
+        }
     };
     let body = serde_json::json!({ "format": FORMAT, "version": 1, "guild": guild_id.get().to_string(), "plugins": plugins });
     let text = serde_json::to_string_pretty(&body).unwrap_or_default();

@@ -82,7 +82,7 @@ async fn deliver(http: &Http, client: &reqwest::Client, owners: &[UserId], webho
         match sent {
             Ok(response) if response.status().is_success() => return,
             Ok(response) => debug!(status = %response.status(), "Hata bildirimi webhook'u reddetti"),
-            Err(e) => debug!(error = %e, "Hata bildirimi webhook'una ulaşılamadı"),
+            Err(e) => debug!(error = %e.without_url(), "Hata bildirimi webhook'una ulaşılamadı"),
         }
     }
     // Webhook yoksa ya da başarısızsa: bot sahiplerine özel mesaj.

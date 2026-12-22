@@ -168,7 +168,7 @@ async fn webhook(http: &serenity::Http, channel: ChannelId, bot: UserId) -> anyh
 }
 
 /// Mesajın dosyalarını yeniden yüklemek için indirir: asıl mesaj silinince Discord dosyaların bağlantılarını da kapatır.
-async fn copy_files(client: &reqwest::Client, files: &[&serenity::Attachment]) -> anyhow::Result<Vec<CreateAttachment>> {
+pub(crate) async fn copy_files(client: &reqwest::Client, files: &[&serenity::Attachment]) -> anyhow::Result<Vec<CreateAttachment>> {
     anyhow::ensure!(files.iter().fold(0_u32, |sum, f| sum.saturating_add(f.size)) <= MAX_FILES_BYTES, "dosyalar çok büyük");
     let mut copies = Vec::with_capacity(files.len());
     for file in files {

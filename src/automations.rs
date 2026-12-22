@@ -1068,7 +1068,8 @@ pub async fn send_webhook(
             debug!(automation_id = automation.id, status = %resp.status(), "Otomasyon webhook başarıyla gönderildi");
         }
         Err(err) => {
-            warn!(automation_id = automation.id, error = %err, "Otomasyon webhook gönderilemedi");
+            // Webhook adresi (Slack, Discord) kendisi gizlidir; günlüğe yazılmaz.
+            warn!(automation_id = automation.id, error = %err.without_url(), "Otomasyon webhook gönderilemedi");
         }
     }
 }

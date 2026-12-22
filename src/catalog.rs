@@ -254,8 +254,10 @@ fn rawg_request(http: &reqwest::Client, path: &str) -> anyhow::Result<reqwest::R
     Ok(http.get(format!("{RAWG}{path}")).timeout(TIMEOUT).query(&[("key", key)]))
 }
 
+/// Hata metnine adres yazılmaz: API anahtarı adresin içindedir, metin günlüğe ve hata bildirimine düşer.
 async fn send_json(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
-    Ok(request.send().await?.error_for_status()?.json().await?)
+    let read = async { request.send().await?.error_for_status()?.json().await };
+    read.await.map_err(|e: reqwest::Error| e.without_url().into())
 }
 
 /// Liste isteğinin adres parametreleri (anahtar hariç).
@@ -508,6 +510,13 @@ pub fn imdb_rating(id: &str) -> Option<(f32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn network_errors_do_not_carry_the_api_key() {
+        let request = reqwest::Client::new().get("http://127.0.0.1:1/x").query(&[("api_key", "gizli")]);
+        let error = send_json(request).await.err().map(|e| format!("{e:?}")).unwrap_or_default();
+        assert!(!error.is_empty() && !error.contains("gizli"), "{error}");
+    }
 
     #[test]
     fn parses_tmdb_and_rawg_items() -> anyhow::Result<()> {

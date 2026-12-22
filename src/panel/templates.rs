@@ -12,12 +12,12 @@ use super::auth;
 use super::is_guild_admin;
 use super::pages::{forbidden, layout, GuildNav, Nav, Page};
 use crate::backup;
-use crate::panel::transfer;
 use crate::web::{escape, WebState};
 
 #[derive(Deserialize, Default)]
 pub struct TemplateFilter {
     pub cat: Option<String>,
+    pub durum: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -25,7 +25,6 @@ pub struct CreateTemplateForm {
     pub name: String,
     pub category: Option<String>,
     pub description: Option<String>,
-    pub include_settings: Option<String>,
     pub csrf: String,
 }
 
@@ -59,6 +58,9 @@ pub async fn list_page(
     };
 
     let mut body = String::with_capacity(8192);
+    if query.durum.as_deref() == Some("hata") {
+        body.push_str("<div class=\"flash err\">❌ Kaydedilemedi; biraz sonra tekrar dene.</div>");
+    }
 
     let _ = write!(
         body,
@@ -90,9 +92,6 @@ pub async fn list_page(
          </select></div>\
          <div><label style=\"display:block;margin-bottom:4px;font-weight:600;\">Açıklama (opsiyonel):</label>\
          <textarea name=\"description\" placeholder=\"Şablon hakkında kısa bilgi…\" style=\"width:100%;height:60px;\"></textarea></div>\
-         <div><label style=\"display:flex;align-items:center;gap:8px;cursor:pointer;\">\
-         <input type=\"checkbox\" name=\"include_settings\" value=\"1\" checked> Güvenli bot ayarlarını da dahil et (seviye oranları, automod)\
-         </label></div>\
          <div><button type=\"submit\" class=\"btn on\">Şablon Kodu Oluştur</button></div>\
          </form></div>",
         guild,
@@ -199,23 +198,17 @@ pub async fn create_template(
         return forbidden();
     };
 
-    let safe_settings = if form.include_settings.as_deref() == Some("1") {
-        transfer::export_safe_settings(&state.db, guild_id).await.ok()
-    } else {
-        None
-    };
-
     let tmpl = backup::ServerTemplate {
         id: backup::generate_template_id(),
         name: form.name.trim().chars().take(50).collect(),
         description: form.description.map(|d| d.trim().chars().take(150).collect()).filter(|d: &String| !d.is_empty()),
-        category: form.category.map(|c| c.trim().to_lowercase()).unwrap_or_else(|| "genel".to_owned()),
+        category: form.category.map(|c| c.trim().to_lowercase().chars().take(20).collect()).unwrap_or_else(|| "genel".to_owned()),
         snapshot,
-        settings: safe_settings,
     };
 
     if let Err(e) = backup::save_template(&state.db, Some(guild_id), Some(session.user), &tmpl).await {
         tracing::warn!(guild = %guild_id, error = ?e, "Web panelden şablon kaydedilemedi");
+        return Redirect::to(&format!("/panel/sunucu/{guild}/sablonlar?durum=hata")).into_response();
     }
 
     Redirect::to(&format!("/panel/sunucu/{guild}/sablonlar")).into_response()
@@ -241,14 +234,12 @@ pub async fn export_json(
         return forbidden();
     };
 
-    let safe_settings = transfer::export_safe_settings(&state.db, guild_id).await.ok();
     let tmpl = backup::ServerTemplate {
         id: backup::generate_template_id(),
         name: snapshot.guild_name.clone(),
         description: Some(format!("{} sunucusundan dışa aktarılan şablon", snapshot.guild_name)),
         category: "genel".to_owned(),
         snapshot,
-        settings: safe_settings,
     };
 
     let text = serde_json::to_string_pretty(&tmpl).unwrap_or_default();

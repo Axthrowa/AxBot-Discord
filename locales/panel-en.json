@@ -517,7 +517,6 @@
  "Güvenilmeyen birinin açtığı webhook'u anında sil (webhook'la toplu spam / etiketlemeye karşı)": "Instantly delete a webhook created by someone untrusted (against webhook mass spam / pings)",
  "Güvenilmeyen birinin bir role verdiği yönetici / moderasyon yetkisini ve bir üyeye verdiği yetkili rolü geri al": "Revert admin / moderation permissions an untrusted person gives to a role, and staff roles they give to a member",
  "Güvenilmeyen birinin eklediği botu anında at": "Instantly kick a bot added by someone untrusted",
- "Güvenli bot ayarlarını da dahil et (seviye oranları, automod)": "Include safe bot settings too (level rates, automod)",
  "HATA": "ERROR",
  "HTML Yok": "No HTML",
  "Haber kanalı": "News channel",

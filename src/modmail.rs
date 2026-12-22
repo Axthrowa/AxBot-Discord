@@ -22,6 +22,10 @@ pub const MAX_GREETING: usize = 500;
 const LINK_SECS: u64 = 30 * 24 * 3600;
 /// Üye başına dakikada en fazla bu kadar özel mesaj iletilir.
 const RATE_LIMIT: i64 = 6;
+/// Gömülü mesaj metninin Discord sınırı.
+const MAX_TEXT: usize = 4096;
+/// Ek bağlantılarına ayrılan en çok yer; kalanı metnindir.
+const MAX_LINKS: usize = 3000;
 const NOTE_PREFIX: char = '.';
 const CLOSE_COMMAND: &str = "!kapat";
 const DEFAULT_GREETING: &str = "Mesajın yetkili ekibine iletildi. Cevap geldiğinde buradan haber vereceğim.";
@@ -49,15 +53,16 @@ fn thread_key(thread: ChannelId) -> String {
 
 /// Mesajın iletilecek metni: içerik + eklerin bağlantıları (Discord gömülü metin sınırına göre kırpılır).
 pub fn relay_text(content: &str, attachments: &[String]) -> String {
-    let mut text: String = content.trim().chars().take(3500).collect();
-    for url in attachments.iter().take(6) {
-        if !text.is_empty() {
-            text.push('\n');
+    let mut links = String::new();
+    for url in attachments {
+        let line = format!("\n📎 {url}");
+        if links.chars().count() + line.chars().count() <= MAX_LINKS {
+            links.push_str(&line);
         }
-        text.push_str("📎 ");
-        text.push_str(url);
     }
-    text
+    let room = MAX_TEXT - links.chars().count();
+    let content: String = content.trim().chars().take(room).collect();
+    format!("{content}{links}").trim_start().to_owned()
 }
 
 /// Alt başlıktaki yetkili mesajının türü.
@@ -112,18 +117,27 @@ async fn sent_this_minute(redis: &ConnectionManager, user: UserId) -> i64 {
     pipe.query_async::<(i64,)>(&mut conn).await.map_or(1, |(count,)| count)
 }
 
-/// Üyenin bulunduğu ve ModMail'i açık olan ilk sunucu.
+/// Üyenin bulunduğu ve ModMail'i açık olan sunucu. Birden çoksa açık konuşması olan, o da yoksa hep aynı (ilk) sunucu:
+/// cevap başka sunucunun yetkililerine gitmesin.
 async fn target_guild(ctx: &serenity::Context, data: &Data, user: UserId) -> Option<(GuildId, ChannelId, std::sync::Arc<ModmailSettings>)> {
-    for guild_id in ctx.cache.guilds() {
+    let mut guilds = ctx.cache.guilds();
+    guilds.sort_unstable();
+    let mut first = None;
+    for guild_id in guilds {
         let Ok(settings) = data.settings.get::<ModmailSettings>(&data.db, guild_id).await else { continue };
         let Some(channel) = settings.channel.filter(|c| *c != 0) else { continue };
         // Önbellek kilidi hemen bırakılır.
         let is_member = ctx.cache.guild(guild_id).is_some_and(|g| g.members.contains_key(&user));
-        if is_member {
-            return Some((guild_id, ChannelId::new(channel), settings));
+        if !is_member {
+            continue;
         }
+        let found = (guild_id, ChannelId::new(channel), settings);
+        if matches!(redis_get(&data.redis, &user_key(guild_id, user)).await, Ok(Some(_))) {
+            return Some(found);
+        }
+        first.get_or_insert(found);
     }
-    None
+    first
 }
 
 fn attachment_urls(msg: &Message) -> Vec<String> {
@@ -312,7 +326,11 @@ mod tests {
         assert_eq!(relay_text("  selam ", &[]), "selam");
         assert_eq!(relay_text("", &["https://cdn/a.png".to_owned()]), "📎 https://cdn/a.png");
         assert_eq!(relay_text("bak", &["https://cdn/a.png".to_owned()]), "bak\n📎 https://cdn/a.png");
-        assert!(relay_text(&"a".repeat(9000), &[]).chars().count() <= 3500);
+        assert_eq!(relay_text(&"a".repeat(4000), &[]).chars().count(), 4000, "Discord'un izin verdiği en uzun mesaj kırpılmaz");
+        let files = vec![format!("https://cdn/{}", "b".repeat(300)); 10];
+        let full = relay_text(&"a".repeat(4000), &files);
+        assert_eq!(full.chars().count(), 4096, "ekli uzun mesaj da gömülü mesaja sığar");
+        assert_eq!(full.matches("📎").count(), 9);
         assert_eq!(relay_text("   ", &[]), "");
     }
 }

@@ -167,6 +167,12 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
                 kind: PermissionOverwriteType::Role(everyone),
             },
             PermissionOverwrite { allow: Permissions::empty(), deny: Permissions::VIEW_CHANNEL, kind: PermissionOverwriteType::Role(role) },
+            // @everyone yazamaz: botun kendi izni olmazsa doğrulama mesajını o da gönderemezdi.
+            PermissionOverwrite {
+                allow: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS,
+                deny: Permissions::empty(),
+                kind: PermissionOverwriteType::Member(state.cache.current_user().id),
+            },
         ];
         let channel = guild_id
             .create_channel(http, CreateChannel::new("doğrulama").kind(ChannelType::Text).permissions(overwrites).audit_log_reason(REASON))
@@ -210,14 +216,26 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
     if input.checked("wz_ver") {
         let http = state.http.clone();
         tokio::spawn(async move {
-            let (mut given, mut failed) = (0u32, 0u32);
+            let (mut given, mut failed, mut unread) = (0u32, 0u32, 0u32);
             let mut members = std::pin::pin!(guild_id.members_iter(&http));
             while let Some(member) = members.next().await {
-                let Ok(member) = member else { break };
+                // Rolü almayan üye kanalları göremez: okunamayan sayfa yeniden istenir.
+                let member = match member {
+                    Ok(member) => member,
+                    Err(_) if unread < 10 => {
+                        unread += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(guild = %guild_id, given, error = %e, "Doğrulama sihirbazı: üye listesi okunamadı; kalan üyelere rol verilmedi");
+                        return;
+                    }
+                };
                 if member.user.bot || member.roles.contains(&role) {
                     continue;
                 }
-                match http.add_member_role(guild_id, member.user.id, role, Some(REASON)).await {
+                match crate::net::twice(|| http.add_member_role(guild_id, member.user.id, role, Some(REASON))).await {
                     Ok(()) => given += 1,
                     Err(_) => failed += 1,
                 }

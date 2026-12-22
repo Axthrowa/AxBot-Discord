@@ -420,14 +420,12 @@ async fn sablon_olustur(
     let Some(snapshot) = backup::take_lasting(&ctx.serenity_context().cache, &ctx.data().db, guild_id).await? else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
-    let safe_settings = crate::panel::transfer::export_safe_settings(&ctx.data().db, guild_id).await.ok();
     let tmpl = backup::ServerTemplate {
         id: backup::generate_template_id(),
         name: ad.trim().to_owned(),
         description: aciklama.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty()),
         category: kategori.map(|k| k.trim().to_lowercase()).unwrap_or_else(|| "genel".to_owned()),
         snapshot,
-        settings: safe_settings,
     };
     let template_id = backup::save_template(&ctx.data().db, Some(guild_id), Some(ctx.author().id), &tmpl).await?;
     reply_private(
@@ -539,8 +537,7 @@ async fn sablon_bilgi(
         .field("Kod", format!("`{}`", tmpl.id), true)
         .field("Kategori", format!("`{}`", tmpl.category), true)
         .field("Rol Sayısı", tmpl.snapshot.roles.len().to_string(), true)
-        .field("Kanal Sayısı", tmpl.snapshot.channels.len().to_string(), true)
-        .field("Ayarlar", if tmpl.settings.is_some() { "✅ Var" } else { "❌ Yok" }, true);
+        .field("Kanal Sayısı", tmpl.snapshot.channels.len().to_string(), true);
 
     ctx.send(CreateReply::default().embed(embed).ephemeral(true)).await?;
     Ok(())
