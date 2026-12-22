@@ -50,6 +50,7 @@ use crate::db::snowflake;
 use crate::guild_config::to_id;
 
 mod bitrate;
+mod rejoin;
 pub mod resume;
 pub use self::bitrate::restore_leftovers;
 mod status;
@@ -234,6 +235,8 @@ pub struct Shared {
     seeds: DashMap<GuildId, String>,
     /// Müzik durdurulup kanaldan çıkıldı (bkz. `resume.rs`).
     stopped: tokio::sync::Notify,
+    /// Kopan ses bağlantısı yeniden kurulan sunucular (bkz. `rejoin.rs`); değer: bitince dinleyicilere bakacak görev var.
+    rejoining: DashMap<GuildId, bool>,
 }
 
 /// Açık panel sayfalarına müziğin değiştiğini bildirir (bkz. `panel/player.rs`).
@@ -493,6 +496,7 @@ impl Music {
             autoplayed: dashmap::DashSet::new(),
             seeds: DashMap::new(),
             stopped: tokio::sync::Notify::new(),
+            rejoining: DashMap::new(),
         }))
     }
 
@@ -533,6 +537,7 @@ impl Music {
             autoplayed: dashmap::DashSet::new(),
             seeds: DashMap::new(),
             stopped: tokio::sync::Notify::new(),
+            rejoining: DashMap::new(),
         }))
     }
 
@@ -1665,7 +1670,9 @@ impl Music {
         if first_join {
             // Discord konuşmacıların ses kaynaklarını bağlanır bağlanmaz bildirir; dinleyici önceden kurulur.
             let call = self.songbird.get_or_insert(guild_id);
-            crate::recording::watch_speakers(&mut *call.lock().await, guild_id);
+            let mut call = call.lock().await;
+            crate::recording::watch_speakers(&mut call, guild_id);
+            rejoin::watch(&mut call, self, guild_id);
         }
         let call = self.songbird.join(guild_id, voice_channel).await?;
         if first_join {
@@ -1834,6 +1841,7 @@ impl Music {
         self.failures.remove(&guild_id);
         self.empty_channels.remove(&guild_id);
         self.card_tasks.remove(&guild_id);
+        self.rejoining.remove(&guild_id);
         self.position_offsets.remove(&guild_id);
         self.played.remove(&guild_id);
         self.seeds.remove(&guild_id);
@@ -1852,6 +1860,12 @@ impl Music {
 
     /// Ses kanalı değişikliklerinde: bot yalnız kaldıysa (7/24 kapalıysa) veya kanaldan atıldıysa ayrılır.
     pub async fn on_voice_state_update(&self, ctx: &serenity::Context, guild_id: GuildId) {
+        if !self.postpone_if_rejoining(ctx, guild_id) {
+            self.check_listeners(ctx, guild_id).await;
+        }
+    }
+
+    async fn check_listeners(&self, ctx: &serenity::Context, guild_id: GuildId) {
         let Some(call) = self.songbird.get(guild_id) else {
             return;
         };

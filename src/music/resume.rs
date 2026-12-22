@@ -113,6 +113,10 @@ async fn save_round(music: &Music, who: &str, redis: &ConnectionManager, known: 
 
 async fn state(music: &Music, guild: GuildId) -> State {
     let Some(call) = music.songbird.get(guild) else { return State::Gone };
+    // Yeniden bağlanırken kısa süre kanalda görünmez.
+    if music.rejoining.contains_key(&guild) {
+        return State::Unknown;
+    }
     let (queue, voice) = {
         let call = call.lock().await;
         (call.queue().clone(), call.current_channel())
