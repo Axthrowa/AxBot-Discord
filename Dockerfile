@@ -72,5 +72,7 @@ ENV XDG_CACHE_HOME=/tmp/cache \
     DENO_DIR=/tmp/deno \
     LD_LIBRARY_PATH=/usr/local/lib/tools \
     YTDLP_PLUGIN_DIRS=/usr/local/lib/yt-dlp-plugins
+# yt-dlp, SoundCloud şarkısının parçalarını çalışma klasörüne yazar; `/` salt okunurdur.
+WORKDIR /tmp
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/discord-bot"]

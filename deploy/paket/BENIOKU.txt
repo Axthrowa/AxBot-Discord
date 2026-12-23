@@ -2,7 +2,7 @@ AxBot — sunucuya kurulum
 ========================
 
 Gerekenler: Linux sunucu (Ubuntu / Debian önerilir), root veya sudo yetkisi,
-~1 GB boş RAM, ~4 GB boş disk. Dışarıya port açmaya gerek yok (bot Discord'a kendisi bağlanır).
+~2 GB boş RAM, ~4 GB boş disk. Dışarıya port açmaya gerek yok (bot Discord'a kendisi bağlanır).
 
 KURULUM
 1. AxBot-sunucu.tar.gz dosyasını sunucuya yükle (örneğin /root klasörüne).

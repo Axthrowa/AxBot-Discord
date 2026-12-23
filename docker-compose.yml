@@ -71,7 +71,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 256m
+    # Şarkı açılırken yt-dlp ve deno da bu kutuda çalışır: aynı anda iki şarkıda ~575 MB + botun kendisi.
+    mem_limit: 1g
 
   # YouTube için PO token ("bot değilim" kanıtı) üreten servis. Yalnızca Docker'ın iç ağında; port açmaz.
   pot:
