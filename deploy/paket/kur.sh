@@ -62,6 +62,9 @@ chown -R root:root "$DIR"
 chmod -R u=rwX,go=rX "$DIR"
 chmod 700 "$DIR"
 chmod 600 .env
+# Sesli komutun yazıya çeviricisi (whisper, ~2 GB RAM) evdeki bilgisayarda çalışır; sunucuda o adreste kimse yok.
+# Adres boşaltılır ki komut hata vermek yerine "kapalı" desin.
+sed -i -E 's#^STT_URL=http://(127\.0\.0\.1|localhost).*#STT_URL=#' .env
 # İsteğe bağlı YouTube çerezi: bot kapsayıcısı (nonroot) okuyabilmeli; üst klasör 700 olduğu için sunucudaki
 # başka kullanıcılar yine erişemez.
 chmod 755 yt-cerez
