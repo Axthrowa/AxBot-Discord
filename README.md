@@ -172,7 +172,7 @@ paket yeniden kurulur; sunucudaki veriler korunur. ARM sunucuda imaj orada derle
 
 Her iki yolda da bot sunucuya taşınınca bu bilgisayarda kapatılmalı (aynı token ile iki bot olur);
 SSH betiği `.sunucuda-calisiyor` dosyası bırakır ve `Botu Başlat.cmd` artık açmaz.
-YouTube veri merkezi IP'lerini sık engeller: sunucuda YouTube müziği çalışmayabilir.
+YouTube veri merkezi IP'lerini sık engeller. Bot engeli görünce şarkıyı kendiliğinden SoundCloud'da arar (aynı ad, yakın süre; remix ve 30 sn'lik önizleme alınmaz); orada kaydı olmayan şarkı çalınamaz.
 
 ## Yapılandırma (`.env`)
 

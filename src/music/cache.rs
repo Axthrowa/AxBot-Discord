@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
+use super::fallback;
+
 /// Parçanın önbelleğe alınması için izin verilen en uzun süre (30 dakika).
 pub const MAX_CACHEABLE_SECS: u64 = 30 * 60;
 
@@ -303,7 +305,8 @@ fn ytdlp_command(ytdlp: &str, user_args: &[String]) -> Command {
     cmd.args(user_args);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
+    // Yalnız hata satırı yazar (`-q --no-warnings`): YouTube engeli buradan anlaşılır.
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     cmd
 }
@@ -412,12 +415,19 @@ async fn try_ytdlp_ram_download(
         buf.extend_from_slice(&temp[..n]);
     }
 
-    let _ = child.wait().await;
-
     if buf.len() < 1024 {
+        let mut reason = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), stderr.take(4096).read_to_end(&mut reason)).await;
+        }
+        let reason = String::from_utf8_lossy(&reason);
+        if !reason.trim().is_empty() {
+            return Err(reason.trim().to_owned());
+        }
         return Err("İndirilen ses akışı çok küçük veya boş (< 1 KB)".to_owned());
     }
 
+    let _ = child.wait().await;
     Ok(Bytes::from(buf))
 }
 
@@ -468,6 +478,10 @@ pub async fn download_to_ram_cache(
     if let Some(cached) = get_cached_audio(target) {
         return Ok(cached);
     }
+    let youtube = fallback::is_youtube(target);
+    if youtube && fallback::PLAYBACK.active() {
+        return Err(fallback::BLOCKED.to_owned());
+    }
 
     // Eşzamanlı aynı anahtar indirme kilidi (in-flight deduplication)
     if !DOWNLOADING.insert(key.clone()) {
@@ -483,6 +497,10 @@ pub async fn download_to_ram_cache(
         }
         if let Some(cached) = get_cached_audio(target) {
             return Ok(cached);
+        }
+        // Beklenen indirme az önce engellendi.
+        if youtube && fallback::PLAYBACK.active() {
+            return Err(fallback::BLOCKED.to_owned());
         }
         DOWNLOADING.insert(key.clone());
     }
@@ -521,7 +539,11 @@ pub async fn download_to_ram_cache(
     };
     let bytes = match quick {
         Some(bytes) => bytes,
-        None => try_ytdlp_ram_download(ytdlp, user_args, target, READ_TIMEOUT).await?,
+        None => try_ytdlp_ram_download(ytdlp, user_args, target, READ_TIMEOUT).await.inspect_err(|e| {
+            if youtube && fallback::is_block(e) {
+                fallback::PLAYBACK.note();
+            }
+        })?,
     };
     info!(target, bytes = bytes.len(), "Şarkı yt-dlp stdout ile RAM önbelleğine alındı");
     put_cached_audio(target, bytes.clone());
@@ -704,6 +726,18 @@ mod tests {
         assert!(fast_client_args(&base, "https://soundcloud.com/a/b").is_none());
         let chosen = vec!["--extractor-args".to_owned(), "youtube:player_client=mweb".to_owned()];
         assert!(fast_client_args(&chosen, "https://youtu.be/x").is_none());
+    }
+
+    /// Engel metni indirme hatasında görünür (yedek kaynağa geçiş buna bakar).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn block_reason_is_reported() -> anyhow::Result<()> {
+        let script = std::env::temp_dir().join(format!("axbot-engel-{}.cmd", std::process::id()));
+        std::fs::write(&script, "@echo ERROR: [youtube] x: Sign in to confirm you are not a bot 1>&2\r\n@exit /b 1\r\n")?;
+        let result = try_ytdlp_ram_download(&script.to_string_lossy(), &[], "https://youtu.be/x", READ_TIMEOUT).await;
+        let _ = std::fs::remove_file(&script);
+        anyhow::ensure!(result.as_ref().is_err_and(|e| fallback::is_block(e)), "{result:?}");
+        Ok(())
     }
 
     #[test]

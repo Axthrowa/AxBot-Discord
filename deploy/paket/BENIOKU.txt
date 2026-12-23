@@ -25,7 +25,8 @@ YARARLI KOMUTLAR (önce: cd /opt/axbot)
   Tekrar başlat:   docker compose start bot
 
 MÜZİK / YOUTUBE ENGELİ
-  Müzik "YouTube bu sunucunun IP adresini bot sanıp engelledi" derse:
+  YouTube sunucuyu engellerse bot şarkıyı kendiliğinden SoundCloud'da arayıp çalar; ayar gerekmez.
+  Orada bulunmayan şarkı çalınamaz. Engelin durumunu görmek için:
       cd /opt/axbot && sudo bash youtube-test.sh
   Betik botu durdurmadan hangi yöntemin (YouTube istemcisi, IPv6, çerez) çalıştığını dener ve
   ne yapılacağını yazar.

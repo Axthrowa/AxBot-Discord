@@ -16,6 +16,8 @@ use songbird::input::metadata::YoutubeDlOutput;
 use songbird::input::{AudioStream, AudioStreamError, AuxMetadata, Compose, Input, YoutubeDl};
 use symphonia::core::io::MediaSource;
 
+use super::fallback;
+
 /// Saklanan akış adresinin güvenle kullanılabileceği süre (YouTube adresleri ~6 saat geçerli).
 const FRESH_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 /// YouTube dışında (SoundCloud) adresler ~2 saat geçerli; şarkı çalarken bitmesin diye pay bırakılır.
@@ -147,7 +149,17 @@ impl Compose for Prefetched {
 
     async fn create_async(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         let started = Instant::now();
+        // RAM'de hazır şarkı engelden etkilenmez.
+        let youtube = fallback::is_youtube(&self.target) && !super::cache::has_cached_audio(&self.target);
+        if youtube && fallback::PLAYBACK.active() {
+            return Err(AudioStreamError::Fail(fallback::BLOCKED.into()));
+        }
         let stream = self.open_source().await;
+        match &stream {
+            Ok(_) if youtube => fallback::PLAYBACK.clear(),
+            Err(e) if youtube && fallback::is_block(&e.to_string()) => fallback::PLAYBACK.note(),
+            _ => {}
+        }
         if stream.is_ok() {
             crate::timings::record(crate::timings::Kind::Play, crate::timings::STEP_AUDIO, started.elapsed());
         }
@@ -188,7 +200,7 @@ impl Prefetched {
         }
 
         // YouTube dışı bağlantı: akış adresi önce öğrenilir; HLS ise (SoundCloud) indirilmeden çalınır.
-        let elsewhere = self.target.starts_with("http") && super::extra::youtube_video_id(&self.target).is_none();
+        let elsewhere = !fallback::is_youtube(&self.target);
         if elsewhere && self.result.as_ref().is_none_or(|(_, at)| at.elapsed() >= FRESH_ELSEWHERE) {
             if let Some(inner) = &mut self.inner {
                 self.result = query(inner).await.ok().map(|found| (found, Instant::now()));
@@ -211,7 +223,7 @@ impl Prefetched {
                 })
                 .unwrap_or((None, None, None));
 
-            if let Ok(bytes) = super::cache::download_to_ram_cache(
+            match super::cache::download_to_ram_cache(
                 self.http.as_ref(),
                 ytdlp_bin,
                 &self.args,
@@ -222,10 +234,15 @@ impl Prefetched {
             )
             .await
             {
-                let source = super::cache::MemoryMediaSource::new(bytes);
-                return Ok(AudioStream {
-                    input: Box::new(source),
-                });
+                Ok(bytes) => {
+                    let source = super::cache::MemoryMediaSource::new(bytes);
+                    return Ok(AudioStream {
+                        input: Box::new(source),
+                    });
+                }
+                // Engelde öbür yollar da aynı cevabı alır; beklenmeden yedek kaynağa geçilir.
+                Err(e) if !elsewhere && fallback::is_block(&e) => return Err(AudioStreamError::Fail(e.into())),
+                Err(_) => {}
             }
         }
 

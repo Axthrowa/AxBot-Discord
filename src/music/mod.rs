@@ -20,6 +20,7 @@ pub mod icons;
 pub mod playlists;
 pub mod soundboard;
 mod prefetch;
+pub mod fallback;
 pub mod cache;
 pub mod meta_cache;
 pub mod innertube;
@@ -387,10 +388,6 @@ fn preferred_client() -> Option<String> {
     PREFERRED_CLIENT.read().ok().and_then(|c| c.clone())
 }
 
-/// Bütün istemciler engellenince yedekler bu zamana (Unix sn) kadar atlanır.
-static ALL_BLOCKED_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-const ALL_BLOCKED_PAUSE_SECS: i64 = 10 * 60;
-
 fn set_preferred_client(client: &str) {
     if let Ok(mut current) = PREFERRED_CLIENT.write() {
         *current = Some(client.to_owned());
@@ -401,7 +398,7 @@ fn client_args(client: Option<&str>) -> Vec<String> {
     client.map(|c| vec!["--extractor-args".to_owned(), format!("youtube:player_client={c}")]).unwrap_or_default()
 }
 
-/// yt-dlp hatası YouTube'un bot engeli mi? (veri merkezi IP'lerinde sık görülür)
+/// Başka bir YouTube istemcisi açabilir mi (bot engeli ya da yaş sınırı)?
 fn is_bot_block(error: &str) -> bool {
     error.contains("Sign in to confirm") || error.contains("not a bot")
 }
@@ -805,7 +802,7 @@ impl Music {
         info.filter = filters::Applied::new(current_filter);
         // Akış geri sarılamaz: döngü şarkıyı baştan bu kaynakla açar.
         let again = info.url.clone().map(|url| self.lazy_track(url, String::new(), None, None, info.requester, guild_id).0);
-        let input = match (input, again.map(|again| filters::wrap(again, guild_id, &self.filters, &info.filter))) {
+        let input = match (input, again.map(|again| filters::wrap(again, guild_id, &self.filters, &info.filter, Some(fallback::Song::of(&info))))) {
             (Input::Live(live, _), Some(Input::Lazy(again))) => Input::Live(live, Some(again)),
             (input, _) => input,
         };
@@ -831,6 +828,8 @@ impl Music {
         if let Some(bytes) = cache::get_cached_audio(url) {
             return filters::open_ram_seek(bytes, target, filter).map_err(|e| format!("RAM önbellek akışı açılamadı: {e}"));
         }
+        // YouTube engellediği için SoundCloud'dan çalınan şarkı oradan sarılır.
+        let url = &fallback::playing(url).map(|hit| hit.url).unwrap_or_else(|| url.to_owned());
         let direct_url = self.resolve_direct_stream_url(url).await.unwrap_or_else(|| url.to_owned());
         filters::open_direct_url_seek(&direct_url, &std::collections::HashMap::new(), target, filter)
             .map_err(|e| format!("Doğrudan akış açılamadı: {e}"))
@@ -1182,14 +1181,19 @@ impl Music {
         }
 
         let result = self.fetch(query, !is_url).await;
+        if result.as_ref().is_err_and(|e| fallback::is_block(e)) {
+            if let Some(found) = self.resolve_blocked(query, is_url, requester, guild_id).await {
+                return Ok(found);
+            }
+        }
         let (input, meta) = result.map_err(|text| {
             warn!(query, error = %text, "Şarkı çözülemedi");
             if text.contains("could not find executable") {
                 "❌ Müzik için gereken **yt-dlp** programı bulunamadı. Bot yöneticisinin `tools` klasörüne kurması gerekiyor."
                     .to_owned()
-            } else if is_bot_block(&text) {
-                "❌ YouTube bu sunucunun IP adresini \"bot\" sanıp engelledi. Biraz sonra tekrar dene; sürerse bot yöneticisine \
-                 haber ver (sunucuya YouTube çerezi eklenmesi gerekebilir)."
+            } else if fallback::is_block(&text) {
+                "❌ YouTube şu an botu engelliyor ve şarkı SoundCloud'da da bulunamadı. Şarkıyı \"sanatçı - şarkı\" diye yaz ya da \
+                 SoundCloud bağlantısını ver."
                     .to_owned()
             } else {
                 format!("❌ **{query}** için çalınabilir bir sonuç bulunamadı.")
@@ -1212,6 +1216,21 @@ impl Music {
             filter: Default::default(),
         };
         Ok((input, info))
+    }
+
+    /// YouTube engelliyken: adıyla aranan şarkı SoundCloud'dan gelir; YouTube bağlantısının yalnız adı öğrenilir,
+    /// sesi çalarken aranır (`fallback::open`).
+    async fn resolve_blocked(&self, query: &str, is_url: bool, requester: UserId, guild_id: GuildId) -> Option<(Input, TrackInfo)> {
+        let (url, title, artist, duration) = if is_url {
+            let (title, channel) = fallback::video_name(&self.http, query).await?;
+            (query.to_owned(), title, channel, None)
+        } else {
+            let hit = fallback::find(&fallback::Song { url: None, title: query.to_owned(), artist: None, duration: None }).await?;
+            (hit.url, hit.title, hit.uploader, hit.duration)
+        };
+        let (input, mut info) = self.lazy_track(url, title, duration, None, requester, guild_id);
+        info.artist = artist;
+        Some((input, info))
     }
 
     /// Bilgisi zaten bilinen bir YouTube videosu: yt-dlp ŞİMDİ çalıştırılmaz, şarkı çalmaya başlarken
@@ -1302,10 +1321,18 @@ impl Music {
         if let Some(cached) = self.check_cached_resolve(target, search) {
             return Ok(cached);
         }
+        // Az önce bütün istemciler engellendiyse kullanıcı her şarkıda beş denemeyi beklemesin.
+        if fallback::is_youtube(target) && fallback::CLIENTS.active() {
+            return Err(fallback::BLOCKED.to_owned());
+        }
         let first = self.fetch_with(target, search, self.args()).await;
         let Err(first_error) = first else {
             if let Ok((_, ref meta)) = first {
                 Self::cache_resolved(target, search, meta);
+            }
+            if fallback::is_youtube(target) {
+                fallback::PLAYBACK.clear();
+                fallback::CLIENTS.clear();
             }
             return first;
         };
@@ -1316,10 +1343,6 @@ impl Music {
         if !blocked && current.is_none() {
             return Err(first_error);
         }
-        // Az önce hepsi engellendiyse kullanıcı her şarkıda beş denemeyi beklemesin.
-        if blocked && chrono::Utc::now().timestamp() < ALL_BLOCKED_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(first_error);
-        }
         let mut other_error = (!blocked).then(|| first_error.clone());
         for client in FALLBACK_CLIENTS.iter().filter(|c| current.as_deref() != Some(**c)) {
             let mut args = self.ytdlp_args.clone();
@@ -1328,6 +1351,8 @@ impl Music {
                 Ok(found) => {
                     info!(client, "YouTube bu istemciyle açıldı; bundan sonra o kullanılacak");
                     set_preferred_client(client);
+                    fallback::PLAYBACK.clear();
+                    fallback::CLIENTS.clear();
                     Self::cache_resolved(target, search, &found.1);
                     return Ok(found);
                 }
@@ -1341,7 +1366,10 @@ impl Music {
         match other_error {
             Some(e) => Err(e),
             None => {
-                ALL_BLOCKED_UNTIL.store(chrono::Utc::now().timestamp() + ALL_BLOCKED_PAUSE_SECS, std::sync::atomic::Ordering::Relaxed);
+                // Yaş sınırı yalnız bu videoyu ilgilendirir.
+                if fallback::is_block(&first_error) {
+                    fallback::CLIENTS.note();
+                }
                 Err(first_error)
             }
         }
@@ -2154,15 +2182,20 @@ impl Shared {
         let next_track = {
             let handler = call.lock().await;
             let queue = handler.queue().current_queue();
-            queue.get(1).and_then(|h| this.tracks.get(&h.uuid()).map(|t| (t.url.clone(), t.duration, t.title.clone())))
+            queue.get(1).and_then(|h| this.tracks.get(&h.uuid()).map(|t| (t.url.clone(), t.duration, t.title.clone(), fallback::Song::of(&t))))
         };
-        let Some((Some(target), duration, title)) = next_track else { return; };
+        let Some((Some(target), duration, title, song)) = next_track else { return; };
         if !target.is_empty() {
             if cache::has_cached_audio(&target) {
                 cache::touch_cached_audio(&target);
                 return;
             }
             let _ = Music(Arc::clone(&this)).fetch(&target, false).await;
+            if fallback::is_youtube(&target) && fallback::PLAYBACK.active() {
+                // Şarkı değişince arama beklenmesin.
+                let _ = fallback::find(&song).await;
+                return;
+            }
             let res = cache::download_to_ram_cache(
                 Some(&this.http),
                 this.ytdlp,
@@ -2396,7 +2429,7 @@ impl Shared {
             }
             // Kart, sıra, duyuru ve ses kanalı durumu temiz adı gösterir.
             info.title = tidy::tidy(&info.title);
-            let input = filters::wrap(input, guild_id, &this.filters, &info.filter);
+            let input = filters::wrap(input, guild_id, &this.filters, &info.filter, Some(fallback::Song::of(&info)));
             // Sıraya eklenenler (veya otomatik çalınanlar) başlayınca duyurulur.
             info.announce = info.announce || !handler.queue().is_empty();
             // `Call::enqueue` her parça için süreyi öğrenmek üzere yt-dlp çalıştırır (parça başına
@@ -3378,7 +3411,7 @@ mod live_tests {
         let songbird = Songbird::serenity();
         let client = reqwest::Client::new();
         let music = Music::with_options(Arc::clone(&songbird), client, None);
-        let wrapped = filters::wrap(input, GuildId::new(1), &music.filters, &filters::Applied::default());
+        let wrapped = filters::wrap(input, GuildId::new(1), &music.filters, &filters::Applied::default(), None);
         match wrapped {
             songbird::input::Input::Lazy(_) => {}
             _ => panic!("Expected Input::Lazy"),

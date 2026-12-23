@@ -564,13 +564,14 @@ pub struct Filtered {
     guild: GuildId,
     filters: Filters,
     applied: Applied,
+    song: Option<super::fallback::Song>,
 }
 
 /// Tembel (henüz açılmamış) kaynakları filtre katmanıyla sarar; diğerlerine dokunmaz.
-/// Açılırken seçili olan filtre `applied`'a yazılır.
-pub fn wrap(input: Input, guild: GuildId, filters: &Filters, applied: &Applied) -> Input {
+/// Açılırken seçili olan filtre `applied`'a yazılır. `song`: YouTube engellerse SoundCloud'da aranacak şarkı.
+pub fn wrap(input: Input, guild: GuildId, filters: &Filters, applied: &Applied, song: Option<super::fallback::Song>) -> Input {
     match input {
-        Input::Lazy(inner) => Input::Lazy(Box::new(Filtered { inner, guild, filters: Arc::clone(filters), applied: applied.clone() })),
+        Input::Lazy(inner) => Input::Lazy(Box::new(Filtered { inner, guild, filters: Arc::clone(filters), applied: applied.clone(), song })),
         other => other,
     }
 }
@@ -592,7 +593,10 @@ impl Compose for Filtered {
     }
 
     async fn create_async(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-        let stream = self.inner.create_async().await?;
+        let stream = match (self.inner.create_async().await, &self.song) {
+            (Err(e), Some(song)) if super::fallback::is_block(&e.to_string()) => super::fallback::open(song, e).await?,
+            (result, _) => result?,
+        };
         let chain = self.chain();
         if chain.is_none() {
             return Ok(stream);
@@ -695,11 +699,54 @@ mod tests {
             for (bytes, seekable) in [(wav.clone(), true), (wav.clone(), false), (raw.clone(), false)] {
                 let filters: Filters = Arc::new(DashMap::new());
                 filters.insert(GuildId::new(1), filter);
-                let input = wrap(Input::Lazy(Box::new(Bytes(bytes, seekable))), GuildId::new(1), &filters, &Applied::default());
+                let input = wrap(Input::Lazy(Box::new(Bytes(bytes, seekable))), GuildId::new(1), &filters, &Applied::default(), None);
                 let n = decoded_packets(input).await?;
                 anyhow::ensure!(n > 5, "{filter:?} seekable={seekable}: {n} paket");
             }
         }
+        Ok(())
+    }
+
+    /// YouTube engelliyken ad, bağlantı ve listeden gelen şarkı SoundCloud'dan çalınır.
+    #[tokio::test]
+    #[ignore = "gerçek yt-dlp, ffmpeg, YouTube ve SoundCloud'a istek atar"]
+    async fn live_blocked_youtube_plays_from_soundcloud() -> anyhow::Result<()> {
+        use super::super::fallback::{self, Song};
+        use poise::serenity_prelude::UserId;
+        let music = super::super::Music::new(songbird::Songbird::serenity(), reqwest::Client::new());
+        fallback::PLAYBACK.note();
+        fallback::CLIENTS.note();
+        for query in ["Tarkan Şımarık", "https://www.youtube.com/watch?v=fJ9rUzIMcZQ"] {
+            let (input, info) = music.resolve(query, UserId::new(1), GuildId::new(1)).await.map_err(|e| anyhow::anyhow!(e))?;
+            let started = std::time::Instant::now();
+            let n = decoded_packets(wrap(input, GuildId::new(1), &Arc::new(DashMap::new()), &info.filter, Some(Song::of(&info)))).await?;
+            let played = info.url.as_deref().and_then(fallback::playing).map(|h| h.url);
+            println!("{query} → {} {:?} → {played:?} ({} ms)", info.title, info.duration, started.elapsed().as_millis());
+            anyhow::ensure!(n >= 40 && played.is_some(), "{query}: {n} paket");
+        }
+
+        // YouTube'da bulunan şarkıların çoğunun SoundCloud'da aynı uzunlukta kaydı vardır.
+        let songs = [
+            "Sezen Aksu Gülümse", "BLOK3 Git", "Müslüm Gürses Affet", "maNga Cevapsız Sorular", "Duman Senden Daha Güzel", "Semicenk Pişman Değilim",
+            "Queen Bohemian Rhapsody", "The Weeknd Blinding Lights", "Eminem Lose Yourself", "Barış Manço Gülpembe",
+        ];
+        let http = reqwest::Client::new();
+        let mut found = 0;
+        // İkişer ikişer: her arama bir yt-dlp açar.
+        for pair in songs.chunks(2) {
+            found += futures_util::future::join_all(pair.iter().map(|query| async {
+                let hit = super::super::innertube::search(&http, query, 1).await.ok()?.into_iter().next()?;
+                let song = Song { url: None, title: hit.title, artist: hit.channel, duration: hit.duration };
+                let same = fallback::find(&song).await;
+                println!("{} {:?} → {:?}", song.title, song.duration, same.as_ref().map(|h| (&h.title, &h.url, h.duration)));
+                same
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .count();
+        }
+        anyhow::ensure!(found >= 7, "10 şarkıdan yalnız {found} tanesi bulundu");
         Ok(())
     }
 
@@ -718,7 +765,7 @@ mod tests {
             println!("{} {:?} {filter:?}", info.title, info.duration);
             let filters: Filters = Arc::new(DashMap::new());
             filters.insert(GuildId::new(1), filter);
-            let n = decoded_packets(wrap(input, GuildId::new(1), &filters, &Applied::default())).await?;
+            let n = decoded_packets(wrap(input, GuildId::new(1), &filters, &Applied::default(), None)).await?;
             anyhow::ensure!(n >= 40, "{filter:?}: yalnızca {n} paket");
         }
         anyhow::ensure!(!super::super::cache::has_cached_audio(URL), "HLS şarkısı indirilmeden çalınmalı");

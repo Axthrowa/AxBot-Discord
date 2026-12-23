@@ -46,7 +46,14 @@ impl EventHandler for TrackNotifier {
             let id = handle.uuid();
             match self.notice {
                 TrackNotice::Audible => {
-                    if let Some(guild) = music.tracks.get(&id).map(|t| t.guild_id) {
+                    let guild = music.tracks.get_mut(&id).map(|mut t| {
+                        // Kart ve sarma, YouTube klibinin değil çalan kaydın süresini kullanır.
+                        if let Some(hit) = t.url.as_deref().and_then(super::fallback::playing) {
+                            t.duration = hit.duration;
+                        }
+                        t.guild_id
+                    });
+                    if let Some(guild) = guild {
                         crate::timings::play_audible(guild);
                         music.failures.remove(&guild);
                     }
