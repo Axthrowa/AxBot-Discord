@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "Redis gerekir"]
     async fn live_timings_survive_in_redis() -> anyhow::Result<()> {
-        dotenvy::dotenv()?;
+        let _ = dotenvy::dotenv();
         let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
         let name = format!("deneme-{}", crate::rand_util::random_u64());
         record(Kind::Command, &name, Duration::from_millis(120));
