@@ -273,28 +273,6 @@ pub fn parse_shortcuts(raw: &str) -> Result<Vec<(String, String)>, usize> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod shortcut_tests {
-    use super::*;
-
-    #[test]
-    fn shortcuts_expand_only_exact_names() -> Result<(), usize> {
-        let list = parse_shortcuts("spam = Spam yapmak (kural 3)
-
- Reklam=Sunucu reklamı
-spam = Tekrarlayan mesaj")?;
-        assert_eq!(list.len(), 2);
-        assert_eq!(expand_reason(Some(" SPAM ".into()), &list).as_deref(), Some("Tekrarlayan mesaj"));
-        assert_eq!(expand_reason(Some("reklam".into()), &list).as_deref(), Some("Sunucu reklamı"));
-        assert_eq!(expand_reason(Some("spam yaptı".into()), &list).as_deref(), Some("spam yaptı"));
-        assert_eq!(expand_reason(None, &list), None);
-        assert_eq!(parse_shortcuts("eşittir yok"), Err(1));
-        assert_eq!(parse_shortcuts("a = b
- = boş ad"), Err(2));
-        Ok(())
-    }
-}
-
 // ---------------------------------------------------------------- Uyarı eşiği cezaları
 
 /// Belirli sayıda aktif uyarıya ulaşınca otomatik uygulanan ceza.
@@ -473,4 +451,26 @@ pub async fn clear_warnings(db: &PgPool, guild_id: GuildId, target: Option<UserI
         }
     };
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_expand_only_exact_names() -> Result<(), usize> {
+        let list = parse_shortcuts("spam = Spam yapmak (kural 3)
+
+ Reklam=Sunucu reklamı
+spam = Tekrarlayan mesaj")?;
+        assert_eq!(list.len(), 2);
+        assert_eq!(expand_reason(Some(" SPAM ".into()), &list).as_deref(), Some("Tekrarlayan mesaj"));
+        assert_eq!(expand_reason(Some("reklam".into()), &list).as_deref(), Some("Sunucu reklamı"));
+        assert_eq!(expand_reason(Some("spam yaptı".into()), &list).as_deref(), Some("spam yaptı"));
+        assert_eq!(expand_reason(None, &list), None);
+        assert_eq!(parse_shortcuts("eşittir yok"), Err(1));
+        assert_eq!(parse_shortcuts("a = b
+ = boş ad"), Err(2));
+        Ok(())
+    }
 }
