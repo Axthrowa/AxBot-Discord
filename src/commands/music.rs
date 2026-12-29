@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use crate::data::Context;
 use crate::error::Error;
 use crate::music::{format_duration, TrackInfo, MAX_QUEUE};
+use crate::timings;
 
 const QUEUE_PAGE: usize = 10;
 
@@ -101,6 +102,7 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
     // Şarkı hızlı bulunursa (önbellek, öneri listesi) "bulundu" mesajı ilk cevap olur; ayrıca ertelenmez.
     let resolve = async {
         let resolved = super::quick_or_defer(ctx, music.resolve_with_cache(&query, ctx.author().id, guild_id)).await;
+        timings::record(timings::Kind::Play, timings::STEP_SEARCH, started.elapsed());
         let handle = match &resolved {
             Ok(Ok((_, info))) => ctx.say(format!("🎵 **{}** bulundu, hazırlanıyor…", info.title)).await.ok(),
             // Hata hemen söylenir; ses kanalı bağlantısı beklenmez (ilk cevap 3 sn'yi geçmesin).
@@ -112,7 +114,12 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         };
         (resolved, handle)
     };
-    let (join_res, (resolved_res, found)) = tokio::join!(music.ensure_connected(&http, guild_id, user_channel), resolve);
+    let join = async {
+        let joined = music.ensure_connected(&http, guild_id, user_channel).await;
+        timings::record(timings::Kind::Play, timings::STEP_JOIN, started.elapsed());
+        joined
+    };
+    let (join_res, (resolved_res, found)) = tokio::join!(join, resolve);
 
     if let Err(e) = join_res {
         tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılım başlatılamadı");
@@ -123,23 +130,12 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
         Err(_) => return Ok(()),
     };
 
-    let max_len = music.settings(guild_id).max_length_secs;
-    if max_len > 0 {
-        if let Some(d) = info.duration {
-            if d.as_secs() > u64::from(max_len) {
-                return private(
-                    ctx,
-                    &format!(
-                        "⏱️ Bu şarkı çok uzun ({}). Bu sunucuda en fazla {} saniyelik şarkılara izin veriliyor.",
-                        crate::music::format_duration(d),
-                        max_len
-                    ),
-                )
-                .await;
-            }
-        }
+    if let Some(problem) = music.too_long(&info) {
+        return private(ctx, &problem).await;
     }
 
+    // Sıra boşsa şarkı hemen çalar: ilk sese kadar geçen süre ölçülür (`TrackNotice::Audible`).
+    timings::play_started(guild_id, started);
     let enqueued = match music
         .enqueue(
             Arc::clone(&ctx.serenity_context().http),
@@ -153,12 +149,16 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
     {
         Ok(enqueued) => enqueued,
         Err(e) => {
+            timings::play_cancelled(guild_id);
             tracing::warn!(guild = %guild_id, error = ?e, "Ses kanalına katılınamadı");
             ctx.say("❌ Ses kanalına katılamadım. Kanalda **Bağlan** ve **Konuş** iznim olduğundan emin ol.")
                 .await?;
             return Ok(());
         }
     };
+    if enqueued.position > 0 || enqueued.added == 0 {
+        timings::play_cancelled(guild_id);
+    }
     tracing::info!(
         guild = %guild_id,
         title = %info.title,
@@ -182,7 +182,7 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
 }
 
 /// `/çal` yazılırken YouTube sonuçları önerilir; seçilen şarkının bilgisi bilindiği için komut aramasız çalışır.
-async fn autocomplete_song(_ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
+async fn autocomplete_song(ctx: Context<'_>, partial: &str) -> Vec<serenity::AutocompleteChoice> {
     let partial = partial.trim();
     // Bağlantılar ve çok kısa metinler için öneri yok (her tuşta istek atılmasın).
     if partial.chars().count() < 3 || partial.starts_with("http") {
@@ -191,6 +191,7 @@ async fn autocomplete_song(_ctx: Context<'_>, partial: &str) -> Vec<serenity::Au
     let Ok(client) = crate::net::fetch_client() else {
         return Vec::new();
     };
+    ctx.data().music.warm_download();
     let hits = crate::music::innertube::search(client, partial, 8).await.unwrap_or_default();
     hits.into_iter()
         .map(|hit| {
@@ -304,6 +305,10 @@ async fn play_spotify(
                 return Ok(());
             }
         };
+        if let Some(problem) = music.too_long(&info) {
+            ctx.say(problem).await?;
+            return Ok(());
+        }
         let enqueued = match music.enqueue(http, guild_id, voice_channel, ctx.channel_id(), input, info.clone()).await {
             Ok(e) => e,
             Err(e) => {
@@ -318,11 +323,12 @@ async fn play_spotify(
     // Liste/albüm: şarkılar sırası gelince YouTube'da aranır (ekleme anında beklenmez).
     let total = list.tracks.len();
     let tracks: Vec<_> = list.tracks.into_iter().take(room).collect();
-    let first = tracks.first().map(|t| format!("{} - {}", t.artists, t.title)).unwrap_or_default();
     let mut items = music.spotify_inputs(tracks, ctx.author().id, guild_id);
     // İlk şarkı çalmaya başlayınca "şimdi çalıyor" kartı gösterilsin.
-    if let Some((_, first)) = items.first_mut() {
-        first.announce = true;
+    let mut first = String::new();
+    if let Some((_, info)) = items.iter_mut().find(|(_, info)| music.refused(info).is_none()) {
+        info.announce = true;
+        first = info.title.clone();
     }
     let enqueued = match music.enqueue_many(http, guild_id, voice_channel, ctx.channel_id(), items).await {
         Ok(enqueued) => enqueued,
@@ -333,7 +339,7 @@ async fn play_spotify(
         }
     };
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let count = enqueued.added;
@@ -376,12 +382,13 @@ async fn play_playlist(
 
     let mut tracks = playlist.tracks;
     // İlk şarkı çalmaya başlayınca "şimdi çalıyor" kartı gösterilsin.
-    if let Some((_, first)) = tracks.first_mut() {
-        first.announce = true;
+    let mut first = String::new();
+    if let Some((_, info)) = tracks.iter_mut().find(|(_, info)| music.refused(info).is_none()) {
+        info.announce = true;
+        first = crate::music::track_line(info);
     }
     let count = tracks.len();
-    let total: std::time::Duration = tracks.iter().filter_map(|(_, info)| info.duration).sum();
-    let first = tracks.first().map(|(_, info)| crate::music::track_line(info)).unwrap_or_default();
+    let total: std::time::Duration = tracks.iter().filter(|(_, info)| music.refused(info).is_none()).filter_map(|(_, info)| info.duration).sum();
     let enqueued = match music
         .enqueue_many(
             Arc::clone(&ctx.serenity_context().http),
@@ -402,7 +409,7 @@ async fn play_playlist(
     };
     tracing::info!(guild = %guild_id, playlist = %playlist.title, count, "Çalma listesi eklendi");
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let count = enqueued.added;
@@ -587,8 +594,7 @@ pub async fn ses(
     if varsayilan.unwrap_or(false) {
         let mut settings = data.music.settings(guild_id);
         settings.default_volume = lvl;
-        let _ = data.music.save_settings(&data.db, guild_id, settings.clone()).await;
-        let _ = data.settings.set(&data.db, guild_id, settings).await;
+        data.music.save_settings(&data.db, guild_id, settings).await?;
         ctx.say(format!("🔊 Ses seviyesi **%{lvl}** olarak ayarlandı ve sunucu varsayılanı yapıldı.")).await?;
     } else {
         let icon = match lvl {
@@ -611,7 +617,7 @@ pub async fn dongu(ctx: Context<'_>) -> Result<(), Error> {
     let Some(current) = call.lock().await.queue().current() else {
         return private(ctx, "Şu an çalan bir şarkı yok.").await;
     };
-    let looping = current.get_info().await?.loops != LoopState::default();
+    let looping = crate::music::track_state(&current).await?.loops != LoopState::default();
     if looping {
         current.disable_loop()?;
         ctx.say("➡️ Döngü kapatıldı.").await?;
@@ -897,7 +903,7 @@ async fn m_sar(
     };
     let music = player(ctx, guild_id).await;
     let playing = music.track_info(current.uuid());
-    let cur_pos = current.get_info().await.ok().map(|s| playing.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
+    let cur_pos = crate::music::track_state(&current).await.ok().map(|s| playing.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
     let target = match crate::music::extra::parse_seek_timestamp(&position, cur_pos) {
         Ok(t) => t,
         Err(msg) => return private(ctx, &format!("❌ {msg}")).await,
@@ -1037,7 +1043,7 @@ async fn m_soyle(ctx: Context<'_>, #[description = "Okunacak metin (en fazla 200
     };
     let data = ctx.data();
     // Sesli okunacağı için sunucunun kelime filtresinden geçer.
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &metin).await {
+    if data.automod.has_profanity(&data.db, guild_id, &metin).await {
         return private(ctx, "Bu metin sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     let name = ctx.author().global_name.clone().unwrap_or_else(|| ctx.author().name.clone());
@@ -1092,7 +1098,6 @@ async fn m_dj(
         settings.max_length_secs = m;
     }
     data.music.save_settings(&data.db, guild_id, settings.clone()).await?;
-    let _ = data.settings.set(&data.db, guild_id, settings.clone()).await;
     let text = match &rol {
         Some(role) => format!(
             "🎧 DJ rolü: **{}**. Müziği artık bu roldekiler, yöneticiler ve kanalda tek başına olan üye yönetebilir; şarkı eklemek herkese açık. (Maks süre: {})",
@@ -1210,7 +1215,7 @@ async fn m_liste_kaydet(ctx: Context<'_>, #[description = "Listenin adı"] #[max
     };
     let handles = call.lock().await.queue().current_queue();
     let music = player(ctx, guild_id).await;
-    let tracks: Vec<SavedTrack> = handles.iter().filter_map(|h| music.track_info(h.uuid())).take(playlists::MAX_TRACKS).map(|i| SavedTrack { title: i.title, url: i.url }).collect();
+    let tracks: Vec<SavedTrack> = handles.iter().filter_map(|h| music.track_info(h.uuid())).take(playlists::MAX_TRACKS).map(|i| SavedTrack { title: i.title, url: i.url, secs: i.duration.map(|d| d.as_secs()) }).collect();
     if tracks.is_empty() {
         return private(ctx, "Kaydedilecek bir sıra yok; önce `/çal` ile şarkı ekle.").await;
     }
@@ -1249,7 +1254,7 @@ async fn m_liste_cal(ctx: Context<'_>, #[description = "Listenin adı"] #[max_le
         }
     };
     if enqueued.added == 0 {
-        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli.{}", enqueued.blocked_note())).await?;
+        ctx.say(format!("🚫 Listedeki şarkıların hepsi bu sunucuda engelli ya da çok uzun.{}", enqueued.blocked_note())).await?;
         return Ok(());
     }
     let handle = ctx.say(format!("📜 **{name}** listesinden **{}** şarkı sıraya eklendi.{}", enqueued.added, enqueued.blocked_note())).await?;

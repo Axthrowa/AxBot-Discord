@@ -259,13 +259,13 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + &field("Takma ada önek ekle", &text_input("a_nick_add", "[VIP] ", 16), "")
             + &field("Takma addan önek kaldır", &text_input("a_nick_remove", "[VIP] ", 16), "")
             + &field("Sustur (dakika)", "<input type=\"number\" name=\"a_timeout\" min=\"0\" max=\"40320\">", "En fazla 28 gün.")
-            + &field("Eylemleri beklet (dakika)", "<input type=\"number\" name=\"a_delay\" min=\"0\" max=\"1440\">", "En fazla 24 saat. Bot yeniden başlarsa bekleyen eylem yapılmaz.")
+            + &field("Eylemleri beklet (dakika)", "<input type=\"number\" name=\"a_delay\" min=\"0\" max=\"1440\">", "En fazla 24 saat. Bot yeniden başlasa da yapılır.")
             + "</details>"
             + "<h4>Dış Ağ / Yerel Webhook Eylemi</h4>"
             + &field("Webhook Hedef URL", &text_input("a_webhook_url", "https://api.ornek.com/webhook veya http://127.0.0.1:8080/hook", 300), "Tetiklendiğinde HTTP POST isteği gönderilecek hedef uç nokta.")
             + &field("Webhook Gizli Anahtarı / Token", &text_input("a_webhook_secret", "opsiyonel token veya secret", 120), "Authorization: Bearer &lt;secret&gt; ve x-webhook-secret başlıklarına eklenir.")
             + &field("Özel JSON Payload (Opsiyonel)", &textarea("a_webhook_payload", None, ""), "Boş bırakılırsa standart olay özeti JSON olarak gönderilir.")
-            + &checkbox("a_allow_localhost", false, "Yerel hedeflere (127.0.0.1 / localhost) izin ver (SSRF koruması istisnası)")
+            + &checkbox("a_allow_localhost", false, "Yerel hedeflere (127.0.0.1 / localhost) izin ver (yalnız bot sahibi)")
             + "<p class=\"note\">Örnekler: <b>Karşılayıcı</b> — \"Üye sunucuya katıldığında\" + mesaj. <b>Alt başlık</b> — \"Mesaj gönderildiğinde\" + kanal + \
                \"Alt başlık aç\". <b>Rol duyurusu</b> — \"Üyeye rol verildiğinde\" + rol + mesaj. <b>Yayın Bildirimi / Webhook</b> — \"Yayın açıldığında\" + webhook veya mesaj.</p>",
     ));
@@ -344,7 +344,7 @@ fn parse_extras(input: &Input<'_>, a: &mut Automation) -> Result<(), &'static st
     }
     a.schedule_days = input.ids("a_days", &weekdays(), "hata")?.into_iter().filter_map(|d| u8::try_from(d).ok()).collect();
     if a.trigger == Trigger::Scheduled && a.schedule_time.is_none() {
-        return Err("saat");
+        return Err(input.at("a_time", "saat"));
     }
     a.button_label = short(input, "a_button", 80)?;
     a.reply = input.text("a_reply")?;
@@ -372,7 +372,8 @@ fn parse_automation(input: &Input<'_>, id: u32) -> Result<Option<Automation>, &'
         return Ok(None);
     };
     let trigger = Trigger::from_code(input.raw("a_trigger")).ok_or("hata")?;
-    let allow_localhost = input.checked("a_allow_localhost");
+    // Yerel adres botun çalıştığı makinedir: sunucu yöneticisi oradaki servislere istek attıramaz.
+    let allow_localhost = input.bot_owner && input.checked("a_allow_localhost");
     let webhook_url = short(input, "a_webhook_url", 300)?;
     if let Some(ref raw_url) = webhook_url {
         automations::validate_webhook_url(raw_url, allow_localhost).map_err(|_| "webhook_url")?;
@@ -409,11 +410,11 @@ fn parse_automation(input: &Input<'_>, id: u32) -> Result<Option<Automation>, &'
     let mut automation = automation;
     parse_extras(input, &mut automation)?;
     if !automation.has_action() {
-        return Err("bos");
+        return Err(input.at("", "bos"));
     }
     // Kanalsız olaylarda (giriş, çıkış, rol, yayın, zamanlı) mesaj gönderilecekse hedef kanal belli olmalı.
     if (trigger.channelless() && automation.message.is_some() || trigger == Trigger::Scheduled) && automation.message_channel.is_none() {
-        return Err("kanal");
+        return Err(input.at("a_message_channel", "kanal"));
     }
     Ok(Some(automation))
 }
@@ -425,20 +426,22 @@ pub async fn automation_save(state: &WebState, guild_id: GuildId, input: &Input<
     };
     let numbers = |key: &str| -> Result<Vec<u32>, &'static str> { input.all(key).into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect() };
     let (removed, on) = (numbers("auto_del")?, numbers("auto_on")?);
-    let current = state.settings.get::<AutomationSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    let new = parse_automation(input, settings.next_id())?;
-    settings.automations.retain(|a| !removed.contains(&a.id));
-    for automation in &mut settings.automations {
-        automation.enabled = on.contains(&automation.id);
-    }
-    if let Some(automation) = new {
-        if settings.automations.len() >= automations::MAX_AUTOMATIONS {
-            return Err("limit");
+    let new = parse_automation(input, 0)?;
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut AutomationSettings| {
+        let id = settings.next_id();
+        settings.automations.retain(|a| !removed.contains(&a.id));
+        for automation in &mut settings.automations {
+            automation.enabled = on.contains(&automation.id);
         }
-        settings.automations.push(automation);
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)
+        if let Some(automation) = new {
+            if settings.automations.len() >= automations::MAX_AUTOMATIONS {
+                return Err("limit");
+            }
+            settings.automations.push(Automation { id, ..automation });
+        }
+        Ok(())
+    });
+    saved.await.map_err(failed)?
 }
 
 #[derive(Debug, Deserialize)]
@@ -466,7 +469,8 @@ pub async fn dry_run_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let automation = if let Some(draft) = payload.draft {
+    let automation = if let Some(mut draft) = payload.draft {
+        draft.allow_localhost &= state.panel.is_owner(session.user);
         draft
     } else if let Some(id) = payload.automation_id {
         let Ok(settings) = state.settings.get::<AutomationSettings>(&state.db, guild_id).await else {
@@ -546,7 +550,8 @@ pub async fn achievement_fields(state: &WebState, guild_id: GuildId, options: &O
         let key = escape(&definition.key);
         let (shape, colour, label) = achievements::badge_look(&definition, 0);
         let previews: String = (0..=definition.tiers.len())
-            .map(|i| format!("<img class=\"abadge\" src=\"/basarimlar/{guild_id}/rozet/{key}.png?k={i}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">"))
+            .map(|i| format!("<img class=\"abadge\" src=\"/panel/sunucu/{guild_id}/kart-onizleme?tur=rozet&amp;anahtar={key}&amp;k={i}\" \
+                 data-canli=\"b_shape_{key} b_colour_{key} b_label_{key} b_image_{key}\" alt=\"\" width=\"32\" height=\"32\" loading=\"lazy\">"))
             .collect();
         let mut shapes = format!("<select name=\"b_shape_{key}\">");
         for (code, name) in achievements::SHAPES {
@@ -694,7 +699,7 @@ fn parse_deadline(raw: &str) -> Result<Option<i64>, &'static str> {
     }
     let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "sure")?;
     let end = date.and_hms_opt(23, 59, 59).ok_or("sure")?;
-    Ok(Some(end.and_utc().timestamp() - 3 * 3600))
+    Ok(Some(end.and_utc().timestamp() - crate::tz::TURKEY_OFFSET_SECS))
 }
 
 /// Boşsa 0.
@@ -742,7 +747,7 @@ fn parse_achievement(input: &Input<'_>, key: String) -> Result<Option<Definition
 }
 
 /// "Rozetler" sekmesi: formda alanı olan her başarımın rozeti. Hazır başarımda değişmemiş rozet kaydedilmez.
-fn apply_badges(input: &Input<'_>, settings: &mut AchievementSettings) -> Result<(), &'static str> {
+pub(super) fn apply_badges(input: &Input<'_>, settings: &mut AchievementSettings) -> Result<(), &'static str> {
     let mut badges = std::collections::HashMap::new();
     for definition in settings.definitions() {
         let key = &definition.key;
@@ -795,37 +800,37 @@ pub async fn achievement_save(state: &WebState, guild_id: GuildId, input: &Input
         return Err("hata");
     }
     let removed = input.all("custom_del");
-    let current = state.settings.get::<AchievementSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    let new = parse_achievement(input, next_key(&settings))?;
     let reset_target = input.raw("reset_target");
     if !reset_target.is_empty() && input.raw("reset_confirm") != "SIFIRLA" {
         return Err("sifirla");
     }
 
-    settings.enabled = input.checked("enabled");
-    settings.announce = input.checked("announce");
-    settings.dm = input.checked("dm");
-    settings.near_notice = input.checked("near_notice");
-    settings.public_page = input.checked("public_page");
-    settings.message = short(input, "message", 300)?;
-    settings.channel = pick(input, "channel", &input.options.channels, "kanal")?;
-    settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
-    settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
-    settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
-    apply_badges(input, &mut settings)?;
-    let mut backfill = None;
-    if let Some(definition) = new {
-        if settings.custom.len() >= achievements::MAX_CUSTOM {
-            return Err("limit");
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut AchievementSettings| {
+        let new = parse_achievement(input, next_key(settings))?;
+        settings.enabled = input.checked("enabled");
+        settings.announce = input.checked("announce");
+        settings.dm = input.checked("dm");
+        settings.near_notice = input.checked("near_notice");
+        settings.public_page = input.checked("public_page");
+        settings.message = short(input, "message", 300)?;
+        settings.channel = pick(input, "channel", &input.options.channels, "kanal")?;
+        settings.fallback_channel = pick(input, "fallback_channel", &input.options.channels, "kanal")?;
+        settings.disabled_defaults = DEFAULTS.iter().map(|(key, ..)| *key).filter(|key| !on.contains(key)).map(str::to_owned).collect();
+        settings.custom.retain(|d| !removed.contains(&d.key.as_str()));
+        apply_badges(input, settings)?;
+        let mut backfill = None;
+        if let Some(definition) = new {
+            if settings.custom.len() >= achievements::MAX_CUSTOM {
+                return Err("limit");
+            }
+            if input.checked("c_past") {
+                backfill = Some(definition.clone());
+            }
+            settings.custom.push(definition);
         }
-        if input.checked("c_past") {
-            backfill = Some(definition.clone());
-        }
-        settings.custom.push(definition);
-    }
-    let reset_definition = settings.definitions().into_iter().find(|d| d.key == reset_target);
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+        Ok((backfill, settings.definitions().into_iter().find(|d| d.key == reset_target)))
+    });
+    let (backfill, reset_definition) = saved.await.map_err(failed)??;
     if let Some(definition) = backfill {
         achievements::backfill(&state.db, &state.redis, guild_id, &definition).await.map_err(failed)?;
     }
@@ -865,9 +870,18 @@ mod tests {
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_automation(&Input { form: &form, options: &options }, 4).map(|a| a.map(|a| (a.id, a.trigger, a.message_channel, a.add_roles)))
+            parse_automation(&Input::new(&form, &options), 4).map(|a| a.map(|a| (a.id, a.trigger, a.message_channel, a.add_roles)))
         };
         assert_eq!(parse(&[("a_trigger", "message")]), Ok(None));
+        // Yerel webhook'u yalnız bot sahibi açabilir.
+        let local = form(&[("a_name", "x"), ("a_trigger", "member_join"), ("a_webhook_url", "http://127.0.0.1:6379/"), ("a_allow_localhost", "1")]);
+        let local_as = |bot_owner| {
+            let mut input = Input::new(&local, &options);
+            input.bot_owner = bot_owner;
+            parse_automation(&input, 4).map(|a| a.map(|a| a.allow_localhost))
+        };
+        assert_eq!(local_as(false), Err("webhook_url"));
+        assert_eq!(local_as(true), Ok(Some(true)));
         assert_eq!(
             parse(&[("a_name", "x"), ("a_trigger", "member_join"), ("a_message", "selam"), ("a_message_channel", "10"), ("a_add_role", "20")]),
             Ok(Some((4, Trigger::MemberJoin, Some(10), vec![20])))
@@ -911,7 +925,7 @@ mod tests {
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_achievement(&Input { form: &form, options: &options }, "c9".to_owned()).map(|d| d.map(|d| (d.key, d.kind, d.threshold, d.reward_role, d.reward_xp)))
+            parse_achievement(&Input::new(&form, &options), "c9".to_owned()).map(|d| d.map(|d| (d.key, d.kind, d.threshold, d.reward_role, d.reward_xp)))
         };
         assert_eq!(parse(&[("c_kind", "voice")]), Ok(None));
         assert_eq!(

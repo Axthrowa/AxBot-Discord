@@ -110,9 +110,9 @@ pub async fn sync(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user:
 
 async fn apply(ctx: &serenity::Context, guild_id: GuildId, user: UserId, role: RoleId, give: bool, settings: &ServerTagSettings) {
     let result = if give {
-        ctx.http.add_member_role(guild_id, user, role, Some("Sunucu etiketini taktı")).await
+        crate::net::twice(|| ctx.http.add_member_role(guild_id, user, role, Some("Sunucu etiketini taktı"))).await
     } else {
-        ctx.http.remove_member_role(guild_id, user, role, Some("Sunucu etiketini çıkardı")).await
+        crate::net::twice(|| ctx.http.remove_member_role(guild_id, user, role, Some("Sunucu etiketini çıkardı"))).await
     };
     if let Err(e) = result {
         warn!(guild = %guild_id, user = %user, error = %e, "Sunucu etiketi rolü güncellenemedi (botun rolü bu rolün üstünde mi?)");
@@ -177,10 +177,12 @@ async fn scan_guild(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, set
         users = active_members(db, guild_id, 0, limit).await?;
         SCAN_OFFSET.insert(guild_id, 0);
     }
-    *SCAN_OFFSET.entry(guild_id).or_insert(0) += i64::try_from(users.len()).unwrap_or_default();
     // Saat içine yayılır; serenity'nin hız sınırlayıcısı 429'ları ayrıca bekletir.
     let gap = Duration::from_secs(3600 / u64::try_from(limit).unwrap_or(100).max(1)).min(Duration::from_secs(30));
-    for user in users.into_iter().filter_map(|u| u64::try_from(u).ok()).filter(|u| *u != 0).map(UserId::new) {
+    for user in users {
+        // Üye başına ilerler: tur yarıda kesilirse kalanlar atlanmaz.
+        *SCAN_OFFSET.entry(guild_id).or_insert(0) += 1;
+        let Some(user) = u64::try_from(user).ok().filter(|u| *u != 0).map(UserId::new) else { continue };
         let roles = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&user).map(|m| m.roles.clone()));
         // Sunucudan ayrılmış üye atlanır.
         let Some(roles) = roles else { continue };
@@ -205,15 +207,20 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: crate::settings::Plug
         loop {
             ticker.tick().await;
             crate::supervise::round("sunucu etiketi taraması", Duration::from_secs(3500), async {
-                for guild_id in ctx.cache.guilds() {
-                    let Ok(current) = settings.get::<ServerTagSettings>(&db, guild_id).await else { continue };
-                    if !(current.enabled && current.scan) {
-                        continue;
+                // Bir sunucunun taraması bir saate yayılır; sırayla yapılsa öbür sunuculara sıra gelmezdi.
+                let scans = ctx.cache.guilds().into_iter().map(|guild_id| {
+                    let (ctx, db, settings) = (&ctx, &db, &settings);
+                    async move {
+                        let Ok(current) = settings.get::<ServerTagSettings>(db, guild_id).await else { return };
+                        if !(current.enabled && current.scan) {
+                            return;
+                        }
+                        if let Err(e) = scan_guild(ctx, db, guild_id, &current).await {
+                            warn!(guild = %guild_id, error = ?e, "Sunucu etiketi taraması başarısız");
+                        }
                     }
-                    if let Err(e) = scan_guild(&ctx, &db, guild_id, &current).await {
-                        warn!(guild = %guild_id, error = ?e, "Sunucu etiketi taraması başarısız");
-                    }
-                }
+                });
+                poise::futures_util::future::join_all(scans).await;
             })
             .await;
         }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::PluginConfig;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModuleSettings {
     /// Kapatılan modüllerin adları (`MODULES` slug'ları).
@@ -286,7 +286,7 @@ pub const MODULES: &[Module] = &[
         slug: "sosyal",
         icon: "📡",
         name: "Sosyal akışlar",
-        about: "Reddit, Bluesky, Rumble, RSS ve podcast paylaşımlarını seçtiğin kanala duyurur.",
+        about: "Bluesky, Rumble, RSS ve podcast paylaşımlarını seçtiğin kanala duyurur.",
         group: "bildirim",
         commands: &["akış"],
         schema: None,

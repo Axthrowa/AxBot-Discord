@@ -149,8 +149,7 @@ pub struct TicketSettings {
     pub support_role_id: Option<RoleId>,
 }
 
-static SETTINGS_CACHE: std::sync::LazyLock<dashmap::DashMap<GuildId, Option<TicketSettings>>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+static SETTINGS_CACHE: std::sync::LazyLock<crate::cache::GuildCache<Option<TicketSettings>>> = std::sync::LazyLock::new(crate::cache::GuildCache::default);
 
 pub async fn save_settings(db: &PgPool, guild_id: GuildId, settings: &TicketSettings) -> anyhow::Result<()> {
     sqlx::query(
@@ -164,27 +163,25 @@ pub async fn save_settings(db: &PgPool, guild_id: GuildId, settings: &TicketSett
     .bind(settings.support_role_id.map(|r| snowflake(r.get())).transpose()?)
     .execute(db)
     .await?;
-    SETTINGS_CACHE.insert(guild_id, Some(settings.clone()));
+    SETTINGS_CACHE.forget(guild_id);
     Ok(())
 }
 
 pub async fn load_settings(db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<TicketSettings>> {
-    if let Some(cached) = SETTINGS_CACHE.get(&guild_id) {
-        return Ok(cached.value().clone());
-    }
-    let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT category_id, support_role_id FROM ticket_settings WHERE guild_id = $1",
-    )
-    .bind(snowflake(guild_id.get())?)
-    .fetch_optional(db)
-    .await?;
+    let load = async {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT category_id, support_role_id FROM ticket_settings WHERE guild_id = $1",
+        )
+        .bind(snowflake(guild_id.get())?)
+        .fetch_optional(db)
+        .await?;
 
-    let settings = row.map(|(category, role)| TicketSettings {
-        category_id: to_id(category).map(ChannelId::new),
-        support_role_id: to_id(role).map(RoleId::new),
-    });
-    SETTINGS_CACHE.insert(guild_id, settings.clone());
-    Ok(settings)
+        Ok(row.map(|(category, role)| TicketSettings {
+            category_id: to_id(category).map(ChannelId::new),
+            support_role_id: to_id(role).map(RoleId::new),
+        }))
+    };
+    SETTINGS_CACHE.get_or_load(guild_id, load).await
 }
 
 #[derive(Debug, Clone)]
@@ -506,16 +503,26 @@ async fn open_inner(
         .await
         .context("bilet kanalı oluşturulamadı")?;
 
-    sqlx::query("INSERT INTO tickets (guild_id, number, channel_id, opener_id, topic) VALUES ($1, $2, $3, $4, $5)")
+    let saved = sqlx::query("INSERT INTO tickets (guild_id, number, channel_id, opener_id, topic) VALUES ($1, $2, $3, $4, $5)")
         .bind(snowflake(guild_id.get())?)
         .bind(number)
         .bind(snowflake(channel.id.get())?)
         .bind(snowflake(user.id.get())?)
         .bind(topic)
         .execute(db)
-        .await?;
+        .await;
+    if let Err(e) = saved {
+        // Kaydı olmayan bilet kapatılamaz; kanal ortada kalmasın.
+        crate::net::remove_channel(&ctx.http, channel.id).await;
+        return Err(e.into());
+    }
 
     AWAITING_STAFF.insert(channel.id, (guild_id, user.id));
+    crate::panel::publish(crate::panel::RealtimeEvent::Ticket {
+        guild_id: guild_id.get(),
+        ticket_id: u64::try_from(number).unwrap_or_default(),
+        status: "open".to_owned(),
+    });
 
     let mut ping = user.id.mention().to_string();
     if let Some(role) = settings.support_role_id {
@@ -649,6 +656,11 @@ pub async fn finish_close(
     extras: &TicketExtras,
 ) {
     let Closing { number, opener, opened_unix, claimed_by, reason, topic } = closing;
+    crate::panel::publish(crate::panel::RealtimeEvent::Ticket {
+        guild_id: guild_id.get(),
+        ticket_id: u64::try_from(number).unwrap_or_default(),
+        status: "closed".to_owned(),
+    });
     let guild_name = ctx
         .cache
         .guild(guild_id)
@@ -667,10 +679,13 @@ pub async fn finish_close(
         opened_unix,
         close_reason: reason.as_deref(),
     };
+    // Konuşma saklanamadıysa kanal silinmez: tek kopyası orada.
+    let mut saved = true;
     let (text, html) = match transcript::build_both(ctx, channel_id, &header, topic.as_deref(), None).await {
         Ok((txt, htm)) => (txt, htm),
         Err(e) => {
             warn!(channel = %channel_id, error = ?e, "Konuşma kaydı oluşturulamadı");
+            saved = false;
             let err_text = format!("Konuşma kaydı oluşturulamadı: {e}");
             (err_text.clone(), format!("<p>{}</p>", html_transcript::escape_html(&err_text)))
         }
@@ -687,6 +702,7 @@ pub async fn finish_close(
             .await
         {
             warn!(channel = %channel_id, error = %e, "Bilet konuşma kaydı veritabanına yazılamadı (panelde görünmeyecek)");
+            saved = false;
         }
     }
 
@@ -715,7 +731,7 @@ pub async fn finish_close(
         CreateAttachment::bytes(html.clone().into_bytes(), html_filename.clone()),
     ];
     modlog
-        .ticket_closed_with_files(
+        .ticket_closed(
             &ctx.http,
             db,
             guild_id,
@@ -745,7 +761,11 @@ pub async fn finish_close(
         }
     }
 
-    if extras.keep_closed {
+    if extras.keep_closed || !saved {
+        if !extras.keep_closed {
+            let note = "⚠️ Konuşma kaydı alınamadığı için kanal silinmedi. Gerek kalmayınca aşağıdaki düğmeyle silebilirsiniz.";
+            let _ = channel_id.say(&ctx.http, note).await;
+        }
         archive(ctx, channel_id, number, opener, extras).await;
     } else {
         tokio::time::sleep(CLOSE_DELAY).await;
@@ -798,14 +818,11 @@ async fn close(ctx: &serenity::Context, data: &Data, interaction: &ComponentInte
         Err(reason) => return ephemeral(ctx, interaction, reason).await,
     };
     let extras = extras(data, guild_id).await;
-    interaction
-        .create_response(
-            ctx,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new().content(closing_notice(interaction.user.id, extras.keep_closed)),
-            ),
-        )
-        .await?;
+    let notice = CreateInteractionResponseMessage::new().content(closing_notice(interaction.user.id, extras.keep_closed));
+    // Bilet artık kapalı: bildirim gönderilemese de kayıt alınır ve kanal kapatılır, yoksa bir daha kapatılamaz.
+    if let Err(e) = interaction.create_response(ctx, CreateInteractionResponse::Message(notice)).await {
+        warn!(channel = %channel_id, error = %e, "Bilet kapatma bildirimi gönderilemedi");
+    }
     finish_close(ctx, &data.db, &data.modlog, guild_id, channel_id, closing, &interaction.user, &extras).await;
     Ok(())
 }

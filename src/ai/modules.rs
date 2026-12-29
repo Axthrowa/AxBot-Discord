@@ -3,10 +3,10 @@
 //! Hepsi varsayılan kapalıdır ve yalnız seçilen kanallarda çalışır. Her modül sunucu başına dakikada en fazla
 //! [`PER_MINUTE`] istek yapar; sınır dolunca o dakika sessiz kalınır (mesajlar bekletilmez).
 
-use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Mentionable, Message, RoleId, User};
+use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, Mentionable, Message, RoleId, User};
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::characters::AiSettings;
 use crate::data::Data;
@@ -71,12 +71,42 @@ async fn spoiler_guard(ctx: &serenity::Context, data: &Data, guild_id: GuildId, 
     if !is_yes(&answer) {
         return;
     }
-    let text: String = msg.content.replace("||", "").chars().take(1800).collect();
-    let notice = format!("🙈 {} spoiler yazdı, gizlendi: ||{text}||", msg.author.id.mention());
-    if msg.delete(&ctx.http).await.is_ok() {
-        let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().content(notice).allowed_mentions(CreateAllowedMentions::new())).await;
-        info!(guild = %guild_id, channel = %msg.channel_id, "YZ spoiler koruması mesajı gizledi");
+    let files: Vec<_> = msg.attachments.iter().filter(|a| !crate::automod::rules::scan::flagged(a.flags)).collect();
+    let (mut copies, lost) = match crate::proxy::copy_files(&data.http_client, &files).await {
+        Ok(copies) => (copies, ""),
+        Err(e) => {
+            debug!(channel = %msg.channel_id, error = %e, "Spoiler mesajının dosyaları kopyalanamadı");
+            (Vec::new(), " (dosyası eklenemedi)")
+        }
+    };
+    for file in copies.iter_mut().filter(|f| !f.filename.starts_with("SPOILER_")) {
+        file.filename.insert_str(0, "SPOILER_");
     }
+    // Önce kopya gönderilir: gönderilemezse asıl mesaj durur, yazılan kaybolmaz.
+    let notice = hidden(&format!("🙈 {} spoiler yazdı, gizlendi{lost}:", msg.author.id.mention()), &msg.content);
+    let copy = match msg.channel_id.send_message(&ctx.http, notice.add_files(copies).allowed_mentions(CreateAllowedMentions::new())).await {
+        Ok(copy) => copy,
+        Err(e) => {
+            warn!(guild = %guild_id, channel = %msg.channel_id, error = %e, "Spoiler mesajının gizli kopyası gönderilemedi; mesaj silinmedi");
+            return;
+        }
+    };
+    if let Err(e) = crate::net::twice(|| msg.delete(&ctx.http)).await {
+        // Asıl mesaj duruyor ya da yazan kendisi silmiş: kopyası kalmaz.
+        warn!(guild = %guild_id, channel = %msg.channel_id, error = %e, "Spoiler mesajı silinemedi ('Mesajları Yönet' izni?)");
+        let _ = crate::net::twice(|| copy.delete(&ctx.http)).await;
+        return;
+    }
+    info!(guild = %guild_id, channel = %msg.channel_id, "YZ spoiler koruması mesajı gizledi");
+}
+
+/// Gizlenmiş metin; düz mesaja sığmayan uzun metin kırpılmaz, gömülü mesaja konur.
+fn hidden(head: &str, text: &str) -> CreateMessage {
+    let plain = format!("{head} ||{text}||");
+    if plain.chars().count() <= 2000 {
+        return CreateMessage::new().content(plain);
+    }
+    CreateMessage::new().content(head).embed(CreateEmbed::new().description(format!("||{text}||")))
 }
 
 async fn channel_guide(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message) {
@@ -162,5 +192,16 @@ mod tests {
         assert_eq!(pick_index("0", 3), None);
         assert_eq!(pick_index("7", 3), None);
         assert_eq!(pick_index("yok", 3), None);
+    }
+
+    #[test]
+    fn hidden_spoiler_keeps_the_whole_text() -> anyhow::Result<()> {
+        let short = serde_json::to_value(hidden("🙈 gizlendi:", "sonunda ölüyor"))?;
+        assert_eq!(short["content"], "🙈 gizlendi: ||sonunda ölüyor||");
+        let text = "ş".repeat(4000);
+        let long = serde_json::to_value(hidden("🙈 gizlendi:", &text))?;
+        assert_eq!(long["content"], "🙈 gizlendi:");
+        assert_eq!(long["embeds"][0]["description"], format!("||{text}||"));
+        Ok(())
     }
 }

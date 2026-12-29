@@ -181,7 +181,11 @@ pub async fn start(
         lost: AtomicU64::new(0),
     });
     tokio::fs::create_dir_all(session.dir(guild)).await?;
-    SESSIONS.insert(guild, Arc::clone(&session));
+    // Aynı anda iki yetkili başlatırsa ikincisi ilkinin kaydını ezmesin.
+    match SESSIONS.entry(guild) {
+        dashmap::Entry::Occupied(_) => anyhow::bail!("bu sunucuda zaten kayıt sürüyor"),
+        dashmap::Entry::Vacant(free) => free.insert(Arc::clone(&session)),
+    };
     {
         let mut handler = call.lock().await;
         // Sağırken Discord ses göndermez.

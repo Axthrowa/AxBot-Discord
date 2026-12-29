@@ -73,13 +73,13 @@ fn lines(raw: &str, max_items: usize, max_len: usize) -> Result<Vec<String>, &'s
 
 /// Sunucunun ses kanalları (önbellekten; kilit hemen bırakılır).
 fn voice_channels(state: &WebState, guild_id: GuildId) -> Vec<(u64, String)> {
-    let mut found: Vec<(u16, u64, String)> = state
+    let mut found: Vec<(bool, u16, u64, String)> = state
         .cache
         .guild(guild_id)
-        .map(|g| g.channels.values().filter(|c| c.kind == ChannelType::Voice && !crate::backup::is_hidden(c)).map(|c| (c.position, c.id.get(), c.name.clone())).collect())
+        .map(|g| g.channels.values().filter(|c| c.kind == ChannelType::Voice).map(|c| (crate::backup::is_hidden(c), c.position, c.id.get(), crate::backup::shown_name(c))).collect())
         .unwrap_or_default();
     found.sort();
-    found.into_iter().map(|(_, id, name)| (id, name)).collect()
+    found.into_iter().map(|(_, _, id, name)| (id, name)).collect()
 }
 
 // ---------------------------------------------------------------- Etiketler
@@ -414,9 +414,7 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
     }
     let previous = economy::load_settings(&state.settings, &state.db, guild_id).await.map_err(&failed)?;
     let boosts = economy::perks::parse_boosts(input.raw("eco_boosts")).map_err(|_| "artis")?;
-    let icon = input.raw("eco_icon_data").trim();
-    let currency = if icon.is_empty() { currency } else { currency_emoji(state, guild_id, icon).await? };
-    let settings = economy::EconomySettings {
+    let mut settings = economy::EconomySettings {
         lottery_ticket: i64::from(input.number("eco_lottery", 0, 1_000_000)?),
         lottery_channel: input.channel("eco_lottery_ch")?.map(ChannelId::get),
         crate_reward: i64::from(input.number("eco_crate", 0, 1_000_000)?),
@@ -491,6 +489,11 @@ pub async fn economy_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
             name,
         })
     };
+    // Emoji en son: başka bir alan hatalıyken yüklenseydi her denemede bir emoji yeri dolardı.
+    let icon = input.raw("eco_icon_data").trim();
+    if !icon.is_empty() {
+        settings.currency = currency_emoji(state, guild_id, icon).await?;
+    }
     for item in items.iter().filter(|i| removed.contains(&i.id)) {
         economy::remove_item(&state.db, guild_id, &item.name).await.map_err(&failed)?;
     }
@@ -540,7 +543,6 @@ const STAT_KINDS: &[(StatKind, &str)] = &[
     (StatKind::RecordOnline, "Çevrimiçi rekoru (Presence Intent gerekir)"),
     (StatKind::Crypto, "Kripto para fiyatı (para adı gerekir)"),
     (StatKind::Bluesky, "Bluesky takipçileri (hesap gerekir)"),
-    (StatKind::Reddit, "Reddit üyeleri (subreddit gerekir)"),
     (StatKind::SteamPlayers, "Steam oyununu şu an oynayanlar (oyun numarası gerekir)"),
     (StatKind::Playing, "Bir oyunu oynayan üyeler (oyun adı + Presence Intent)"),
 ];
@@ -554,7 +556,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
         // Kanal adları önbellekten; kilit hemen bırakılır.
         let names: Vec<String> = {
             let guild = state.cache.guild(guild_id);
-            current.iter().map(|(id, ..)| guild.as_ref().and_then(|g| g.channels.get(id).map(|c| c.name.clone())).unwrap_or_else(|| "(silinmiş kanal)".to_owned())).collect()
+            current.iter().map(|(id, ..)| guild.as_ref().and_then(|g| g.channels.get(id).map(crate::backup::shown_name)).unwrap_or_else(|| "(silinmiş kanal)".to_owned())).collect()
         };
         list.push_str("<table><tr><th>Kanal</th><th>Tür</th><th>Sil</th></tr>");
         for ((id, kind, _), name) in current.iter().zip(names) {
@@ -575,7 +577,7 @@ pub async fn stat_fields(state: &WebState, guild_id: GuildId, options: &Options)
                 + &field("Kategori", &Options::select("stat_category", &options.categories, "", None, "— Kategorisiz —"), "")
                 + &field("Üye hedefi", &number_input("stat_goal", 100, 1, 10_000_000), "Yalnızca “Üye hedefi” türünde kullanılır.")
                 + &field("Rol", &Options::select("stat_role", &options.all_roles, "@ ", None, "— Yok —"), "Yalnızca “Roldeki üyeler” türünde kullanılır.")
-                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · r/rust · 730 · Minecraft", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Reddit: subreddit. Steam: mağaza bağlantısı ya da oyun numarası. Oynayanlar: oyun adı."),
+                + &field("Para / hesap", &text_input("stat_coin", "", "bitcoin · ad.bsky.social · 730 · Minecraft", 100), "Kripto: CoinGecko adı (bitcoin, ethereum…). Bluesky: hesap adı. Steam: mağaza bağlantısı ya da oyun numarası. Oynayanlar: oyun adı."),
         );
     Ok((out, !current.is_empty()))
 }
@@ -769,7 +771,7 @@ pub async fn giveaway_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     };
     let duration = Duration::from_secs(seconds);
     if duration > giveaway::MAX_DURATION {
-        return Err("sayi");
+        return Err(input.at("gw_every", "sayi"));
     }
     // Çekilişi panelden başlatan kişi yerine bot "düzenleyen" olarak görünür.
     let host = state.cache.current_user().id;

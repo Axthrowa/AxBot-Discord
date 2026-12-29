@@ -115,7 +115,7 @@ pub async fn list_page(State(state): State<WebState>, headers: HeaderMap, Path(g
         if !recording_now {
             let _ = write!(
                 body,
-                "<form method=\"POST\" action=\"/panel/sunucu/{guild}/ses-kaydi/{id}/sil\" onsubmit=\"return confirm('Bu kayıt kalıcı olarak silinsin mi?')\">\
+                "<form method=\"POST\" action=\"/panel/sunucu/{guild}/ses-kaydi/{id}/sil\" data-confirm=\"Bu kayıt kalıcı olarak silinsin mi?\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm danger\" type=\"submit\">Kaydı sil</button></form>",
                 escape(&session.csrf)
             );

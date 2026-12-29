@@ -74,7 +74,7 @@ pub struct Timer {
 }
 
 /// Türkiye saati (UTC+3, yaz saati yok).
-const TZ_OFFSET: i64 = 3 * 3600;
+const TZ_OFFSET: i64 = crate::tz::TURKEY_OFFSET_SECS;
 /// Bitiş tarihi geçmiş zamanlayıcının "sıradaki zamanı" (hiç gelmez).
 pub const NEVER: i64 = i64::MAX;
 pub const MAX_TIMES: usize = 12;
@@ -196,6 +196,14 @@ pub fn take_due(settings: &mut TimerSettings, now: i64) -> Vec<Timer> {
     due
 }
 
+/// Geçici hatayla gidemeyen saatli mesajlar `at` anında yeniden denenir. Aralıklı olanlar beklemez: sırası zaten yakındır,
+/// düzeni de kaymasın.
+fn postpone(settings: &mut TimerSettings, ids: &[u32], at: i64) {
+    for timer in settings.timers.iter_mut().filter(|t| ids.contains(&t.id) && !t.times.is_empty()) {
+        timer.next_unix = timer.next_unix.min(at);
+    }
+}
+
 /// Uygulama kapanana kadar periyodik zamanlayıcıları çalıştırır.
 pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
     tokio::spawn(async move {
@@ -240,15 +248,16 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                         continue;
                     }
 
-                    let mut updated = (*current).clone();
-                    let due = take_due(&mut updated, now);
-
                     // Önce yeni zaman yazılır: gönderim uzun sürse bile aynı mesaj iki kez gitmez.
-                    if let Err(e) = settings.set(&db, guild_id, updated).await {
-                        warn!(guild = %guild_id, error = ?e, "Zamanlayıcı zamanı kaydedilemedi");
-                        continue;
-                    }
+                    let due = match settings.update(&db, guild_id, |s: &mut TimerSettings| take_due(s, now)).await {
+                        Ok(due) => due,
+                        Err(e) => {
+                            warn!(guild = %guild_id, error = ?e, "Zamanlayıcı zamanı kaydedilemedi");
+                            continue;
+                        }
+                    };
 
+                    let mut unsent = Vec::new();
                     for timer in due {
                         let (channel, text) = (timer.channel, timer.message);
                         if timer.purge {
@@ -258,7 +267,14 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
                                 continue;
                             }
                         }
-                        let _ = send(&ctx.http, guild_id, timer.id, channel, text).await;
+                        if send(&ctx.http, guild_id, timer.id, channel, text).await == Err(true) {
+                            unsent.push(timer.id);
+                        }
+                    }
+                    if !unsent.is_empty() {
+                        if let Err(e) = settings.update(&db, guild_id, |s: &mut TimerSettings| postpone(s, &unsent, now + 60)).await {
+                            warn!(guild = %guild_id, error = ?e, "Tekrarlı mesajın yeniden denemesi kaydedilemedi");
+                        }
                     }
                 }
             })
@@ -267,8 +283,8 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, settings: PluginSettings) {
     });
 }
 
-/// Tekrarlı mesajı gönderir; hata nedenini panel için saklar (başarıda siler).
-pub async fn send(http: &serenity::Http, guild_id: GuildId, id: u32, channel: u64, text: String) -> Result<(), String> {
+/// Tekrarlı mesajı gönderir; hata nedenini panel için saklar (başarıda siler). `Err(true)`: geçici hata.
+pub async fn send(http: &serenity::Http, guild_id: GuildId, id: u32, channel: u64, text: String) -> Result<(), bool> {
     // Tekrarlı mesajlar kimseyi etiketlemez (@everyone dahil).
     let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
     match ChannelId::new(channel.max(1)).send_message(http, message).await {
@@ -279,9 +295,8 @@ pub async fn send(http: &serenity::Http, guild_id: GuildId, id: u32, channel: u6
         }
         Err(e) => {
             warn!(guild = %guild_id, channel, error = %e, "Tekrarlı mesaj gönderilemedi");
-            let reason = explain(&e);
-            ERRORS.insert((guild_id, id), reason.clone());
-            Err(reason)
+            ERRORS.insert((guild_id, id), explain(&e));
+            Err(!crate::net::refused(&e))
         }
     }
 }
@@ -358,6 +373,14 @@ mod tests {
         assert!(take_due(&mut settings, 2_900).is_empty());
         assert_eq!(settings.next_id(), 3);
         assert_eq!(TimerSettings::default().next_id(), 1);
+    }
+
+    #[test]
+    fn unsent_daily_messages_are_tried_again() {
+        let daily = Timer { times: vec!["09:00".to_owned()], ..timer(1, 60, 90_000) };
+        let mut settings = TimerSettings { timers: vec![daily, timer(2, 60, 5_000)] };
+        postpone(&mut settings, &[1, 2], 160);
+        assert_eq!(settings.timers.iter().map(|t| t.next_unix).collect::<Vec<_>>(), [160, 5_000]);
     }
 
     #[test]

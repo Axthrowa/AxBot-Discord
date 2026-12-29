@@ -58,9 +58,23 @@ async fn forget(redis: Option<&ConnectionManager>, channel: ChannelId) {
     }
 }
 
-async fn set(http: &Http, channel: ChannelId, bitrate: u32, reason: &str) -> anyhow::Result<()> {
-    channel.edit(http, EditChannel::new().bitrate(bitrate).audit_log_reason(reason)).await?;
+#[allow(clippy::result_large_err)]
+async fn set(http: &Http, channel: ChannelId, bitrate: u32, reason: &str) -> serenity::Result<()> {
+    crate::net::twice(|| channel.edit(http, EditChannel::new().bitrate(bitrate).audit_log_reason(reason))).await?;
     Ok(())
+}
+
+/// Asıl bit hızını geri yazar. Discord'a ulaşılamadıysa kayıt durur: sonraki açılışta ya da bot kanala yeniden girince
+/// asıl değer bilinir, kanal yüksekte kalmaz. Kanal silindiyse ya da yetki yoksa kayıt da silinir.
+async fn put_back(http: &Http, redis: Option<&ConnectionManager>, channel: ChannelId, original: u32) {
+    let result = set(http, channel, original, "Müzik bitti: bit hızı eski değerine döndü").await;
+    match &result {
+        Ok(()) => info!(channel = %channel, to = original, "Kanal bit hızı geri alındı"),
+        Err(e) => warn!(channel = %channel, error = %e, "Kanal bit hızı geri alınamadı"),
+    }
+    if result.as_ref().err().is_none_or(crate::net::refused) {
+        forget(redis, channel).await;
+    }
 }
 
 impl Shared {
@@ -93,7 +107,9 @@ impl Shared {
             save(redis, channel_id, original).await;
             if let Err(e) = set(http, channel_id, max, "Müzik kalitesi (bot ayrılınca eski değerine döner)").await {
                 warn!(guild = %guild_id, channel = %channel_id, error = %e, "Kanal bit hızı yükseltilemedi (Kanalları Yönet izni?)");
-                forget(redis, channel_id).await;
+                if crate::net::refused(&e) {
+                    forget(redis, channel_id).await;
+                }
                 return current;
             }
             info!(guild = %guild_id, channel = %channel_id, from = original, to = max, "Kanal bit hızı yükseltildi");
@@ -105,7 +121,7 @@ impl Shared {
     /// Bot ayrılınca kanalın bit hızını eski değerine döndürür.
     pub(crate) async fn restore_bitrate(&self, guild_id: GuildId) {
         let Some((_, boost)) = self.boosted.remove(&guild_id) else { return };
-        undo(boost, guild_id, self.redis.clone()).await;
+        put_back(&boost.http, self.redis.as_ref(), boost.channel, boost.original).await;
     }
 
     /// `restore_bitrate` gibi, ama Discord isteği arka planda (ayrılma / ses olayı beklemesin).
@@ -114,18 +130,10 @@ impl Shared {
         // Bütün ayrılma yolları buradan geçer; ses kanalı durumu da silinir.
         self.clear_status(guild_id);
         if let Some((_, boost)) = self.boosted.remove(&guild_id) {
-            tokio::spawn(undo(boost, guild_id, self.redis.clone()));
+            let redis = self.redis.clone();
+            tokio::spawn(async move { put_back(&boost.http, redis.as_ref(), boost.channel, boost.original).await });
         }
     }
-}
-
-async fn undo(boost: Boost, guild_id: GuildId, redis: Option<ConnectionManager>) {
-    match set(&boost.http, boost.channel, boost.original, "Müzik bitti: bit hızı eski değerine döndü").await {
-        Ok(()) => info!(guild = %guild_id, channel = %boost.channel, to = boost.original, "Kanal bit hızı geri alındı"),
-        Err(e) => warn!(guild = %guild_id, channel = %boost.channel, error = %e, "Kanal bit hızı geri alınamadı"),
-    }
-    // Kanal silindiyse de kayıt kalmasın.
-    forget(redis.as_ref(), boost.channel).await;
 }
 
 impl Shared {
@@ -164,12 +172,8 @@ pub async fn restore_leftovers(http: &Http, redis: &ConnectionManager) {
             continue;
         };
         if let Some(original) = saved(Some(redis), channel).await {
-            match set(http, channel, original, "Müzik bitti: bit hızı eski değerine döndü").await {
-                Ok(()) => info!(channel = %channel, to = original, "Önceki oturumdan kalan kanal bit hızı geri alındı"),
-                Err(e) => warn!(channel = %channel, error = %e, "Önceki oturumdan kalan kanal bit hızı geri alınamadı"),
-            }
+            put_back(http, Some(redis), channel, original).await;
         }
-        forget(Some(redis), channel).await;
     }
 }
 
@@ -184,5 +188,20 @@ mod tests {
         assert_eq!(max_for(PremiumTier::Tier2, false), 256_000);
         assert_eq!(max_for(PremiumTier::Tier3, false), 384_000);
         assert_eq!(max_for(PremiumTier::Tier0, true), 384_000);
+    }
+
+    /// Ağ hatasında asıl değer unutulmaz; Discord geri çevirdiyse kayıt kalmaz.
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerektirir (docker compose up)"]
+    async fn live_bitrate_is_remembered() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let channel = ChannelId::new(1);
+        for (status, left) in [(None, Some(64_000)), (Some("404 Not Found"), None)] {
+            save(Some(&redis), channel, 64_000).await;
+            put_back(&crate::net::tests::fake_discord(status).await?, Some(&redis), channel, 64_000).await;
+            assert_eq!(saved(Some(&redis), channel).await, left, "{status:?}");
+        }
+        Ok(())
     }
 }

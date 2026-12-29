@@ -11,7 +11,6 @@ use crate::data::Context;
 use crate::error::Error;
 use crate::moderation::duration;
 use crate::reaction_roles;
-use crate::scheduler::Task;
 
 /// En uzun süreli rol: 1 yıl.
 const MAX_TEMP_ROLE: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -91,13 +90,10 @@ async fn sureli_ver(
         return reply_private(ctx, format!("❌ Bu sunucuda zaten {MAX_PENDING} süreli rol bekliyor.")).await;
     }
     ctx.defer_ephemeral().await?;
-    ctx.http().add_member_role(guild, üye.user.id, rol.id, Some(&format!("Süreli rol ({}) — {}", duration::format(length), ctx.author().name))).await?;
-    // Aynı üye-rol için eski görev varsa yenisi onun yerini alır (süre uzatma / kısaltma).
-    data.scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
     let ends = chrono::Utc::now().timestamp() + i64::try_from(length.as_secs())?;
-    data.scheduler
-        .schedule(ends, &Task::TempRoleEnd { guild_id: guild.get(), user_id: üye.user.id.get(), role_id: rol.id.get() })
-        .await?;
+    let reason = format!("Süreli rol ({}) — {}", duration::format(length), ctx.author().name);
+    let give = ctx.http().add_member_role(guild, üye.user.id, rol.id, Some(&reason));
+    data.scheduler.role_until(guild, üye.user.id, rol.id, ends, give).await??;
     reply_private(ctx, format!("✅ {} üyesine {} rolü verildi; <t:{ends}:R> geri alınacak.", üye.user.id.mention(), rol.id.mention())).await
 }
 
@@ -121,11 +117,14 @@ async fn sureli_al(
     if !author_outranks(ctx, &author, &rol) {
         return reply_private(ctx, format!("❌ {} rolü senin en yüksek rolünün üstünde ya da ona eşit.", rol.id.mention())).await;
     }
-    let removed = ctx.data().scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
-    if removed == 0 {
+    let scheduler = &ctx.data().scheduler;
+    let (user, role) = (crate::db::snowflake(üye.user.id.get())?, crate::db::snowflake(rol.id.get())?);
+    if !scheduler.temp_roles(guild, i64::MAX).await?.iter().any(|(u, r, _)| (*u, *r) == (user, role)) {
         return reply_private(ctx, "❌ Bu üyede bu rol süreli olarak verilmemiş.").await;
     }
+    // Rol alınamazsa bitiş görevi durur; önce o silinseydi rol kalıcı olurdu.
     ctx.http().remove_member_role(guild, üye.user.id, rol.id, Some("Süreli rol erken geri alındı")).await?;
+    scheduler.cancel_temp_role(guild, üye.user.id, rol.id).await?;
     reply_private(ctx, format!("✅ {} üyesinden {} rolü alındı.", üye.user.id.mention(), rol.id.mention())).await
 }
 
@@ -240,11 +239,11 @@ async fn toplu(
     let reason = format!("Toplu rol işlemi — {}", ctx.author().name);
     tokio::spawn(async move {
         use poise::futures_util::StreamExt;
-        let (mut changed, mut failed) = (0u32, 0u32);
+        let (mut changed, mut failed, mut stopped) = (0u32, 0u32, false);
         let mut members = guild.members_iter(&http).boxed();
         while let Some(member) = members.next().await {
             let Ok(member) = member else {
-                failed += 1;
+                stopped = true;
                 break;
             };
             let has_filter = filter.is_some_and(|f| member.roles.contains(&f));
@@ -253,8 +252,8 @@ async fn toplu(
             }
             // Discord'un hız sınırlarını serenity bekletir; istekler sırayla gider.
             let result = match action {
-                BulkAction::Give => http.add_member_role(guild, member.user.id, role_id, Some(&reason)).await,
-                BulkAction::Take => http.remove_member_role(guild, member.user.id, role_id, Some(&reason)).await,
+                BulkAction::Give => crate::net::twice(|| http.add_member_role(guild, member.user.id, role_id, Some(&reason))).await,
+                BulkAction::Take => crate::net::twice(|| http.remove_member_role(guild, member.user.id, role_id, Some(&reason))).await,
             };
             match result {
                 Ok(()) => changed += 1,
@@ -266,6 +265,9 @@ async fn toplu(
         let mut text = format!("{} toplu rol işlemi bitti: {} rolü **{changed}** üyeye {verb}.", author_id.mention(), role_id.mention());
         if failed > 0 {
             text.push_str(&format!(" {failed} üyede hata oldu (botun rol sırası / izinleri)."));
+        }
+        if stopped {
+            text.push_str("\n⚠️ Üye listesinin kalanı okunamadı, işlem **yarıda kaldı**. Komutu yeniden çalıştır; tamamlanan üyeler atlanır.");
         }
         let message = serenity::CreateMessage::new().content(text).allowed_mentions(serenity::CreateAllowedMentions::new().users(vec![author_id]));
         if let Err(e) = channel.send_message(&http, message).await {

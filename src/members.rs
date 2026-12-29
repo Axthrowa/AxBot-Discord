@@ -66,13 +66,13 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
     let min_age = i64::from(cfg.min_account_age_days);
     if min_age > 0 && age_days < min_age {
         let reason = format!("Hesap çok yeni ({age_days} gün; en az {min_age} gün gerekli)");
-        kick(ctx, member, &reason).await;
+        let done = kick(ctx, member, &reason).await;
         eventlog::alert(
             ctx,
             data,
             guild_id,
             "🛡️ Giriş filtresi",
-            format!("{} atıldı: {reason}.", member.user.id.mention()),
+            format!("{} {done}: {reason}.", member.user.id.mention()),
         )
         .await;
         return Ok(());
@@ -80,8 +80,8 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
 
     // 2) Giriş kapısı (profil fotoğrafı, isim deseni).
     if let Some(reason) = data.settings.get::<crate::gate::GateSettings>(&data.db, guild_id).await.ok().and_then(|g| g.reason(&member.user)) {
-        kick(ctx, member, &reason).await;
-        eventlog::alert(ctx, data, guild_id, "🛡️ Giriş kapısı", format!("{} atıldı: {reason}.", member.user.id.mention())).await;
+        let done = kick(ctx, member, &reason).await;
+        eventlog::alert(ctx, data, guild_id, "🛡️ Giriş kapısı", format!("{} {done}: {reason}.", member.user.id.mention())).await;
         return Ok(());
     }
 
@@ -142,19 +142,11 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) -> a
         crate::cleanup::role_deleted(ctx, data, guild_id, *role).await;
     }
     let roles: Vec<serenity::RoleId> = wanted.into_iter().filter(|role| !gone.contains(role)).collect();
-    let delay = std::time::Duration::from_secs(u64::from(welcome.role_delay_mins.min(MAX_ROLE_DELAY_MINS)) * 60);
-    if delay.is_zero() {
-        give_roles(&ctx.http, guild_id, member.user.id, &roles).await;
-    } else if !roles.is_empty() {
-        // Gecikmeli otorol: bekleme bellekte tutulur (bot bu sürede yeniden başlarsa rol verilmez).
-        let (http, user) = (std::sync::Arc::clone(&ctx.http), member.user.id);
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            // Üye bu arada ayrıldıysa rol verilmez.
-            if guild_id.member(&http, user).await.is_ok() {
-                give_roles(&http, guild_id, user, &roles).await;
-            }
-        });
+    let delay = i64::from(welcome.role_delay_mins.min(MAX_ROLE_DELAY_MINS)) * 60;
+    if delay == 0 {
+        give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &roles).await;
+    } else {
+        give_later(&data.scheduler, guild_id, member.user.id, &roles, delay).await;
     }
 
     // 5) Karşılama mesajı.
@@ -201,12 +193,62 @@ pub async fn welcome_settings(data: &Data, guild_id: GuildId) -> std::sync::Arc<
 /// Gecikmeli otorol en fazla bu kadar bekletilebilir.
 pub const MAX_ROLE_DELAY_MINS: u32 = 24 * 60;
 
-async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
+/// Rolleri verir. Ağ ya da Discord hatasıyla verilemeyenleri döner; Discord'un reddettikleri (yetki, silinmiş rol) dönmez.
+pub async fn give_roles(http: &serenity::Http, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) -> Vec<serenity::RoleId> {
+    let mut left = Vec::new();
     for role in roles {
         if let Err(e) = http.add_member_role(guild_id, user, *role, Some("Otomatik rol")).await {
-            warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi (botun rolü bu rolün üstünde mi?)");
+            if crate::net::refused(&e) {
+                warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi (botun rolü bu rolün üstünde mi?)");
+            } else {
+                warn!(guild = %guild_id, role = %role, error = %e, "Otomatik rol verilemedi, yeniden denenecek");
+                left.push(*role);
+            }
         }
     }
+    left
+}
+
+/// Rolleri hemen verir; geçici hatayla verilemeyenleri 1 dakika sonra yeniden dener.
+pub async fn give_or_retry(http: &serenity::Http, scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId]) {
+    let left = give_roles(http, guild_id, user, roles).await;
+    give_later(scheduler, guild_id, user, &left, 60).await;
+}
+
+/// Bir kez kazanılan ödül rolünü (seviye, başarım, takviye) verir; verildiyse `true`. Kesintide kaybolmasın diye
+/// Discord'un reddetmediği hata zamanlanır ve rol bağlantı düzelince verilir.
+pub async fn reward_role(http: &serenity::Http, db: &sqlx::PgPool, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId, reason: &str) -> bool {
+    let Err(e) = crate::net::twice(|| http.add_member_role(guild_id, user, role, Some(reason))).await else { return true };
+    if crate::net::refused(&e) {
+        warn!(guild = %guild_id, role = %role, reason, error = %e, "Ödül rolü verilemedi (botun rolü ödül rolünün üstünde mi?)");
+    } else {
+        warn!(guild = %guild_id, role = %role, reason, error = %e, "Ödül rolü verilemedi, yeniden denenecek");
+        give_later(&crate::scheduler::Scheduler::new(db.clone()), guild_id, user, &[role], 60).await;
+    }
+    false
+}
+
+async fn give_later(scheduler: &crate::scheduler::Scheduler, guild_id: GuildId, user: serenity::UserId, roles: &[serenity::RoleId], secs: i64) {
+    if roles.is_empty() {
+        return;
+    }
+    let task = crate::scheduler::Task::JoinRoles { guild_id: guild_id.get(), user_id: user.get(), role_ids: roles.iter().map(|r| r.get()).collect() };
+    if let Err(e) = scheduler.schedule(serenity::Timestamp::now().unix_timestamp() + secs, &task).await {
+        warn!(guild = %guild_id, error = ?e, "Gecikmeli otomatik rol kaydedilemedi");
+    }
+}
+
+/// Rolü geri alır (eski seviye ödülü, başarım); alındıysa `true`. Discord'un reddetmediği hata zamanlanır.
+pub async fn take_role(http: &serenity::Http, db: &sqlx::PgPool, guild_id: GuildId, user: serenity::UserId, role: serenity::RoleId, reason: &str) -> bool {
+    let Err(e) = crate::net::twice(|| http.remove_member_role(guild_id, user, role, Some(reason))).await else { return true };
+    warn!(guild = %guild_id, role = %role, reason, error = %e, "Rol geri alınamadı");
+    if !crate::net::refused(&e) {
+        let task = crate::scheduler::Task::TempRoleEnd { guild_id: guild_id.get(), user_id: user.get(), role_id: role.get() };
+        if let Err(e) = crate::scheduler::Scheduler::new(db.clone()).schedule(serenity::Timestamp::now().unix_timestamp() + 60, &task).await {
+            warn!(guild = %guild_id, role = %role, error = ?e, "Rolün geri alınması kaydedilemedi");
+        }
+    }
+    false
 }
 
 static AVATAR_CACHE: std::sync::LazyLock<dashmap::DashMap<String, (std::time::Instant, image::RgbaImage)>> =
@@ -250,7 +292,7 @@ pub async fn welcome_card(settings: &WelcomeSettings, user: &User, guild: &str, 
     };
     let backdrop = async {
         match settings.background_url.as_deref() {
-            Some(url) => cards::fetch_image(url).await,
+            Some(url) => cards::fetch_backdrop(url).await,
             None => None,
         }
     };
@@ -403,14 +445,21 @@ fn raid_mode_key(guild_id: GuildId) -> String {
     format!("raid:mode:{guild_id}")
 }
 
-/// Önce DM ile sebebi bildirir (atıldıktan sonra DM gönderilemez), sonra atar.
-async fn kick(ctx: &serenity::Context, member: &Member, reason: &str) {
+/// Önce DM ile sebebi bildirir (atıldıktan sonra DM gönderilemez), sonra atar. Sonuç yetkililere yazılacak metindir.
+async fn kick(ctx: &serenity::Context, member: &Member, reason: &str) -> &'static str {
     let guild = guild_name(ctx, member.guild_id);
     let dm = CreateMessage::new().content(format!("🛡️ **{guild}** sunucusuna şu an katılamıyorsun: {reason}."));
-    let _ = member.user.direct_message(ctx, dm).await;
-    match member.kick_with_reason(ctx, reason).await {
-        Ok(()) => info!(guild = %member.guild_id, user = %member.user.id, reason, "Koruma: üye atıldı"),
-        Err(e) => warn!(guild = %member.guild_id, user = %member.user.id, error = %e, "Koruma: üye atılamadı"),
+    // Baskında Discord DM'leri yavaşlatır; atma onu beklemez.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), member.user.direct_message(ctx, dm)).await;
+    match crate::net::twice(|| member.kick_with_reason(ctx, reason)).await {
+        Ok(()) => {
+            info!(guild = %member.guild_id, user = %member.user.id, reason, "Koruma: üye atıldı");
+            "atıldı"
+        }
+        Err(e) => {
+            warn!(guild = %member.guild_id, user = %member.user.id, error = %e, "Koruma: üye atılamadı");
+            "⚠️ ATILAMADI (botun 'Üyeleri At' izni var mı?)"
+        }
     }
 }
 
@@ -428,6 +477,21 @@ fn member_count(ctx: &serenity::Context, guild_id: GuildId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_reward_roles_survive_an_outage -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_reward_roles_survive_an_outage() -> anyhow::Result<()> {
+        let db = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+        let (guild, user, role) = (GuildId::new(9302), serenity::UserId::new(71), serenity::RoleId::new(81));
+        for (status, expected) in [(Some("403 Forbidden"), 0), (None, 1)] {
+            let http = crate::net::tests::fake_discord(status).await?;
+            assert!(!reward_role(&http, &db, guild, user, role, "deneme").await);
+            let waiting = sqlx::query("DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'join_roles' AND payload->>'guild_id' = '9302'").execute(&db).await?;
+            assert_eq!(waiting.rows_affected(), expected, "yalnız ağ hatası yeniden denenir");
+        }
+        Ok(())
+    }
 
     #[test]
     fn renders_all_placeholders() {

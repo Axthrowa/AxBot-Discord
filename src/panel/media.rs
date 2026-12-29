@@ -66,19 +66,9 @@ pub static STARBOARDS: Schema = Schema {
 
 pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options) -> anyhow::Result<(String, bool)> {
     let settings = state.music.settings(guild_id);
-    let now = match state.music.card_state(guild_id).await {
-        Some((track, card)) => format!(
-            "<p>▶️ <b>{}</b>{}<br><span class=\"note\">Sırada {} şarkı · ses %{:.0}{}</span></p>{}",
-            escape(&track.title),
-            if card.paused { " (duraklatıldı)" } else { "" },
-            card.upcoming,
-            card.volume * 100.0,
-            card.next.as_deref().map(|next| format!(" · sıradaki: {}", escape(next))).unwrap_or_default(),
-            checkbox("stop", false, "Müziği durdur, sırayı temizle ve ses kanalından ayrıl"),
-        ),
-        None => "<p class=\"note\">Şu an müzik çalmıyor. Bir ses kanalına girip Discord'da <code>/çal</code> yaz.</p>".to_owned(),
-    };
     let mut tabs = Tabs::default();
+    // İçini shell.js doldurur (bkz. player.rs). Alanların `name`i yoktur: ayar formuna karışmazlar.
+    tabs.add("Şu an çalan", &section("Şu an", format!("<div id=\"calan\" data-guild=\"{guild_id}\"><p class=\"note\">Yükleniyor…</p></div>")));
     tabs.add(
         "Ayarlar",
         &section(
@@ -140,7 +130,6 @@ pub async fn music_fields(state: &WebState, guild_id: GuildId, options: &Options
                  Kaydedince sırada bekleyen engelli şarkılar çıkarılır (çalan şarkı biter).</p>",
         ),
     );
-    tabs.add("Şu an çalan", &section("Şu an", now));
     Ok((tabs.render(),settings.always_on || settings.autoplay || settings.dj_role.is_some()))
 }
 
@@ -168,9 +157,6 @@ pub async fn music_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     };
     state.music.save_settings(&state.db, guild_id, settings).await.map_err(failed(guild_id, "müzik ayarı"))?;
     state.music.drop_blocked(guild_id).await;
-    if input.checked("stop") {
-        state.music.stop_and_leave(guild_id).await;
-    }
     Ok(())
 }
 

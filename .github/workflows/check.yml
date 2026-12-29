@@ -1,4 +1,5 @@
-# Her gönderimde: clippy (unwrap/expect yasak) ve birim testler. Canlı testler (#[ignore]) çalışmaz.
+# Her gönderimde: clippy (unwrap/expect yasak), birim testler ve yalnız PostgreSQL / Redis isteyen canlı testler (#[ignore]).
+# Dış sitelere, yt-dlp'ye ya da ffmpeg'e bağlanan ve bot anahtarı (DISCORD_TOKEN) isteyen canlı testler burada çalışmaz.
 name: check
 
 on:
@@ -8,7 +9,22 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: deneme
+          # Bazı testler yalnız bu adlı veritabanında çalışır (canlı veriye dokunmamak için).
+          POSTGRES_DB: axbot_onizleme
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
     env:
+      DATABASE_URL: postgres://postgres:deneme@127.0.0.1:5432/axbot_onizleme
+      REDIS_URL: redis://127.0.0.1:6379
       # .cargo/config.toml bu bilgisayardaki Windows CMake yolunu verir; Linux'ta sistemdeki kullanılır.
       CMAKE: cmake
       CARGO_TERM_COLOR: always
@@ -21,5 +37,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
       - run: cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used
       - run: cargo test
+      # Sırayla: testler aynı sahte sunucu kimliklerini kullanır.
+      - name: Veritabanı testleri
+        run: >-
+          cargo test -- --ignored --test-threads=1
+          live_unpaid_achievement live_forms_sql live_autoresponder live_backup_skips live_birthday_removal live_sticky
+          live_unpaid_job live_potion live_economy_flow live_reset_leaves live_unpaid_quest live_lottery live_crate
+          live_stock_trades live_animals_sql live_giveaway live_xp_gains live_unread_counters live_listens_sql live_lock_remembers
+          live_reward_roles live_simultaneous live_bitrate live_news_repeats live_inbox_items live_poll_survives
+          live_guild_purge live_quarantine live_timed_bans live_temp_roles live_bets live_timings
       # Panel önizleme çizicisi (ubuntu-latest Node içerir).
       - run: node scripts/test-discord.js

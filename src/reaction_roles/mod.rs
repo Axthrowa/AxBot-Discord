@@ -44,7 +44,7 @@ pub async fn handle_component(
     }
 }
 
-pub use stateful::on_reaction;
+pub use stateful::{on_reaction, safe_roles};
 
 #[cfg(test)]
 mod tests {

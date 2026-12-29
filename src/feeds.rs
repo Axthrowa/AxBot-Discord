@@ -1,11 +1,11 @@
-//! Sosyal akış duyuruları: Reddit, Bluesky, Rumble, RSS/Atom ve podcast. Hepsi herkese açık akışlardan
+//! Sosyal akış duyuruları: Bluesky, Rumble, RSS/Atom ve podcast. Hepsi herkese açık akışlardan
 //! okunur (hesap ya da API anahtarı gerekmez) ve 5 dakikada bir kontrol edilir.
 //!
 //! Akışlar `PluginSettings` deposunda durur. Yeni paylaşımlar, daha önce görülenlerin kimlik
 //! listesiyle (`seen`) karşılaştırılarak bulunur; akış eklenirken var olanlar görülmüş sayılır.
 //!
 //! X, Instagram ve TikTok herkese açık akış sunmaz (ücretli API ister). Bunlar için bir RSS köprüsü
-//! (ör. RSSHub) adresi "RSS" türüyle eklenebilir.
+//! (ör. RSSHub) adresi "RSS" türüyle eklenebilir. Reddit açık akışlarını 13.11.2026'da kapattı; bu yüzden türler arasında yok.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -29,14 +29,12 @@ const MAX_REDIRECTS: usize = 3;
 const MAX_NEW_PER_POLL: usize = 3;
 /// Akış başına hatırlanan paylaşım kimliği sayısı.
 const MAX_SEEN: usize = 150;
-/// Reddit tarayıcıya benzemeyen istemcileri reddeder.
+/// Bazı siteler tarayıcıya benzemeyen istemcileri reddeder.
 const USER_AGENT: &str = concat!("Mozilla/5.0 (compatible; AxBot/", env!("CARGO_PKG_VERSION"), "; Discord bot feed reader)");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poise::ChoiceParameter)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    #[name = "Reddit (subreddit adı)"]
-    Reddit,
     #[name = "Bluesky (kullanıcı adı)"]
     Bluesky,
     #[name = "RSS / Atom (https adresi)"]
@@ -56,7 +54,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 9] = [Self::Reddit, Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok, Self::Rumble, Self::Steam];
+    pub const ALL: [Self; 8] = [Self::Bluesky, Self::Rss, Self::Podcast, Self::X, Self::Instagram, Self::Tiktok, Self::Rumble, Self::Steam];
 
     /// Köprü üzerindeki yol (RSSHub adresleme düzeni); köprü gerektirmeyen türlerde `None`.
     fn bridge_path(self, name: &str) -> Option<String> {
@@ -70,7 +68,6 @@ impl Kind {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Reddit => "reddit",
             Self::Bluesky => "bluesky",
             Self::Rss => "rss",
             Self::Podcast => "podcast",
@@ -88,7 +85,6 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Reddit => "Reddit",
             Self::Bluesky => "Bluesky",
             Self::Rss => "RSS",
             Self::Podcast => "Podcast",
@@ -102,7 +98,6 @@ impl Kind {
 
     fn emoji(self) -> &'static str {
         match self {
-            Self::Reddit => "🟠",
             Self::Bluesky => "🦋",
             Self::Rss => "📰",
             Self::Podcast => "🎙️",
@@ -116,7 +111,6 @@ impl Kind {
 
     fn default_message(self) -> &'static str {
         match self {
-            Self::Reddit => "**{kaynak}** içinde yeni gönderi: **{başlık}**\n{bağlantı}",
             Self::Bluesky => "**{kaynak}** yeni bir gönderi paylaştı:\n{bağlantı}",
             Self::Rss => "**{kaynak}**: **{başlık}**\n{bağlantı}",
             Self::Podcast => "**{kaynak}** yeni bölüm yayınladı: **{başlık}**\n{bağlantı}",
@@ -177,7 +171,7 @@ pub struct Parsed {
     pub items: Vec<Item>,
 }
 
-/// Kullanıcının yazdığı kaynağı (subreddit adı, Bluesky adı, adres) akış adresine ve görünen ada çevirir.
+/// Kullanıcının yazdığı kaynağı (Bluesky adı, Steam oyunu, adres) akış adresine ve görünen ada çevirir.
 pub fn resolve_source(kind: Kind, input: &str) -> Result<(String, String), &'static str> {
     resolve_with_bridge(kind, input, crate::integrations::get().rss_bridge_url.as_deref())
 }
@@ -188,20 +182,7 @@ pub const BRIDGE_MISSING: &str = "X, Instagram ve TikTok herkese açık akış s
 fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<(String, String), &'static str> {
     let input = input.trim();
     match kind {
-        Kind::Tiktok => {
-            let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches('@');
-            let valid = (1..=30).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            if !valid {
-                return Err("Kullanıcı adını yaz (ör. `nasa`); harf, rakam, nokta ve alt çizgi içerebilir.");
-            }
-            if let Some(bridge) = bridge {
-                if let Some(path) = kind.bridge_path(name) {
-                    return Ok((format!("{bridge}{path}"), format!("@{name}")));
-                }
-            }
-            Ok((format!("https://www.tiktok.com/@{name}"), format!("@{name}")))
-        }
-        Kind::X | Kind::Instagram => {
+        Kind::X | Kind::Instagram | Kind::Tiktok => {
             let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches('@');
             let valid = (1..=30).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
             if !valid {
@@ -222,14 +203,6 @@ fn resolve_with_bridge(kind: Kind, input: &str, bridge: Option<&str>) -> Result<
             }
             let base = if path.contains("/user/") { "user" } else { "c" };
             Ok((format!("https://rumble.com/{base}/{name}"), name.to_owned()))
-        }
-        Kind::Reddit => {
-            let name = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches("r/");
-            let valid = (2..=21).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !valid {
-                return Err("Subreddit adını yaz (ör. `turkey` ya da `r/turkey`).");
-            }
-            Ok((format!("https://www.reddit.com/r/{name}/new/.rss"), format!("r/{name}")))
         }
         Kind::Bluesky => {
             let handle = input.trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches('@').to_lowercase();
@@ -268,22 +241,9 @@ pub fn steam_app_id(input: &str) -> Option<u32> {
     raw.parse::<u32>().ok().filter(|id| *id > 0)
 }
 
-pub fn extract_reddit_sub(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    let idx = lower.find("reddit.com/r/")?;
-    let rest = &url[idx + "reddit.com/r/".len()..];
-    let sub = rest.split(['/', '?', '#']).next()?;
-    let sub = sub.trim_start_matches("r/");
-    if (2..=21).contains(&sub.len()) && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        Some(sub.to_owned())
-    } else {
-        None
-    }
-}
-
 pub fn extract_bluesky_handle(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    let idx = lower.find("bsky.app/profile/")?;
+    // Yalnız ASCII küçülür: konum asıl metinde de aynı kalır ("İ" küçülünce uzar).
+    let idx = url.to_ascii_lowercase().find("bsky.app/profile/")?;
     let rest = &url[idx + "bsky.app/profile/".len()..];
     let handle = rest.split(['/', '?', '#']).next()?;
     let handle = handle.trim_start_matches('@');
@@ -292,78 +252,6 @@ pub fn extract_bluesky_handle(url: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-pub fn extract_tiktok_user(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
-    let idx = lower.find("tiktok.com/@")?;
-    let rest = &url[idx + "tiktok.com/@".len()..];
-    let user = rest.split(['/', '?', '#']).next()?;
-    if (1..=30).contains(&user.len()) {
-        Some(user.to_owned())
-    } else {
-        None
-    }
-}
-
-fn hash_str(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
-}
-
-pub fn parse_reddit_json(json_str: &str) -> anyhow::Result<Parsed> {
-    let val: serde_json::Value = serde_json::from_str(json_str)?;
-    let children = val
-        .get("data")
-        .and_then(|d| d.get("children"))
-        .and_then(|c| c.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Geçersiz Reddit JSON formatı"))?;
-
-    let mut items = Vec::new();
-    for child in children {
-        let Some(data) = child.get("data") else { continue };
-        let id = data.get("id").and_then(|i| i.as_str()).unwrap_or_default();
-        let title = data.get("title").and_then(|t| t.as_str()).unwrap_or_default();
-        let permalink = data.get("permalink").and_then(|p| p.as_str()).unwrap_or_default();
-        let over_18 = data.get("over_18").and_then(|o| o.as_bool()).unwrap_or(false);
-        if id.is_empty() || permalink.is_empty() {
-            continue;
-        }
-        let full_id = format!("t3_{id}");
-        let title_with_nsfw = if over_18 {
-            format!("[NSFW] {title}")
-        } else {
-            title.to_owned()
-        };
-        let link = format!("https://www.reddit.com{permalink}");
-        items.push(Item {
-            id: full_id,
-            title: title_with_nsfw,
-            link,
-        });
-    }
-    Ok(Parsed {
-        title: None,
-        items,
-    })
-}
-
-pub async fn fetch_reddit_json(sub: &str) -> anyhow::Result<Parsed> {
-    let client = crate::net::fetch_client()?;
-    let url = format!("https://www.reddit.com/r/{sub}/new.json?limit=10");
-    let res = client
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await?;
-    if !res.status().is_success() {
-        bail!("Reddit HTTP {}", res.status());
-    }
-    let text = res.text().await?;
-    parse_reddit_json(&text)
 }
 
 pub fn parse_bluesky_json(json_str: &str) -> anyhow::Result<Parsed> {
@@ -375,7 +263,8 @@ pub fn parse_bluesky_json(json_str: &str) -> anyhow::Result<Parsed> {
 
     let mut items = Vec::new();
     for item in feed {
-        if item.get("reply").is_some() {
+        // Yanıtlar ve başkasının yeniden paylaşılan gönderileri (`reason`) bu hesabın yeni gönderisi değildir.
+        if item.get("reply").is_some() || item.get("reason").is_some() {
             continue;
         }
         let Some(post) = item.get("post") else { continue };
@@ -425,46 +314,6 @@ pub async fn fetch_bluesky_feed(handle: &str) -> anyhow::Result<Parsed> {
     }
     let text = res.text().await?;
     parse_bluesky_json(&text)
-}
-
-pub fn parse_tiktok_oembed(json_str: &str, user: &str) -> anyhow::Result<Parsed> {
-    let val: serde_json::Value = serde_json::from_str(json_str)?;
-    let title = val
-        .get("title")
-        .and_then(|t| t.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Yeni TikTok videosu");
-    let author = val
-        .get("author_unique_id")
-        .or_else(|| val.get("author_name"))
-        .and_then(|a| a.as_str())
-        .unwrap_or(user);
-    let link = format!("https://www.tiktok.com/@{author}");
-    let id = format!("tiktok_{author}_{:x}", hash_str(title));
-    Ok(Parsed {
-        title: Some(format!("@{author}")),
-        items: vec![Item {
-            id,
-            title: title.to_owned(),
-            link,
-        }],
-    })
-}
-
-pub async fn fetch_tiktok_oembed(user: &str) -> anyhow::Result<Parsed> {
-    let client = crate::net::fetch_client()?;
-    let url = format!("https://www.tiktok.com/oembed?url=https://www.tiktok.com/@{user}");
-    let res = client
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await?;
-    if !res.status().is_success() {
-        bail!("TikTok HTTP {}", res.status());
-    }
-    let text = res.text().await?;
-    parse_tiktok_oembed(&text, user)
 }
 
 /// Rumble kanal sayfasındaki video listesi (`<rum-videos-grid>` içindeki JSON). Planlanmış yayınlar atlanır;
@@ -531,24 +380,9 @@ async fn fetch_any(url: &str) -> anyhow::Result<Parsed> {
     if url.starts_with("https://rumble.com/") {
         return fetch_rumble(url).await;
     }
-    if let Some(sub) = extract_reddit_sub(url) {
-        if let Ok(parsed) = fetch_reddit_json(&sub).await {
-            if !parsed.items.is_empty() {
-                return Ok(parsed);
-            }
-        }
-    } else if let Some(handle) = extract_bluesky_handle(url) {
-        if let Ok(parsed) = fetch_bluesky_feed(&handle).await {
-            if !parsed.items.is_empty() {
-                return Ok(parsed);
-            }
-        }
-    } else if let Some(user) = extract_tiktok_user(url) {
-        if let Ok(parsed) = fetch_tiktok_oembed(&user).await {
-            if !parsed.items.is_empty() {
-                return Ok(parsed);
-            }
-        }
+    if let Some(handle) = extract_bluesky_handle(url) {
+        // Yedek olarak sayfanın RSS'i okunmaz: gönderi kimlikleri farklıdır, eski gönderiler yeni sanılır.
+        return fetch_bluesky_feed(&handle).await;
     }
 
     parse(&fetch_text(url).await?)
@@ -647,7 +481,7 @@ pub fn parse(xml: &str) -> anyhow::Result<Parsed> {
         bail!("bu bir RSS/Atom akışı değil");
     }
     let head_end = item_re.find(xml).map_or(xml.len(), |m| m.start());
-    let title = first(&title_re, &xml[..head_end]);
+    let title = first(&title_re, &xml[..head_end]).map(|t| crate::news::decode(&t));
 
     let items = item_re
         .captures_iter(xml)
@@ -663,7 +497,8 @@ pub fn parse(xml: &str) -> anyhow::Result<Parsed> {
                 .filter(|l| l.starts_with("http://") || l.starts_with("https://"))?;
             let id = first(&guid_re, body).or_else(|| first(&id_re, body)).unwrap_or_else(|| link.clone());
             let title = first(&title_re, body).unwrap_or_default();
-            Some(Item { id, title, link })
+            // Kimlik eski yazımıyla kalır; değişirse eski paylaşımlar yeni sanılır.
+            Some(Item { id, title: crate::news::decode(&title), link: crate::news::decode(&link) })
         })
         .collect();
     Ok(Parsed { title, items })
@@ -699,6 +534,8 @@ fn clean(raw: &str) -> String {
 /// İlk okumada (`seen` boş) hiçbiri duyurulmaz.
 pub fn take_new(seen: &mut Vec<String>, items: &[Item]) -> Vec<Item> {
     let first_read = seen.is_empty();
+    // Akış hatırlanan sayıdan uzunsa (podcast arşivi) sondaki eskiler her turda yeni sanılır, asıl yeniler de unutulurdu.
+    let items = &items[..items.len().min(MAX_SEEN)];
     let mut fresh: Vec<Item> = items.iter().filter(|i| !seen.contains(&i.id)).cloned().collect();
     // Akışta en yeni başta durur: görülenler listesine eskiden yeniye eklenir.
     for item in fresh.iter().rev() {
@@ -773,32 +610,43 @@ async fn poll_guild(
     }
 
     // İndirme sırasında panelden değişiklik yapılmış olabilir: güncel ayar yeniden okunur.
-    let mut updated = (*settings.get::<FeedSettings>(db, guild_id).await?).clone();
-    let mut announcements = Vec::new();
-    let mut changed = false;
-    for feed in &mut updated.feeds {
-        let Some(Some(items)) = fetched.get(&feed.url) else {
-            continue;
-        };
-        let before = feed.seen.len();
-        let last = feed.seen.last().cloned();
-        let fresh = take_new(&mut feed.seen, items);
-        changed |= feed.seen.len() != before || feed.seen.last() != last.as_ref();
-        announcements.extend(fresh.into_iter().map(|item| (feed.clone(), item)));
-    }
-    if !changed {
-        return Ok(());
-    }
     // Önce görülenler yazılır: gönderim uzun sürse bile aynı paylaşım iki kez duyurulmaz.
-    settings.set(db, guild_id, updated).await?;
+    let announcements = settings
+        .update(db, guild_id, |s: &mut FeedSettings| {
+            let mut announcements = Vec::new();
+            for feed in &mut s.feeds {
+                if let Some(Some(items)) = fetched.get(&feed.url) {
+                    let fresh = take_new(&mut feed.seen, items);
+                    announcements.extend(fresh.into_iter().map(|item| (feed.clone(), item)));
+                }
+            }
+            announcements
+        })
+        .await?;
 
+    let mut unsent: Vec<(u32, String)> = Vec::new();
     for (feed, item) in announcements {
         let mentions = CreateAllowedMentions::new().roles(feed.role.map(|r| RoleId::new(r.max(1))).into_iter().collect::<Vec<_>>());
         let message = CreateMessage::new().content(render(&feed, &item)).allowed_mentions(mentions);
         match ChannelId::new(feed.channel.max(1)).send_message(&ctx.http, message).await {
             Ok(_) => info!(guild = %guild_id, feed = %feed.name, "Akış paylaşımı duyuruldu"),
-            Err(e) => warn!(guild = %guild_id, feed = %feed.name, error = %e, "Akış duyurusu gönderilemedi"),
+            Err(e) => {
+                warn!(guild = %guild_id, feed = %feed.name, error = %e, "Akış duyurusu gönderilemedi");
+                if !crate::net::refused(&e) {
+                    unsent.push((feed.id, item.id));
+                }
+            }
         }
+    }
+    if !unsent.is_empty() {
+        // Geçici hata: görülmemiş sayılır, sonraki kontrol yeniden duyurur.
+        settings
+            .update(db, guild_id, |s: &mut FeedSettings| {
+                for feed in &mut s.feeds {
+                    feed.seen.retain(|seen| !unsent.iter().any(|(id, item)| *id == feed.id && item == seen));
+                }
+            })
+            .await?;
     }
     Ok(())
 }
@@ -910,14 +758,30 @@ mod tests {
     }
 
     #[test]
+    fn long_archives_are_not_announced_again() {
+        let archive: Vec<Item> = (0..400).map(|i| item(&format!("n{i}"))).collect();
+        let mut seen = Vec::new();
+        assert!(take_new(&mut seen, &archive).is_empty());
+        assert!(take_new(&mut seen, &archive).is_empty(), "arşivdeki eski bölümler yeni sanılmaz");
+        let next: Vec<Item> = std::iter::once(item("yeni")).chain(archive).collect();
+        assert_eq!(take_new(&mut seen, &next), [item("yeni")]);
+        assert!(take_new(&mut seen, &next).is_empty());
+    }
+
+    #[test]
+    fn titles_and_links_are_decoded_but_ids_stay() -> anyhow::Result<()> {
+        let parsed = parse(
+            "<rss><channel><title>A &#8211; B</title><item><title>It&#8217;s new</title>\
+             <link>https://x.com/?a=1&#038;b=2</link><guid>https://x.com/?t=y&#038;p=3</guid></item></channel></rss>",
+        )?;
+        assert_eq!(parsed.title.as_deref(), Some("A – B"));
+        let expected = Item { id: "https://x.com/?t=y&#038;p=3".to_owned(), title: "It’s new".to_owned(), link: "https://x.com/?a=1&b=2".to_owned() };
+        assert_eq!(parsed.items, [expected]);
+        Ok(())
+    }
+
+    #[test]
     fn resolves_sources() {
-        assert_eq!(
-            resolve_source(Kind::Reddit, "https://www.reddit.com/r/Turkey/"),
-            Ok(("https://www.reddit.com/r/Turkey/new/.rss".to_owned(), "r/Turkey".to_owned()))
-        );
-        assert_eq!(resolve_source(Kind::Reddit, "r/rust").map(|r| r.1), Ok("r/rust".to_owned()));
-        assert!(resolve_source(Kind::Reddit, "a b").is_err());
-        assert!(resolve_source(Kind::Reddit, "x?y=1").is_err());
         assert_eq!(
             resolve_source(Kind::Bluesky, "@Ad.bsky.social"),
             Ok(("https://bsky.app/profile/ad.bsky.social/rss".to_owned(), "@ad.bsky.social".to_owned()))
@@ -931,6 +795,7 @@ mod tests {
     #[test]
     fn social_kinds_need_a_bridge() {
         assert_eq!(resolve_with_bridge(Kind::X, "@nasa", None), Err(BRIDGE_MISSING));
+        assert_eq!(resolve_with_bridge(Kind::Tiktok, "@nasa", None), Err(BRIDGE_MISSING));
         assert_eq!(
             resolve_with_bridge(Kind::X, "https://x.com/NASA/", Some("http://rsshub:1200")),
             Ok(("http://rsshub:1200/twitter/user/NASA".to_owned(), "@NASA".to_owned()))
@@ -953,20 +818,20 @@ mod tests {
     fn renders_template_with_role() {
         let mut feed = Feed {
             id: 1,
-            kind: Kind::Reddit,
+            kind: Kind::Rss,
             url: String::new(),
-            name: "r/test".to_owned(),
+            name: "Blog".to_owned(),
             channel: 1,
             role: Some(42),
             message: None,
             seen: Vec::new(),
         };
         let text = render(&feed, &item("a"));
-        assert!(text.starts_with("<@&42> 🟠 **r/test** içinde yeni gönderi: **a**"), "{text}");
+        assert!(text.starts_with("<@&42> 📰 **Blog**: **a**"), "{text}");
         assert!(text.ends_with("https://x/a"));
         feed.role = None;
         feed.message = Some("{kaynak} | {başlık} | {bağlantı}".to_owned());
-        assert_eq!(render(&feed, &item("a")), "🟠 r/test | a | https://x/a");
+        assert_eq!(render(&feed, &item("a")), "📰 Blog | a | https://x/a");
     }
 
     #[test]
@@ -1024,53 +889,10 @@ mod tests {
 
     #[test]
     fn extract_social_handles_and_subs() {
-        assert_eq!(extract_reddit_sub("https://www.reddit.com/r/rust/new/.rss"), Some("rust".to_owned()));
-        assert_eq!(extract_reddit_sub("https://reddit.com/r/turkey"), Some("turkey".to_owned()));
-        assert_eq!(extract_reddit_sub("https://other.com/r/test"), None);
 
         assert_eq!(extract_bluesky_handle("https://bsky.app/profile/user.bsky.social/rss"), Some("user.bsky.social".to_owned()));
         assert_eq!(extract_bluesky_handle("https://bsky.app/profile/handle.com"), Some("handle.com".to_owned()));
         assert_eq!(extract_bluesky_handle("https://other.com/profile/test"), None);
-
-        assert_eq!(extract_tiktok_user("https://www.tiktok.com/@creator"), Some("creator".to_owned()));
-        assert_eq!(extract_tiktok_user("https://tiktok.com/@cool.dancer"), Some("cool.dancer".to_owned()));
-        assert_eq!(extract_tiktok_user("https://other.com/@creator"), None);
-    }
-
-    #[test]
-    fn parses_reddit_json_with_nsfw_and_permalink() -> anyhow::Result<()> {
-        let json = r#"{
-            "data": {
-                "children": [
-                    {
-                        "data": {
-                            "id": "post123",
-                            "title": "Clean Post",
-                            "permalink": "/r/rust/comments/post123/clean_post/",
-                            "over_18": false
-                        }
-                    },
-                    {
-                        "data": {
-                            "id": "post456",
-                            "title": "Spicy Post",
-                            "permalink": "/r/rust/comments/post456/spicy_post/",
-                            "over_18": true
-                        }
-                    }
-                ]
-            }
-        }"#;
-
-        let parsed = parse_reddit_json(json)?;
-        assert_eq!(parsed.items.len(), 2);
-        assert_eq!(parsed.items[0].id, "t3_post123");
-        assert_eq!(parsed.items[0].title, "Clean Post");
-        assert_eq!(parsed.items[0].link, "https://www.reddit.com/r/rust/comments/post123/clean_post/");
-
-        assert_eq!(parsed.items[1].id, "t3_post456");
-        assert_eq!(parsed.items[1].title, "[NSFW] Spicy Post");
-        Ok(())
     }
 
     #[test]
@@ -1093,6 +915,15 @@ mod tests {
                         "record": { "text": "This is a reply", "createdAt": "2026-11-21T12:05:00Z" }
                     },
                     "reply": { "root": { "uri": "..." } }
+                },
+                {
+                    "post": {
+                        "uri": "at://did:plc:456/app.bsky.feed.post/3repost",
+                        "cid": "bafyreicid3",
+                        "author": { "handle": "baskasi.bsky.social" },
+                        "record": { "text": "Başkasının gönderisi" }
+                    },
+                    "reason": { "$type": "app.bsky.feed.defs#reasonRepost" }
                 }
             ]
         }"#;
@@ -1105,28 +936,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn parses_tiktok_oembed_feed() -> anyhow::Result<()> {
-        let json = r#"{
-            "title": "Fun dance video #trending",
-            "author_unique_id": "dancer",
-            "author_name": "Dancer Pro"
-        }"#;
-
-        let parsed = parse_tiktok_oembed(json, "dancer")?;
-        assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].title, "Fun dance video #trending");
-        assert_eq!(parsed.items[0].link, "https://www.tiktok.com/@dancer");
-        assert!(parsed.items[0].id.starts_with("tiktok_dancer_"));
-        Ok(())
-    }
-
     /// `cargo test live_feeds -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "gerçek sitelere istek atar"]
     async fn live_feeds() -> anyhow::Result<()> {
+        let mut unreadable = Vec::new();
         for (kind, source) in [
-            (Kind::Reddit, "rust"),
             (Kind::Bluesky, "bsky.app"),
             (Kind::Rss, "https://blog.rust-lang.org/feed.xml"),
             (Kind::Podcast, "https://feeds.npr.org/510289/podcast.xml"),
@@ -1136,9 +951,10 @@ mod tests {
             let started = std::time::Instant::now();
             match prepare(kind, source, 1, None, None, 1).await {
                 Ok(feed) => println!("{} {source} → {} · {} paylaşım ({:.1} sn)", kind.label(), feed.name, feed.seen.len(), started.elapsed().as_secs_f64()),
-                Err(e) => println!("{} {source} → HATA: {e}", kind.label()),
+                Err(e) => unreadable.push(format!("{} {source}: {e}", kind.label())),
             }
         }
+        anyhow::ensure!(unreadable.is_empty(), "okunamayan akışlar: {unreadable:?}");
         Ok(())
     }
 }

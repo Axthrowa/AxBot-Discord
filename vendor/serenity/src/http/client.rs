@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap as Headers, HeaderValue};
@@ -33,6 +33,18 @@ use crate::constants;
 use crate::internal::prelude::*;
 use crate::json::*;
 use crate::model::prelude::*;
+
+/// AxBot yaması: Discord bir etkileşim cevabını (erteleme ve form dahil) kabul edince çağrılır:
+/// etkileşim, cevabın türü (Discord'un `type` alanı) ve isteğin gönderilmeye başladığı an.
+pub static INTERACTION_RESPONSE_HOOK: OnceLock<fn(InteractionId, u8, std::time::Instant)> =
+    OnceLock::new();
+
+/// AxBot yaması: cevabın yalnızca türünü okur.
+#[derive(serde::Deserialize)]
+struct ResponseKind {
+    #[serde(rename = "type")]
+    kind: u8,
+}
 
 /// A builder for the underlying [`Http`] client that performs requests to Discord's HTTP API
 ///
@@ -755,8 +767,11 @@ impl Http {
             params: None,
         };
 
+        let payload = to_vec(map)?;
+        // AxBot yaması: ilk cevap süresi ölçümü.
+        let kind = from_slice::<ResponseKind>(&payload).map_or(0, |r| r.kind);
         if files.is_empty() {
-            request.body = Some(to_vec(map)?);
+            request.body = Some(payload);
         } else {
             request.multipart = Some(Multipart {
                 upload: MultipartUpload::Attachments(files),
@@ -765,7 +780,12 @@ impl Http {
             });
         }
 
-        self.wind(204, request).await
+        let sent = std::time::Instant::now();
+        let result = self.wind(204, request).await;
+        if let (Ok(()), Some(hook)) = (&result, INTERACTION_RESPONSE_HOOK.get()) {
+            hook(interaction_id, kind, sent);
+        }
+        result
     }
 
     /// Creates a [`RichInvite`] for the given [channel][`GuildChannel`].

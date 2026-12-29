@@ -271,11 +271,12 @@ impl Options {
             me.roles.iter().filter_map(|r| guild.roles.get(r)).map(|r| r.position).max().unwrap_or(0)
         });
 
-        let mut channels: Vec<(u16, u64, String)> = guild
+        // Botun göremediği kanallar da listelenir (sonda): yoksa onu seçmiş ayar "Kapalı" görünür, sayfa kaydedilince silinirdi.
+        let mut channels: Vec<(bool, u16, u64, String)> = guild
             .channels
             .values()
-            .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !crate::backup::is_hidden(c))
-            .map(|c| (c.position, c.id.get(), c.name.clone()))
+            .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News))
+            .map(|c| (crate::backup::is_hidden(c), c.position, c.id.get(), crate::backup::shown_name(c)))
             .collect();
         channels.sort();
 
@@ -297,7 +298,7 @@ impl Options {
             .channels
             .values()
             .filter(|c| c.kind == ChannelType::Category)
-            .map(|c| (c.position, c.id.get(), c.name.clone()))
+            .map(|c| (c.position, c.id.get(), crate::backup::shown_name(c)))
             .collect();
         categories.sort();
         let mut all_roles: Vec<(u16, u64, String)> = guild
@@ -310,7 +311,7 @@ impl Options {
 
         Some(Self {
             guild_name: guild.name.clone(),
-            channels: channels.into_iter().map(|(_, id, name)| (id, name)).collect(),
+            channels: channels.into_iter().map(|(_, _, id, name)| (id, name)).collect(),
             categories: categories.into_iter().map(|(_, id, name)| (id, name)).collect(),
             roles: roles.into_iter().map(|(_, id, name)| (id, name)).collect(),
             all_roles: all_roles.into_iter().map(|(_, id, name)| (id, name)).collect(),
@@ -582,10 +583,11 @@ pub struct Flash {
 fn flash(code: Option<&str>) -> &'static str {
     match code {
         Some("kaydedildi") => "<div class=\"flash ok\">✅ Kaydedildi. Değişiklik hemen geçerli.</div>",
-        Some("kanal") => "<div class=\"flash err\">❌ Seçilen kanal bu sunucuda bulunamadı.</div>",
-        Some("rol") => "<div class=\"flash err\">❌ Seçilen rol verilemez (silinmiş, yetkili ya da botun rolünün üstünde).</div>",
-        Some("metin") => "<div class=\"flash err\">❌ Mesaj en fazla 1500 karakter olabilir.</div>",
+        Some("kanal") => "<div class=\"flash err\">❌ Kanal seçilmemiş ya da bu sunucuda bulunamadı.</div>",
+        Some("rol") => "<div class=\"flash err\">❌ Rol seçilmemiş ya da verilemez (silinmiş, yetkili ya da botun rolünün üstünde).</div>",
+        Some("metin") => "<div class=\"flash err\">❌ Metin izin verilenden uzun.</div>",
         Some("sayi") => "<div class=\"flash err\">❌ Sayı izin verilen aralıkta değil.</div>",
+        Some("webhook_url") => "<div class=\"flash err\">❌ Webhook adresi kabul edilmedi: http ya da https ile başlayan, herkese açık bir adres olmalı.</div>",
         Some("tarih") => "<div class=\"flash err\">❌ Tarih okunamadı ya da bitiş başlangıçtan önce.</div>",
         Some("deneme") => "<div class=\"flash err\">❌ Deneme mesajı gönderilemedi; nedeni listede zamanlayıcının altında yazıyor.</div>",
         Some("artis") => "<div class=\"flash err\">❌ Kazanç artışlarından biri okunamadı. Biçim: <code>cmt,paz 0-24 100</code> (günler, saat aralığı, yüzde 1-500).</div>",
@@ -615,7 +617,7 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("gonder") => "<div class=\"flash err\">❌ Mesaj Discord'a gönderilemedi. Botun o kanalda 'Mesaj Gönder', 'Bağlantı Yerleştir' ve 'Tepki Ekle' izni var mı?</div>",
         Some("resim") => "<div class=\"flash err\">❌ Rozet resmi https:// ile başlayan bir resim adresi olmalı.</div>",
         Some("renk") => "<div class=\"flash err\">❌ Renk geçersiz; #RRGGBB biçiminde olmalı.</div>",
-        Some("adres") => "<div class=\"flash err\">❌ Resim adresi kabul edilmedi: https ile başlamalı ve herkese açık bir adres olmalı.</div>",
+        Some("adres") => "<div class=\"flash err\">❌ Adres kabul edilmedi: https ile başlamalı ve herkese açık olmalı.</div>",
         Some("kelime") => "<div class=\"flash err\">❌ Kelimelerden biri geçersiz: 2-32 karakter olmalı; sadece harf, rakam, boşluk ve * içerebilir.</div>",
         Some("sure") => "<div class=\"flash err\">❌ Süre anlaşılamadı. Örnek: 30dk, 1sa, 7g (susturma en fazla 28 gün).</div>",
         Some("discord") => "<div class=\"flash err\">❌ Discord değişikliği kabul etmedi. Avatar/afiş çok sık değiştirilmiş olabilir ya da botun 'Takma Adı Değiştir' izni yok.</div>",
@@ -626,6 +628,7 @@ fn flash(code: Option<&str>) -> &'static str {
         Some("akis") => "<div class=\"flash err\">❌ Kaynak okunamadı. Ad ya da adres doğru mu, herkese açık bir RSS/Atom akışı mı?</div>",
         Some("automod") => "<div class=\"flash err\">❌ Discord AutoMod kurallarından biri uygulanamadı (ayrıntı Loglar sayfasında). Botun 'Sunucuyu Yönet' izni var mı? Sunucuda zaten Discord'un kendi hazır filtre ya da spam kuralı varsa önce onu kapat.</div>",
         Some("limit") => "<div class=\"flash err\">❌ Liste çok uzun; bazı öğeleri kaldır.</div>",
+        Some("degisti") => "<div class=\"flash err\">❌ Bu liste sen sayfadayken değişti. Sayfayı yenileyip tekrar dene.</div>",
         Some("oturum") => "<div class=\"flash err\">❌ Oturum doğrulanamadı; sayfayı yenileyip tekrar dene.</div>",
         Some("sz_ok") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Doğrulama kuruldu; aşağıdaki adımlarda neyin yapıldığı görünüyor.</div>",
         Some("sz_ok_arka") => "<div class=\"flash ok\">✅ Sihirbaz tamamlandı. Mevcut üyelere rol arka planda veriliyor; büyük sunucularda birkaç dakika sürebilir.</div>",
@@ -721,7 +724,7 @@ pub async fn page(
     let active = !crate::commands::modules_of(&state.db, &state.settings, guild_id).await.is_disabled(plugin.slug);
     let switch = command_switch(guild_id, plugin.slug, active, &session.csrf, "");
     let form = format!(
-        "<form method=\"post\" action=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">\
+        "<form method=\"post\" data-yerinde action=\"/panel/sunucu/{guild_id}/eklenti/{slug}\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{fields}\
          <div class=\"savebar\"><button>Kaydet</button><a class=\"btn ghost\" href=\"/panel/sunucu/{guild_id}\">Vazgeç</a></div></form>",
         slug = plugin.slug,
@@ -735,7 +738,8 @@ pub async fn page(
     };
     let body = format!(
         "<div class=\"mhead\"><span class=\"mico\">{icon}</span><div class=\"mtitle\"><h1>{name} {badge}</h1><p class=\"sub\">{about}</p></div>\
-         {switch_label}{switch}</div>{perms}{flash}{main}{meta}<script src=\"/panel/panel.js\"></script>",
+         {switch_label}{switch}</div>{perms}{flash}{main}{meta}<script src=\"{panel_js}\"></script>",
+        panel_js = super::assets::url("/panel/panel.js"),
         meta = picker_meta(&state, guild_id, session.lang == crate::i18n::Lang::En),
         icon = super::icons::icon(super::icons::module(plugin.slug)),
         name = escape(plugin.name),
@@ -865,12 +869,17 @@ pub async fn toggle_module(
     if form.csrf != session.csrf {
         return back("oturum");
     }
-    let mut modules = crate::commands::modules_of(&state.db, &state.settings, guild_id).await;
-    modules.set(plugin.slug, form.acik == "1");
-    if let Err(e) = state.settings.set(&state.db, guild_id, modules.clone()).await {
-        warn!(guild = %guild_id, error = ?e, "Panel: modül ayarı kaydedilemedi");
-        return back("hata");
-    }
+    let toggled = state.settings.update(&state.db, guild_id, |modules: &mut crate::modules::ModuleSettings| {
+        modules.set(plugin.slug, form.acik == "1");
+        modules.clone()
+    });
+    let modules = match toggled.await {
+        Ok(modules) => modules,
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Panel: modül ayarı kaydedilemedi");
+            return back("hata");
+        }
+    };
     info!(user = %session.user, guild = %guild_id, module = plugin.slug, on = form.acik == "1", "Panelden modül açıldı/kapandı");
     let http = std::sync::Arc::clone(&state.http);
     tokio::spawn(async move {
@@ -882,17 +891,48 @@ pub async fn toggle_module(
 /// Form alanlarını doğrulayan yardımcı; hata kodu `flash`'taki anahtarlardan biridir.
 pub struct Input<'a> {
     /// Sıralı alan listesi: onay kutusu listeleri aynı adı birden çok kez gönderir.
-    pub form: &'a [(String, String)],
+    form: &'a [(String, String)],
     pub options: &'a Options,
+    /// Formu bot sahibi mi gönderdi? Sunucu yöneticisine kapalı alanlar (yerel webhook) buna bakar.
+    pub bot_owner: bool,
+    /// Son okunan alan: doğrulama hatası hemen okumadan sonra verildiği için hatalı alan budur.
+    last: std::sync::Mutex<String>,
 }
 
-impl Input<'_> {
+/// Tek bir alanın değerinden doğan hatalar; panel bunları o alanın altında gösterir.
+const FIELD_ERRORS: [&str; 30] = [
+    "kanal", "rol", "metin", "sayi", "tarih", "artis", "onay", "tarif", "emoji_ad", "emoji_onay", "kalip", "saat", "uye", "regex", "kisayol",
+    "emoji", "soru_metin", "secenek", "bos", "ad_bos", "ad", "resim", "renk", "adres", "kelime", "sure", "kaynak", "akis", "kademe", "webhook_url",
+];
+
+impl<'a> Input<'a> {
+    pub fn new(form: &'a [(String, String)], options: &'a Options) -> Self {
+        Self { form, options, bot_owner: false, last: std::sync::Mutex::default() }
+    }
+
+    /// Hata son okunan alanda değilse (birkaç alanı birlikte denetleyen kurallar) alanı belirtir; `code`u geri verir.
+    /// Boş ad: hata tek bir alana ait değil.
+    pub fn at(&self, key: &str, code: &'static str) -> &'static str {
+        key.clone_into(&mut self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        code
+    }
+
+    /// Hatanın gösterileceği alan.
+    pub(super) fn culprit(&self, code: &str) -> Option<String> {
+        let name = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        // Ad yönlendirme adresine yazılır.
+        let safe = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        (safe && FIELD_ERRORS.contains(&code)).then_some(name)
+    }
+
     pub fn raw(&self, key: &str) -> &str {
+        self.at(key, "");
         self.form.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.trim())
     }
 
     /// Aynı adla gönderilen tüm değerler.
     pub fn all(&self, key: &str) -> Vec<&str> {
+        self.at(key, "");
         self.form.iter().filter(|(k, _)| k == key).map(|(_, v)| v.trim()).collect()
     }
 
@@ -980,7 +1020,8 @@ pub async fn save(
     let Some(options) = Options::load(&state, guild_id) else {
         return forbidden();
     };
-    let input = Input { form: &form, options: &options };
+    let input = Input { bot_owner: state.panel.is_owner(session.user), ..Input::new(&form, &options) };
+    let refused = |code: &str| input.culprit(code).map_or_else(|| back(code), |field| back(&format!("{code}&alan={field}")));
     let custom = match (plugin.schema, plugin.slug) {
         (Some(schema), _) => Some(super::schema::save(schema, &state, guild_id, &input).await),
         (_, "karsilama") => Some(super::welcome::save(&state, guild_id, &input).await),
@@ -1023,13 +1064,13 @@ pub async fn save(
                 info!(user = %session.user, guild = %guild_id, plugin = plugin.slug, "Panelden ayar değiştirildi");
                 back("kaydedildi")
             }
-            Err(code) => back(code),
+            Err(code) => refused(code),
         };
     }
 
     let settings = match settings_from(plugin.slug, &input) {
         Ok(settings) => settings,
-        Err(code) => return back(code),
+        Err(code) => return refused(code),
     };
     for setting in settings {
         if let Err(e) = state.configs.set(&state.db, guild_id, setting).await {
@@ -1097,7 +1138,7 @@ mod tests {
     fn multi_value_fields_are_all_validated() {
         let options = options();
         let picked = form(&[("xp_role", "20"), ("xp_role", "21"), ("enabled", "1")]);
-        let input = Input { form: &picked, options: &options };
+        let input = Input::new(&picked, &options);
         assert_eq!(input.ids("xp_role", &options.all_roles, "rol"), Ok(vec![20, 21]));
         // Listede olmayan tek bir değer bütün seçimi geçersiz kılar.
         assert_eq!(input.ids("xp_role", &options.roles, "rol"), Err("rol"));
@@ -1109,10 +1150,10 @@ mod tests {
     fn rejects_channels_outside_the_guild() {
         let options = options();
         let foreign = form(&[("channel", "999"), ("threshold", "3")]);
-        assert_eq!(settings_from("starboard", &Input { form: &foreign, options: &options }).err(), Some("kanal"));
+        assert_eq!(settings_from("starboard", &Input::new(&foreign, &options)).err(), Some("kanal"));
         let valid = form(&[("channel", "10"), ("threshold", "3")]);
         assert!(matches!(
-            settings_from("starboard", &Input { form: &valid, options: &options }).as_deref(),
+            settings_from("starboard", &Input::new(&valid, &options)).as_deref(),
             Ok([Setting::Starboard(Some(_), 3)])
         ));
     }
@@ -1121,11 +1162,28 @@ mod tests {
     fn validates_numbers_and_message_length() {
         let options = options();
         let too_big = form(&[("min_age", "9999"), ("raid", "0")]);
-        assert_eq!(settings_from("koruma", &Input { form: &too_big, options: &options }).err(), Some("sayi"));
+        assert_eq!(settings_from("koruma", &Input::new(&too_big, &options)).err(), Some("sayi"));
         let long = "a".repeat(MESSAGE_MAX + 1);
         let long_message = form(&[("mesaj", long.as_str())]);
-        assert_eq!(Input { form: &long_message, options: &options }.text("mesaj"), Err("metin"));
-        assert_eq!(settings_from("yok", &Input { form: &[], options: &options }).err(), Some("hata"));
+        assert_eq!(Input::new(&long_message, &options).text("mesaj"), Err("metin"));
+        assert_eq!(settings_from("yok", &Input::new(&[], &options)).err(), Some("hata"));
+    }
+
+    #[test]
+    fn errors_point_at_the_field_that_caused_them() {
+        let options = options();
+        let form = vec![("min_age".to_owned(), "5".to_owned()), ("raid".to_owned(), "999".to_owned())];
+        let input = Input::new(&form, &options);
+        assert_eq!(settings_from("koruma", &input).err(), Some("sayi"));
+        assert_eq!(input.culprit("sayi").as_deref(), Some("raid"));
+        // Alana ait olmayan hata ve elle belirtilen alan.
+        assert_eq!(input.culprit("hata"), None);
+        assert_eq!(input.at("min_age", "bos"), "bos");
+        assert_eq!(input.culprit("bos").as_deref(), Some("min_age"));
+        input.at("", "bos");
+        assert_eq!(input.culprit("bos"), None);
+        input.at("a&durum=x", "bos");
+        assert_eq!(input.culprit("bos"), None);
     }
 
     #[test]

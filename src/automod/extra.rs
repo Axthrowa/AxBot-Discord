@@ -16,8 +16,10 @@ use super::rules::{BlockedImage, HoneypotAction, ModSettings};
 use super::Candidate;
 use crate::data::Data;
 
-/// Üye başına tutulan son mesaj özetleri (kanallar arası spam için).
-const RECENT_PER_MEMBER: usize = 5;
+/// Üye başına tutulan son mesaj özetleri (kanallar arası spam için; panelde seçilebilen en büyük kanal sayısından, 10'dan büyük olmalı).
+const RECENT_PER_MEMBER: usize = 20;
+/// Tuzak / kalkan cezasından sonra aynı üyenin yoldaki mesajlarının yeniden cezalandırılmadığı süre.
+const PUNISH_ONCE: Duration = Duration::from_secs(30);
 /// İndirilip özeti alınacak en büyük resim.
 pub const MAX_IMAGE_BYTES: u32 = 8 * 1024 * 1024;
 /// Özel regex kalıbının derlenmiş en büyük boyutu (aşırı büyük / yavaş kalıpları reddeder).
@@ -28,6 +30,30 @@ static RECENT: LazyLock<DashMap<(GuildId, UserId), Recent>> = LazyLock::new(Dash
 /// Sunucu başına derlenmiş kalıplar: (kalıpların özeti, derleme sonucu).
 type Compiled = (u64, Option<Arc<RegexSet>>);
 static REGEXES: LazyLock<DashMap<GuildId, Compiled>> = LazyLock::new(DashMap::new);
+
+static PUNISHED: LazyLock<DashMap<(GuildId, UserId), Instant>> = LazyLock::new(DashMap::new);
+
+/// Üyeye tuzak / kalkan cezası son 30 saniyede uygulandı mı?
+pub fn recently_punished(guild: GuildId, user: UserId) -> bool {
+    PUNISHED.get(&(guild, user)).is_some_and(|at| at.elapsed() < PUNISH_ONCE)
+}
+
+/// Cezayı üstlenir. `false`: aynı anda gelen başka mesajı için zaten uygulanıyor (ikinci atma "uygulanamadı" diye bildirilirdi).
+pub fn claim_punishment(guild: GuildId, user: UserId) -> bool {
+    if PUNISHED.len() > 1_000 {
+        PUNISHED.retain(|_, at| at.elapsed() < PUNISH_ONCE);
+    }
+    let mut first = false;
+    let mut at = PUNISHED.entry((guild, user)).or_insert_with(|| {
+        first = true;
+        Instant::now()
+    });
+    if at.elapsed() >= PUNISH_ONCE {
+        *at = Instant::now();
+        first = true;
+    }
+    first
+}
 
 fn text_hash(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -161,29 +187,35 @@ pub async fn honeypot(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>,
     }
     let (guild_id, user) = (msg.guild_id, msg.author.id);
     let reason = "Tuzak kanala yazdı (ele geçirilmiş hesap ya da bot şüphesi)";
-    if let Err(e) = ctx.http.delete_message(msg.channel_id, msg.message_id, Some(reason)).await {
-        debug!(guild = %guild_id, error = %e, "Tuzak kanal mesajı silinemedi");
+    let first = claim_punishment(guild_id, user);
+    let deleted = super::remove(&ctx.http, &data.automod, msg.channel_id, msg.message_id, Some(reason)).await;
+    if !first {
+        return true;
     }
     let action = settings.honeypot_action;
-    punish(ctx, data, msg, settings, action, reason, "yalnız botları yakalamak için açılmış bir kanala yazdın").await;
+    let outcome = punish(ctx, data, msg, settings, action, reason, "yalnız botları yakalamak için açılmış bir kanala yazdın").await;
     info!(guild = %guild_id, user = %user, action = action.code(), "Tuzak kanal tetiklendi");
     data.modlog
         .automod(
             &ctx.http,
             &data.db,
             guild_id,
-            crate::modlog::AutoModLog { channel_id: msg.channel_id, author: msg.author, reason: "tuzak kanal", content: msg.content, deleted: true },
+            crate::modlog::AutoModLog { channel_id: msg.channel_id, author: msg.author, reason: "tuzak kanal", content: msg.content, deleted },
         )
         .await;
-    crate::eventlog::alert(ctx, data, guild_id, "🪤 Tuzak kanal", format!("{} {} kanalına yazdı; uygulanan: **{}**.", user.mention(), msg.channel_id.mention(), action.label())).await;
+    crate::eventlog::alert(ctx, data, guild_id, "🪤 Tuzak kanal", format!("{} {} kanalına yazdı; {outcome}.", user.mention(), msg.channel_id.mention())).await;
     true
 }
 
 /// Üyeye önce özelden haber verir (yalnız silmede vermez), cezayı uygular ve vaka kaydı açar.
-/// `why`: DM'de "… sunucusunda {why}; bu yüzden …" cümlesine girer.
-pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings, action: HoneypotAction, reason: &str, why: &str) {
+/// Kayıtta gösterilecek sonucu döner. `why`: DM'de "… sunucusunda {why}; bu yüzden …" cümlesine girer.
+pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, settings: &ModSettings, action: HoneypotAction, reason: &str, why: &str) -> String {
     let (guild_id, user) = (msg.guild_id, msg.author.id);
     let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
+    // Karantina rolü seçilmemişse üye atılır (tuzak boşa çıkmasın).
+    let role = settings.quarantine_role.filter(|r| *r != 0).map(serenity::RoleId::new);
+    let action = if action == HoneypotAction::Quarantine && role.is_none() { HoneypotAction::Kick } else { action };
+    let mut notice = None;
     if action != HoneypotAction::Delete {
         let dm = format!(
             "🛡️ **{guild_name}** sunucusunda {why}; bu yüzden {}. \
@@ -194,29 +226,39 @@ pub async fn punish(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>, s
                 _ => "sunucudan çıkarıldın",
             }
         );
-        if let Err(e) = msg.author.direct_message(ctx, serenity::CreateMessage::new().content(dm)).await {
-            debug!(user = %user, error = %e, "Ceza DM'i gönderilemedi");
-        }
+        notice = msg
+            .author
+            .direct_message(ctx, serenity::CreateMessage::new().content(dm))
+            .await
+            .inspect_err(|e| debug!(user = %user, error = %e, "Ceza DM'i gönderilemedi"))
+            .ok();
     }
-    let applied = match action {
-        HoneypotAction::Kick => guild_id.kick_with_reason(&ctx.http, user, reason).await.map(|()| Some(crate::moderation::ModAction::Kick)).map_err(anyhow::Error::from),
-        HoneypotAction::Ban => guild_id.ban_with_reason(&ctx.http, user, 1, reason).await.map(|()| Some(crate::moderation::ModAction::Ban)).map_err(anyhow::Error::from),
-        HoneypotAction::Quarantine => quarantine(ctx, data, guild_id, user, settings, reason).await,
-        HoneypotAction::Delete => Ok(None),
+    let applied = match (action, role) {
+        (HoneypotAction::Quarantine, Some(role)) => quarantine(ctx, data, guild_id, user, role, reason).await,
+        (HoneypotAction::Kick | HoneypotAction::Quarantine, _) => crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user, reason)).await.map(|()| Some(crate::moderation::ModAction::Kick)).map_err(anyhow::Error::from),
+        (HoneypotAction::Ban, _) => {
+            // Üyenin eski süreli yasağının bitişi bu yasağı kaldırmasın.
+            let ban = crate::net::twice(|| guild_id.ban_with_reason(&ctx.http, user, 1, reason));
+            data.scheduler.ban_until(guild_id, user, None, ban).await.and_then(|done| Ok(done.map(|()| Some(crate::moderation::ModAction::Ban))?))
+        }
+        (HoneypotAction::Delete, _) => Ok(None),
     };
     let case = match applied {
         Ok(case) => case,
         Err(e) => {
             warn!(guild = %guild_id, user = %user, error = %e, "Otomatik ceza uygulanamadı");
-            None
+            if let Some(e) = e.downcast_ref::<serenity::Error>() {
+                crate::moderation::take_back(&ctx.http, notice, e).await;
+            }
+            return format!("⚠️ **{}** UYGULANAMADI (botun izinleri ve rol sırası kontrol edilmeli), elle müdahale edin", action.label());
         }
     };
-    if let Some(case) = case {
-        let bot = ctx.cache.current_user().id;
-        if let Err(e) = crate::moderation::record_case(&data.db, guild_id, case, user, bot, Some(reason), None).await {
-            warn!(guild = %guild_id, error = ?e, "Otomatik ceza vakası kaydedilemedi");
-        }
+    if let Some(action) = case {
+        let moderator = ctx.cache.current_user().id;
+        let new = crate::moderation::NewCase { action, target: user, moderator, reason: Some(reason), duration: None, points: 1 };
+        crate::moderation::record_applied(&data.db, guild_id, new).await;
     }
+    format!("uygulanan: **{}**", action.label())
 }
 
 async fn quarantine(
@@ -224,28 +266,28 @@ async fn quarantine(
     data: &Data,
     guild_id: GuildId,
     user: UserId,
-    settings: &ModSettings,
+    role: serenity::RoleId,
     reason: &str,
 ) -> anyhow::Result<Option<crate::moderation::ModAction>> {
-    let Some(role) = settings.quarantine_role.filter(|r| *r != 0).map(serenity::RoleId::new) else {
-        // Karantina rolü seçilmemişse üye atılır (tuzak boşa çıkmasın).
-        guild_id.kick_with_reason(&ctx.http, user, reason).await?;
-        return Ok(Some(crate::moderation::ModAction::Kick));
-    };
-    let member = guild_id.member(ctx, user).await?;
-    match crate::quarantine::apply(&ctx.cache, &ctx.http, &data.db, guild_id, &member, role, reason).await {
-        Ok(true) => Ok(Some(crate::moderation::ModAction::Quarantine)),
-        Ok(false) => Ok(None),
-        Err(e) => {
-            warn!(guild = %guild_id, error = ?e, "Otomatik karantina başarısız");
-            Ok(None)
-        }
-    }
+    let member = crate::net::twice(|| guild_id.member(ctx, user)).await?;
+    let applied = crate::quarantine::apply(&ctx.cache, &ctx.http, &data.db, guild_id, &member, role, reason).await?;
+    // Zaten karantinadaysa yeni vaka açılmaz.
+    Ok(applied.then_some(crate::moderation::ModAction::Quarantine))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punishment_is_claimed_once() {
+        let (g, u) = (GuildId::new(78), UserId::new(1));
+        assert!(!recently_punished(g, u));
+        assert!(claim_punishment(g, u));
+        assert!(!claim_punishment(g, u), "aynı anda gelen ikinci mesaj");
+        assert!(recently_punished(g, u));
+        assert!(claim_punishment(g, UserId::new(2)));
+    }
 
     #[test]
     fn cross_channel_needs_distinct_channels() {

@@ -1,9 +1,10 @@
 //! Sağlık kontrolü: sunucunun bütün eklenti ayarlarını tarar; silinmiş kanal / rol, eksik izin
 //! (sunucu düzeyinde ve ayarlı kanalların kendi izin üzerine yazmalarında) ve eksik anahtar gibi
-//! sorunları tek sayfada listeler.
+//! sorunları tek sayfada listeler. Botun kendi durumu: `/saglik` (dış izleyici için) ve herkese açık `/durum` sayfası.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -11,7 +12,7 @@ use axum::response::{Html, IntoResponse, Response};
 use poise::serenity_prelude::{ChannelType, GuildId, Permissions};
 use tracing::warn;
 
-use super::pages::{forbidden, layout, GuildNav, Nav, Page};
+use super::pages::{card, forbidden, human_duration, layout, layout_public, upper_ms, GuildNav, Nav, Page};
 use super::{auth, can_manage};
 use crate::setup_report::{self, State as FeatureState};
 use crate::web::{escape, WebState};
@@ -31,9 +32,11 @@ pub struct Link {
     pub target: Target,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Problem {
     pub slug: &'static str,
+    /// Sorunlu kanal: satırda Discord'daki yerine bağlantı verilir.
+    pub channel: Option<u64>,
     pub text: String,
     pub fix: String,
 }
@@ -55,6 +58,7 @@ pub fn dangling(links: &[Link], channels: &HashSet<u64>, roles: &HashSet<u64>) -
                 slug: l.slug,
                 text: format!("{}: ayarlı {kind} silinmiş.", l.what),
                 fix: format!("Eklenti sayfasından yeni bir {kind} seç ya da ayarı kapat."),
+                ..Problem::default()
             })
         })
         .collect()
@@ -64,6 +68,8 @@ pub fn dangling(links: &[Link], channels: &HashSet<u64>, roles: &HashSet<u64>) -
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelAccess {
     pub name: String,
+    /// Discord adını gizledi (bot kanalı göremiyor).
+    pub hidden: bool,
     pub kind: ChannelType,
     pub perms: Permissions,
 }
@@ -104,10 +110,15 @@ pub fn access_gaps(links: &[Link], access: &HashMap<u64, ChannelAccess>) -> Vec<
             let channel = access.get(&id)?;
             let (slug, whats) = uses.get(&id)?;
             let missing = needed_in(channel.kind) - channel.perms;
+            let mut fix = "Kanalı düzenle → İzinler: botun rolüne bu izinleri ver ya da bota engel koyan izin üzerine yazmasını kaldır. Yoksa bu kanala yazılanlar sessizce kaybolur.".to_owned();
+            if channel.hidden {
+                fix.insert_str(0, "Discord, botun göremediği kanalın adını gizler; hangisi olduğunu “Kanala git” gösterir. ");
+            }
             Some(Problem {
                 slug,
+                channel: Some(id),
                 text: format!("#{} kanalında botun izni eksik ({}): {}.", channel.name, whats.join(", "), crate::error::permission_names(missing)),
-                fix: "Kanalı düzenle → İzinler: botun rolüne bu izinleri ver ya da bota engel koyan izin üzerine yazmasını kaldır. Yoksa bu kanala yazılanlar sessizce kaybolur.".to_owned(),
+                fix,
             })
         })
         .collect()
@@ -135,7 +146,7 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
         links.extend(roles.into_iter().filter_map(|(slug, what, id)| Some(link(slug, what, Role(id?.get())))));
     }
     if let Ok(Some(c)) = state.modlog.channel(db, guild_id).await {
-        links.push(link("moderasyon", "Mod kayıt kanalı", Channel(c.get())));
+        links.push(link("kayitlar", "Mod kayıt kanalı", Channel(c.get())));
     }
     if let Ok(s) = settings.get::<crate::cards::WelcomeSettings>(db, guild_id).await {
         links.extend(s.extra_roles.iter().map(|r| link("karsilama", "Karşılamadaki ek rol", Role(*r))));
@@ -248,7 +259,7 @@ async fn collect_links(state: &WebState, guild_id: GuildId) -> Vec<Link> {
 async fn other_problems(state: &WebState, guild_id: GuildId) -> Vec<Problem> {
     let db = &state.db;
     let mut problems = Vec::new();
-    let mut add = |slug: &'static str, text: &str, fix: &str| problems.push(Problem { slug, text: text.to_owned(), fix: fix.to_owned() });
+    let mut add = |slug: &'static str, text: &str, fix: &str| problems.push(Problem { slug, text: text.to_owned(), fix: fix.to_owned(), ..Problem::default() });
 
     if state.panel.ai.is_none() && state.ai.channels(db, guild_id).await.is_ok_and(|c| !c.is_empty()) {
         add("yz", "Yapay zekâ kanalı ayarlı ama yapay zekâ anahtarı yok; bot bu kanallarda cevap vermez.", "Bot sahibi .env dosyasına NVIDIA_API_KEY ya da GEMINI_API_KEY yazıp botu yeniden başlatmalı.");
@@ -311,7 +322,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
         let access: HashMap<u64, ChannelAccess> = g.members.get(&bot_id).map_or_else(HashMap::new, |me| {
             g.channels
                 .values()
-                .map(|c| (c.id.get(), ChannelAccess { name: c.name.clone(), kind: c.kind, perms: g.user_permissions_in(c, me) }))
+                .map(|c| (c.id.get(), ChannelAccess { name: crate::backup::shown_name(c), hidden: crate::backup::is_hidden(c), kind: c.kind, perms: g.user_permissions_in(c, me) }))
                 .collect()
         });
         (g.name.clone(), channels, roles, access)
@@ -325,6 +336,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
             slug: "ayarlar",
             text: format!("Discord'daki slash komutlarından {count} tanesi olması gerekenden farklı ya da eksik / fazladan."),
             fix: "Panel ayarları → Slash komut tanısı sayfasından yeniden eşitle.".to_owned(),
+            ..Problem::default()
         });
     }
     match setup_report::build(&state.http, &state.cache, &state.db, &state.configs, guild_id).await {
@@ -334,6 +346,7 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
                     slug: "",
                     text: format!("Botun eksik izinleri: {}.", crate::error::permission_names(report.missing)),
                     fix: "Sunucu Ayarları → Roller → botun rolü → bu izinleri aç. Sayaç kanalları, geçici odalar ve moderasyon bu izinler olmadan sessizce çalışmaz.".to_owned(),
+                    ..Problem::default()
                 });
             }
             if !report.role_on_top {
@@ -341,10 +354,11 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
                     slug: "",
                     text: "Botun rolü en üstte değil.".to_owned(),
                     fix: "Sunucu Ayarları → Roller → botun rolünü en üste sürükle; yoksa altındaki rolleri veremez, üstündekileri cezalandıramaz.".to_owned(),
+                    ..Problem::default()
                 });
             }
             for feature in report.features.iter().filter(|f| matches!(f.state, FeatureState::Broken)) {
-                problems.push(Problem { slug: "", text: format!("{}: ayarlı kanal ya da rol silinmiş.", feature.name), fix: format!("Yeniden ayarla: {}", feature.command) });
+                problems.push(Problem { slug: "", text: format!("{}: ayarlı kanal ya da rol silinmiş.", feature.name), fix: format!("Yeniden ayarla: {}", feature.command), ..Problem::default() });
             }
         }
         Err(e) => warn!(guild = %guild_id, error = ?e, "Sağlık kontrolü: sunucu raporu alınamadı"),
@@ -370,7 +384,10 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
         let _ = write!(body, "<div class=\"box warn\">⚠️ <b>{}</b> sorun bulundu. Düzelttikten sonra bu sayfayı yenile.</div><div style=\"height:14px\"></div>", problems.len());
         body.push_str("<table><tr><th>Sorun</th><th>Ne yapmalı</th><th></th></tr>");
         for problem in &problems {
-            let open = if problem.slug.is_empty() { String::new() } else { format!("<a href=\"/panel/sunucu/{guild_id}/eklenti/{}\">Aç →</a>", problem.slug) };
+            let mut open = if problem.slug.is_empty() { String::new() } else { format!("<a href=\"/panel/sunucu/{guild_id}/eklenti/{}\">Aç →</a>", problem.slug) };
+            if let Some(channel) = problem.channel {
+                let _ = write!(open, "<br><a href=\"https://discord.com/channels/{guild_id}/{channel}\" target=\"_blank\" rel=\"noopener\">Kanala git</a>");
+            }
             let _ = write!(body, "<tr><td>{}</td><td>{}</td><td style=\"white-space:nowrap\">{open}</td></tr>", escape(&problem.text), escape(&problem.fix));
         }
         body.push_str("</table>");
@@ -383,18 +400,84 @@ pub async fn page(State(state): State<WebState>, headers: HeaderMap, Path(guild)
     Html(layout(&state, &session, Nav::Home, Some(nav), Page { title: "Sağlık kontrolü", body }).await).into_response()
 }
 
-/// Dışarıdan "bot çalışıyor mu" yoklaması: her şey yolundaysa 200, değilse 503. Gizli bilgi içermez.
-pub async fn probe(State(state): State<WebState>) -> Response {
-    let discord = match state.panel.shards.get() {
+/// Botun bağlantıları şu an çalışıyor mu?
+struct Vitals {
+    discord: bool,
+    database: bool,
+    redis: bool,
+    /// Discord'a gidiş dönüş süresi (bağlandıktan sonraki ilk yoklamaya kadar bilinmez).
+    latency: Option<Duration>,
+}
+
+async fn vitals(state: &WebState) -> Vitals {
+    let (discord, latency) = match state.panel.shards.get() {
         Some(manager) => {
             let runners = manager.runners.lock().await;
-            !runners.is_empty() && runners.values().all(|r| r.stage == poise::serenity_prelude::ConnectionStage::Connected)
+            let connected = !runners.is_empty() && runners.values().all(|r| r.stage == poise::serenity_prelude::ConnectionStage::Connected);
+            (connected, runners.values().filter_map(|r| r.latency).max())
         }
-        None => false,
+        None => (false, None),
     };
     let database = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
     let mut conn = state.redis.clone();
     let redis = redis::cmd("PING").query_async::<String>(&mut conn).await.is_ok();
+    Vitals { discord, database, redis, latency }
+}
+
+/// Herkese açık sayfa bu kadar süre yeniden hesaplanmaz: çok istek veritabanını ve Redis'i yormasın.
+const STATUS_FOR: Duration = Duration::from_secs(20);
+static STATUS: tokio::sync::Mutex<Option<(Instant, String)>> = tokio::sync::Mutex::const_new(None);
+
+/// `GET /durum`: herkese açık durum sayfası. Komut ve sunucu adı içermez (özel komut adları sunucuya aittir).
+pub async fn public_status(State(state): State<WebState>) -> Response {
+    let mut saved = STATUS.lock().await;
+    if let Some((_, page)) = saved.as_ref().filter(|(at, _)| at.elapsed() < STATUS_FOR) {
+        return Html(page.clone()).into_response();
+    }
+    let vitals = vitals(&state).await;
+    let week = crate::timings::Week::load(&state.redis).await.inspect_err(|e| warn!(error = %e, "Durum sayfası: süreler okunamadı")).ok();
+    let page = layout_public("Durum", &status_html(&vitals, state.panel.started_at.elapsed(), week.as_ref()));
+    *saved = Some((Instant::now(), page.clone()));
+    Html(page).into_response()
+}
+
+fn status_html(vitals: &Vitals, uptime: Duration, week: Option<&crate::timings::Week>) -> String {
+    use crate::timings::{Kind, STEP_FIRST_SOUND};
+    let badge = |ok: bool| if ok { "<span class=\"badge b-ok\">ÇALIŞIYOR</span>" } else { "<span class=\"badge b-err\">SORUN VAR</span>" };
+    let latency = vitals.latency.map_or_else(|| "—".to_owned(), |l| format!("{} ms", l.as_millis()));
+    let mut out = format!(
+        "<h1>AxBot durumu</h1><p class=\"sub\">Botun şu anki hâli ve son 7 günün hızı</p><div class=\"cards\">{}{}{}{}</div><h2>Hız</h2>",
+        card("Discord bağlantısı", badge(vitals.discord)),
+        card("Veri kaydı", badge(vitals.database && vitals.redis)),
+        card("Çalışma süresi", &human_duration(uptime)),
+        card("Discord gecikmesi", &latency),
+    );
+    let rows = [
+        ("Komut ve düğmelere ilk cevap", week.and_then(|w| w.total(Kind::FirstReply))),
+        ("/çal komutundan ilk sese", week.and_then(|w| w.rows(Kind::Play).into_iter().find(|r| r.name == STEP_FIRST_SOUND))),
+    ];
+    let rows: String = rows
+        .into_iter()
+        .filter_map(|(title, row)| {
+            let row = row?;
+            Some(format!("<tr><td>{title}</td><td>{}</td><td>{}</td><td>{}</td></tr>", row.count, upper_ms(row.p50), upper_ms(row.p95)))
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str("<div class=\"box\">Son 7 günde ölçüm yok.</div>");
+    } else {
+        let _ = write!(
+            out,
+            "<div class=\"overflow-auto\"><table><tr><th>Ne</th><th>Ölçüm</th><th>Tipik</th><th>En yavaş %5</th></tr>{rows}</table></div>\
+             <p class=\"note\">Gerçek kullanımdan ölçülür; süreler üst sınırdır (≤ 300 ms: 250 ile 300 ms arasında).</p>"
+        );
+    }
+    out
+}
+
+/// Dışarıdan "bot çalışıyor mu" yoklaması: her şey yolundaysa 200, değilse 503. Gizli bilgi içermez.
+pub async fn probe(State(state): State<WebState>) -> Response {
+    let Vitals { discord, database, redis, .. } = vitals(&state).await;
     let ok = discord && database && redis;
     let body = serde_json::json!({ "durum": if ok { "calisiyor" } else { "sorun" }, "discord": discord, "veritabani": database, "redis": redis, "calisma_suresi_sn": state.panel.started_at.elapsed().as_secs() });
     let status = if ok { axum::http::StatusCode::OK } else { axum::http::StatusCode::SERVICE_UNAVAILABLE };
@@ -404,6 +487,15 @@ pub async fn probe(State(state): State<WebState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_page_shows_problems_and_missing_data() {
+        let mut vitals = Vitals { discord: true, database: true, redis: true, latency: Some(Duration::from_millis(42)) };
+        let html = status_html(&vitals, Duration::from_secs(90 * 60), None);
+        assert!(html.contains("42 ms") && html.contains("1 sa 30 dk") && html.contains("ölçüm yok") && !html.contains("SORUN VAR"));
+        vitals.redis = false;
+        assert_eq!(status_html(&vitals, Duration::ZERO, None).matches("SORUN VAR").count(), 1);
+    }
 
     #[test]
     fn finds_only_missing_targets() {
@@ -426,10 +518,10 @@ mod tests {
     fn finds_channels_the_bot_cannot_use() {
         let text = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS | Permissions::ATTACH_FILES;
         let access: HashMap<u64, ChannelAccess> = [
-            (1, ChannelAccess { name: "mod-log".into(), kind: ChannelType::Text, perms: Permissions::empty() }),
-            (2, ChannelAccess { name: "genel".into(), kind: ChannelType::Text, perms: text }),
-            (3, ChannelAccess { name: "Biletler".into(), kind: ChannelType::Category, perms: Permissions::VIEW_CHANNEL }),
-            (4, ChannelAccess { name: "Sohbet".into(), kind: ChannelType::Voice, perms: Permissions::VIEW_CHANNEL | Permissions::CONNECT }),
+            (1, ChannelAccess { name: "mod-log".into(), hidden: true, kind: ChannelType::Text, perms: Permissions::empty() }),
+            (2, ChannelAccess { name: "genel".into(), hidden: false, kind: ChannelType::Text, perms: text }),
+            (3, ChannelAccess { name: "Biletler".into(), hidden: false, kind: ChannelType::Category, perms: Permissions::VIEW_CHANNEL }),
+            (4, ChannelAccess { name: "Sohbet".into(), hidden: false, kind: ChannelType::Voice, perms: Permissions::VIEW_CHANNEL | Permissions::CONNECT }),
         ]
         .into();
         let links = vec![
@@ -448,6 +540,9 @@ mod tests {
         assert!(found[0].text.starts_with("#mod-log kanalında botun izni eksik (Mod log kanalı, Bilet kayıt kanalı): "), "{}", found[0].text);
         assert!(found[0].text.contains("Kanalı Görüntüle") && found[0].text.contains("Mesaj Gönder"), "{}", found[0].text);
         assert!(found[1].text.starts_with("#Biletler") && found[1].text.contains("Kanalları Yönet") && !found[1].text.contains("Kanalı Görüntüle"), "{}", found[1].text);
+        // Adı gizlenen kanalda ad işe yaramaz: hangisi olduğu bağlantıyla bulunur.
+        assert_eq!(found[0].channel, Some(1));
+        assert!(found[0].fix.contains("Kanala git") && !found[1].fix.contains("Kanala git"));
         // Bağlantı yoksa sorun yok.
         assert!(access_gaps(&[], &access).is_empty());
     }

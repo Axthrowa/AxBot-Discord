@@ -32,8 +32,7 @@
     "net_growth": "Net Member Growth: {count}"
   },
   "feeds": {
-    "new_post": "**{source}** shared a new post:\n{link}",
-    "reddit_post": "New post in **{source}**: **{title}**\n{link}"
+    "new_post": "**{source}** shared a new post:\n{link}"
   },
   "panel": {
     "overview": "Overview",
@@ -44,6 +43,8 @@
     "recordings": "Voice Recordings",
     "templates": "Server Templates",
     "health": "Health Check",
+    "history": "Settings History",
+    "inbox": "Inbox",
     "plugins": "Plugins",
     "wizard": "Setup Wizard",
     "logout": "Logout",

@@ -3,7 +3,6 @@
 //! Butonlar `music:<işlem>` biçimindedir; bot yeniden başlasa da çalışır (o anki çalana uygulanır).
 //! Sadece botla aynı ses kanalındaki üyeler kullanabilir. "Ses" ve "Ekle" butonları form açar.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use poise::serenity_prelude::{
@@ -234,10 +233,10 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
 
     match action {
         "pause" => {
-            if matches!(current.get_info().await?.playing, PlayMode::Pause) { queue.resume()? } else { queue.pause()? }
+            if matches!(super::track_state(&current).await?.playing, PlayMode::Pause) { queue.resume()? } else { queue.pause()? }
         }
         "loop" => {
-            if current.get_info().await?.loops != LoopState::default() { current.disable_loop()? } else { current.enable_loop()? }
+            if super::track_state(&current).await?.loops != LoopState::default() { current.disable_loop()? } else { current.enable_loop()? }
         }
         "back" | "forward" | "seekto" | "restart" => {
             let total = music.track_info(current.uuid()).and_then(|i| i.duration);
@@ -253,7 +252,7 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
                 };
                 Duration::from_secs(secs)
             } else {
-                let played = current.get_info().await?.position;
+                let played = super::track_state(&current).await?.position;
                 let position = music.track_info(current.uuid()).map_or(played, |info| music.track_position(guild_id, played, &info));
                 shifted(position, total, action == "forward")
             };
@@ -350,25 +349,14 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
             Ok(())
         }
         "addsong" => {
-            let query = value.trim().to_owned();
-            if super::is_playlist_url(&query) || super::extra::spotify_link(&query).is_some() {
-                return modal_reply(ctx, modal, "📜 Çalma listesi ve Spotify bağlantıları için `/çal` komutunu kullan.").await;
-            }
             modal.defer_ephemeral(ctx).await?;
             let Some(voice) = voice_channel_of(ctx, guild_id, modal.user.id) else {
                 modal.edit_response(ctx, EditInteractionResponse::new().content("🔇 Önce ses kanalına katıl.")).await?;
                 return Ok(());
             };
-            let text = match music.resolve_with_cache(&query, modal.user.id, guild_id).await {
+            let text = match music.add_song(&ctx.http, guild_id, voice, Some(modal.channel_id), modal.user.id, value.trim()).await {
                 Err(message) => message,
-                Ok((input, info)) => {
-                    let title = info.title.clone();
-                    match music.enqueue(Arc::clone(&ctx.http), guild_id, voice, modal.channel_id, input, info).await {
-                        Ok(e) if e.position == 0 => format!("🎶 Çalıyor: **{title}**"),
-                        Ok(e) => format!("➕ Sıraya eklendi (#{}): **{title}**", e.position),
-                        Err(_) => "❌ Şarkı eklenemedi.".to_owned(),
-                    }
-                }
+                Ok(added) => added.to_string(),
             };
             modal.edit_response(ctx, EditInteractionResponse::new().content(text)).await?;
             music.refresh_card_now(&ctx.http, guild_id).await;
@@ -404,7 +392,7 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
                     return Ok(());
                 };
                 let info = music.track_info(current.uuid());
-                let cur = current.get_info().await.ok().map(|s| info.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
+                let cur = super::track_state(&current).await.ok().map(|s| info.as_ref().map_or(s.position, |i| music.track_position(guild_id, s.position, i)));
                 let tot = info.and_then(|i| i.duration);
                 (cur, tot)
             };

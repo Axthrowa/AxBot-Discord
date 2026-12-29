@@ -244,13 +244,6 @@ async fn set_dm_off(db: &PgPool, guild_id: GuildId, user: UserId) {
     }
 }
 
-/// Redis'te ilk kez mi? (`SET NX`)
-async fn first_time(news: &NewsContext, key: String, ttl_secs: u64) -> bool {
-    let mut conn = news.redis.clone();
-    let set: Option<String> = redis::cmd("SET").arg(key).arg(1).arg("NX").arg("EX").arg(ttl_secs).query_async(&mut conn).await.unwrap_or(None);
-    set.is_some()
-}
-
 #[derive(Serialize, Deserialize)]
 struct Queued {
     category: String,
@@ -278,7 +271,7 @@ pub async fn dispatch(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
     }
     for (user, mode) in subs {
         // Aynı haber birden çok sunucudan gelse de bir kez.
-        if !first_time(news, format!("haber:dm:{user}:{link_hash:x}"), 3 * 86_400).await {
+        if !crate::cache::first_time(&news.redis, &format!("haber:dm:{user}:{link_hash:x}"), 3 * 86_400).await {
             continue;
         }
         match mode {
@@ -294,8 +287,11 @@ pub async fn dispatch(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
                 }
                 let embed = news::news_embed(category, source, item, &rendered, news::Style::Full);
                 if let Err(e) = user.direct_message(&news.ctx.http, CreateMessage::new().embed(embed)).await {
-                    debug!(user = %user, error = %e, "Kişisel haber özelden gönderilemedi; tercihi kapatılıyor");
-                    set_dm_off(&news.db, guild_id, user).await;
+                    debug!(user = %user, error = %e, "Kişisel haber özelden gönderilemedi");
+                    // Tercih yalnız üye özel mesajları kapattıysa kapanır; ağ hatasında durur.
+                    if crate::net::dm_closed(&e) {
+                        set_dm_off(&news.db, guild_id, user).await;
+                    }
                 }
             }
             DmMode::Daily => {
@@ -316,7 +312,8 @@ pub async fn dispatch(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
 
 /// Sunucunun özet saatinde, günlük özet isteyenlere özelden liste gönderir. `today`: Türkiye tarihi.
 pub async fn daily_digests(news: &NewsContext, guild_id: GuildId, today: &str) {
-    if !first_time(news, format!("haber:dmgunluk:{guild_id}:{today}"), 2 * 86_400).await {
+    let mark = format!("haber:dmgunluk:{guild_id}:{today}");
+    if !crate::cache::first_time(&news.redis, &mark, 2 * 86_400).await {
         return;
     }
     let rows: Vec<i64> = match async {
@@ -327,6 +324,7 @@ pub async fn daily_digests(news: &NewsContext, guild_id: GuildId, today: &str) {
         Ok(rows) => rows,
         Err(e) => {
             debug!(guild = %guild_id, error = ?e, "Günlük kişisel haber listesi okunamadı");
+            crate::cache::forget(&news.redis, &mark).await;
             return;
         }
     };
@@ -356,8 +354,13 @@ pub async fn daily_digests(news: &NewsContext, guild_id: GuildId, today: &str) {
             .colour(serenity::Colour::from_rgb(59, 130, 246))
             .footer(CreateEmbedFooter::new(format!("{guild_name} · tercihlerini haber kanalındaki ⚙️ Tercihlerim butonundan değiştir")));
         if let Err(e) = user.direct_message(&news.ctx.http, CreateMessage::new().embed(embed)).await {
-            debug!(user = %user, error = %e, "Günlük kişisel haber özeti gönderilemedi; tercihi kapatılıyor");
-            set_dm_off(&news.db, guild_id, user).await;
+            debug!(user = %user, error = %e, "Günlük kişisel haber özeti gönderilemedi");
+            if crate::net::dm_closed(&e) {
+                set_dm_off(&news.db, guild_id, user).await;
+            } else if !crate::net::refused(&e) {
+                // Haberler kaybolmaz, yarınki özete eklenir.
+                news::put_back(&news.redis, &key, &raw).await;
+            }
         }
     }
 }

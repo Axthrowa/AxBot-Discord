@@ -19,7 +19,6 @@ pub mod search;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use poise::serenity_prelude::{
     self as serenity, ChannelId, CreateAllowedMentions, CreateMessage, EditMessage, GuildId, Message,
     MessageFlags, MessageId,
@@ -32,6 +31,7 @@ use tracing::{debug, warn};
 use self::provider::{ChatMessage, Role};
 use crate::config::{AiConfig, AiProvider};
 use crate::data::Data;
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 
 const HISTORY_LEN: isize = 20;
@@ -49,7 +49,7 @@ pub struct Ai {
     config: Option<AiConfig>,
     client: reqwest::Client,
     limiter: Semaphore,
-    channels: DashMap<GuildId, Arc<HashSet<ChannelId>>>,
+    channels: GuildCache<Arc<HashSet<ChannelId>>>,
 }
 
 impl Ai {
@@ -58,7 +58,7 @@ impl Ai {
             config,
             client,
             limiter: Semaphore::new(MAX_CONCURRENT_REQUESTS),
-            channels: DashMap::new(),
+            channels: GuildCache::default(),
         }
     }
 
@@ -75,21 +75,19 @@ impl Ai {
     }
 
     pub async fn channels(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<HashSet<ChannelId>>> {
-        if let Some(entry) = self.channels.get(&guild_id) {
-            return Ok(Arc::clone(entry.value()));
-        }
-        let ids: Vec<i64> = sqlx::query_scalar("SELECT channel_id FROM ai_channels WHERE guild_id = $1")
-            .bind(snowflake(guild_id.get())?)
-            .fetch_all(db)
-            .await?;
-        let set: HashSet<ChannelId> = ids
-            .into_iter()
-            .filter_map(|id| u64::try_from(id).ok().filter(|id| *id != 0))
-            .map(ChannelId::new)
-            .collect();
-        let set = Arc::new(set);
-        self.channels.insert(guild_id, Arc::clone(&set));
-        Ok(set)
+        let load = async {
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT channel_id FROM ai_channels WHERE guild_id = $1")
+                .bind(snowflake(guild_id.get())?)
+                .fetch_all(db)
+                .await?;
+            let set: HashSet<ChannelId> = ids
+                .into_iter()
+                .filter_map(|id| u64::try_from(id).ok().filter(|id| *id != 0))
+                .map(ChannelId::new)
+                .collect();
+            Ok(Arc::new(set))
+        };
+        self.channels.get_or_load(guild_id, load).await
     }
 
     /// Eklendiyse `true`, zaten varsa `false`.
@@ -101,7 +99,7 @@ impl Ai {
         .bind(snowflake(channel.get())?)
         .execute(db)
         .await?;
-        self.channels.remove(&guild_id);
+        self.channels.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 
@@ -112,7 +110,7 @@ impl Ai {
             .bind(snowflake(channel.get())?)
             .execute(db)
             .await?;
-        self.channels.remove(&guild_id);
+        self.channels.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 }

@@ -471,7 +471,7 @@ impl RulePatterns {
         Ok(Self {
             custom_emoji: Regex::new(r"<a?:\w{2,32}:\d{15,21}>")?,
             mention: Regex::new(r"<@[!&]?\d{15,21}>|@everyone|@here")?,
-            link_host: Regex::new(r"(?i)\b(?:https?://|www\.)([^\s/?#<>]+)")?,
+            link_host: Regex::new(r"(?i)\b(?:https?://|www\.)([^\s/?#<>\\]+)")?,
             image_link: Regex::new(r"(?i)https?://\S+\.(?:png|jpe?g|gif|webp)(?:\?\S*)?(?:\s|$)|https?://(?:tenor\.com|giphy\.com|media\.giphy\.com|i\.imgur\.com)/\S+")?,
             video_link: Regex::new(
                 r"(?i)https?://\S+\.(?:mp4|mov|webm|mkv)(?:\?\S*)?(?:\s|$)|https?://(?:www\.)?(?:youtube\.com/(?:watch|shorts)|youtu\.be/|clips\.twitch\.tv/|(?:www\.)?twitch\.tv/\S+/clip/|medal\.tv/|streamable\.com/)\S*",
@@ -490,11 +490,14 @@ impl RulePatterns {
         self.mention.find_iter(content).count()
     }
 
-    /// Metindeki bağlantıların alan adları (küçük harf; port, `www.` ve sondaki nokta atılmış).
+    /// Metindeki bağlantıların alan adları (küçük harf; port, `www.` ve sondaki nokta atılmış). Baştaki `youtube.com@` gibi
+    /// kullanıcı adı ve bağlantıya yapışan `)`, `||`, `**` işaretleri ad sayılmaz: tarayıcı da öyle açar.
     pub fn hosts<'a>(&'a self, content: &'a str) -> impl Iterator<Item = String> + 'a {
         self.link_host.captures_iter(content).map(|capture| {
             let host = capture.get(1).map_or("", |m| m.as_str()).to_lowercase();
-            host.split(':').next().unwrap_or_default().trim_start_matches("www.").trim_end_matches('.').to_owned()
+            let host = host.rsplit('@').next().unwrap_or_default();
+            let end = host.find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))).unwrap_or(host.len());
+            host[..end].trim_start_matches("www.").trim_end_matches('.').to_owned()
         })
     }
 
@@ -669,6 +672,9 @@ mod tests {
         assert!(!patterns.has_blocked_link("bağlantı yok", &allowed));
         let hosts: Vec<String> = patterns.hosts("https://WWW.Free-Nitro.gift:443/x ve www.a.b.scam.com.").collect();
         assert_eq!(hosts, vec!["free-nitro.gift".to_owned(), "a.b.scam.com".to_owned()]);
+        let hidden = "[ödül](https://kotu.site) ||https://kotu.site|| **https://kotu.site** https://youtube.com:x@kotu.site https://kotu.site\\@youtube.com";
+        assert!(patterns.hosts(hidden).all(|h| h == "kotu.site"), "{:?}", patterns.hosts(hidden).collect::<Vec<_>>());
+        assert_eq!(patterns.hosts(hidden).count(), 5);
         Ok(())
     }
 

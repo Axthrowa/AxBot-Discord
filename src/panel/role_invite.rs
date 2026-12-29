@@ -44,7 +44,7 @@ pub async fn create(State(state): State<WebState>, headers: HeaderMap, Path(guil
     };
     let result = if form.iter().any(|(k, v)| k == "csrf" && *v == session.csrf) {
         match Options::load(&state, guild_id) {
-            Some(options) => make(&state, &Input { form: &form, options: &options }, &session).await,
+            Some(options) => make(&state, &Input::new(&form, &options), &session).await,
             None => return forbidden(),
         }
     } else {
@@ -99,7 +99,7 @@ async fn render(state: &WebState, session: &Session, guild_id: GuildId, result: 
     let body = format!(
         "<div class=\"mhead\"><div class=\"mtitle\"><h1>Rol veren davet</h1>\
          <p class=\"sub\">Yetkili alımı ya da partner girişi için: bu davetle girene seçilen roller verilir.</p></div></div>{flash}\
-         <form method=\"post\" action=\"/panel/sunucu/{guild_id}/davet-olustur\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{fields}\
+         <form method=\"post\" data-yerinde=\"tek\" action=\"/panel/sunucu/{guild_id}/davet-olustur\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{fields}\
          <div class=\"savebar\"><button>Davet oluştur</button><a class=\"btn ghost\" href=\"/panel/sunucu/{guild_id}/eklenti/davetler\">Geri</a></div></form>",
         csrf = escape(&session.csrf),
     );

@@ -173,6 +173,8 @@ input:not([type=checkbox], [type=radio], [type=range]), select, textarea {
 input[type=color] { width: 56px; height: 36px; padding: 3px; cursor: pointer; }
 input[type=text].wide { max-width: 560px; }
 .preview { display: block; width: 100%; max-width: 560px; border-radius: var(--r-md); border: 1px solid var(--line); margin-top: 6px; min-height: 56px; background: var(--field); }
+/* Kart alanları değişirken resim görünür kalsın. */
+.preview[data-canli] { position: sticky; top: 64px; z-index: 5; margin: 6px 0 14px; }
 input[type=text] { width: 100%; max-width: 260px; }
 .sect td .note { margin: 2px 0 0; } .sect td select { max-width: 240px; }
 .field { display: block; margin-bottom: 12px; } .field:last-child { margin-bottom: 0; }
@@ -192,6 +194,8 @@ textarea { max-width: 100%; resize: vertical; } input[type=number] { max-width: 
 [type=checkbox]:not([role=switch]) { border-radius: 5px; }
 [role=switch]:checked { --pico-switch-color: #fff; }
 .check + .field, .check + .sect { margin-top: 12px; }
+.fielderr, .field small.fielderr { display: block; margin: 4px 0 8px; color: var(--err); font-size: 0.8rem; font-weight: 600; }
+[aria-errormessage] { border-color: var(--err) !important; }
 .checks {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 3px 12px;
   max-height: 240px; overflow-y: auto; background: var(--field); border: 1px solid var(--line);
@@ -327,6 +331,8 @@ details.sgrp { margin: 0 0 6px; border: 0; padding: 0; }
 .li.on { background: var(--tint-2); color: var(--text-strong); font-weight: 600; }
 .dot { width: 7px; height: 7px; border-radius: 50%; margin-left: auto; flex: none; background: var(--ok); }
 .dot.off { background: var(--muted); }
+.linum { margin-left: auto; flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; background: #da373c; color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+.linum:empty { display: none; }
 .content { min-width: 0; display: flex; flex-direction: column; }
 .rfill { flex: 1; }
 .top {
@@ -388,8 +394,11 @@ kbd { margin-left: auto; font: 11px var(--mono); border: 1px solid var(--line); 
 
 /* ---- Kaydedilmemiş değişiklik ---- */
 .savebar.on { border-color: var(--accent-line); box-shadow: var(--shadow); }
+.savebar button, .savebar .btn { flex: none; white-space: nowrap; }
 .sbinfo { margin-left: auto; color: var(--muted); font-size: var(--fs-xs); }
+@media (max-width: 640px) { .savebar { flex-wrap: wrap; } .sbinfo { margin-left: 0; } .sbinfo:empty { display: none; } }
 .savebar.on .sbinfo { color: var(--warn); font-weight: 600; }
+.savebar .sbinfo.ok { color: var(--ok); font-weight: 600; } .savebar .sbinfo.err { color: var(--err); font-weight: 600; }
 .top .dirty { color: var(--warn); font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; }
 @media (max-width: 760px) { .top .dirty { display: none; } }
 
@@ -455,6 +464,7 @@ button.sw:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
 .dmention { background: rgba(88, 101, 242, .3); color: #c9cdfb; border-radius: 3px; padding: 0 2px; }
 /* AxDiscord çizicisinin markdown / embed / bileşen parçaları. */
 .dview { display: grid; gap: 6px; }
+.dview :is(ol, ul, li, code) { color: inherit; }
 .ddm { font-size: 0.75rem; color: var(--muted); }
 .ddmi { font-style: normal; }
 .dp + .dp, .dlist, .dquote, .dpre { margin-top: 2px; }
@@ -463,7 +473,7 @@ button.sw:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
 .dsub { font-size: 0.75em; color: #949ba4; }
 .dquote { border-left: 4px solid #4e5058; padding-left: 10px; }
 .dlist { margin: 2px 0; padding-left: 20px; }
-.dlist li { margin: 0; list-style: inherit; }
+.dlist li { display: list-item; margin: 0; padding: 0; list-style: inherit; }
 .dpre { background: #2b2d31; border: 1px solid #1e1f22; border-radius: 4px; padding: 6px 8px; margin: 4px 0 0; font-size: 0.8em; color: #dbdee1; white-space: pre-wrap; }
 .dlink { color: #00a8fc; text-decoration: none; }
 .dlink:hover { text-decoration: underline; }
@@ -573,3 +583,30 @@ ol.wz li.ok{opacity:1}
 .acard{display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line,#2a2d31);border-radius:12px;background:var(--card,rgba(255,255,255,.02))}
 .acard small{display:block;opacity:.75}
 .acard img,.abadge{flex:none}
+tr.over td { color: var(--err); }
+/* Sunucu sayfası canlı akış: en yeni üstte, en çok 30 satır (shell.js). */
+.feed { list-style: none; padding: 0; margin: 0 0 1rem; max-height: 14rem; overflow: auto; }
+.feed li { padding: .25rem 0; border-bottom: 1px solid var(--line); font-size: .9em; }
+.feed time { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Canlı müzik kumandası */
+.calar { margin-bottom: 1.2rem; }
+.calar-ad { overflow-wrap: anywhere; }
+.calar > .note { display: block; }
+.calar-dugme { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .6rem 0; }
+.calar-ses { flex: 1 1 11rem; flex-wrap: nowrap; margin: 0; }
+.calar-dugme button, .calar-sira button { width: auto; min-width: 2.5rem; margin: 0; padding: .4rem .6rem; flex: none; }
+.calar-dugme button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.calar-dugme input { flex: 1; min-width: 0; max-width: none; margin: 0; }
+.calar-sure { flex: none; font-variant-numeric: tabular-nums; }
+.calar-sira { list-style: none; padding: 0; margin: 0; max-height: 26rem; overflow: auto; }
+.calar-sira li { display: flex; align-items: center; gap: .5rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
+.calar-sira .calar-ad { flex: 1; min-width: 0; }
+.calar-hata { color: var(--err); margin: 0; } .calar-hata.ok { color: var(--ok); }
+
+/* ---- Yetkili gelen kutusu ---- */
+.gelen { margin-bottom: 12px; } .gelen h3 { margin: 0 0 2px; overflow-wrap: anywhere; } .gelen .note { margin: 0 0 8px; overflow-wrap: anywhere; }
+.gelen-soru { display: block; font-size: 0.84rem; margin-top: 8px; }
+.gelen-metin { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; margin: 2px 0 0; }
+.gelen-dugme { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; } .gelen-hepsi { margin: 0 0 12px; }
+.gelen-dugme input { flex: 1 1 16rem; min-width: 0; max-width: 32rem; margin: 0; } .gelen-dugme button { width: auto; margin: 0; flex: none; }

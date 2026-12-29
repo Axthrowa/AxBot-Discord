@@ -2,7 +2,7 @@
 //!
 //! Maaş ve servet rolleri faiz döngüsüyle (saatte bir) çalışır; maaş Redis `SET NX` ile haftada bir kez verilir.
 
-use chrono::{Datelike, Timelike, Utc};
+use chrono::{Datelike, Timelike};
 use poise::serenity_prelude::{self as serenity, GuildId, RoleId, UserId};
 use sqlx::PgPool;
 use tracing::{info, warn};
@@ -40,7 +40,7 @@ pub struct RoleAmount {
 
 /// Türkiye saatiyle (hafta günü 1-7, saat).
 fn local_now() -> (u8, u8) {
-    let now = Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     (u8::try_from(now.weekday().number_from_monday()).unwrap_or(1), u8::try_from(now.hour()).unwrap_or(0))
 }
 
@@ -142,20 +142,8 @@ pub async fn hourly(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::Co
 }
 
 async fn pay_salaries(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id: GuildId, settings: &EconomySettings) -> anyhow::Result<()> {
-    let now = Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     let week = now.iso_week();
-    let mut conn = redis.clone();
-    let first: Option<String> = redis::cmd("SET")
-        .arg(format!("eko:maas:{guild_id}:{}-{}", week.year(), week.week()))
-        .arg(1)
-        .arg("EX")
-        .arg(10 * 86_400)
-        .arg("NX")
-        .query_async(&mut conn)
-        .await?;
-    if first.is_none() {
-        return Ok(());
-    }
     // Üye birden çok maaşlı role sahipse hepsi toplanır.
     let pay: Vec<(UserId, i64)> = match ctx.cache.guild(guild_id) {
         Some(g) => g
@@ -167,8 +155,22 @@ async fn pay_salaries(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::
             .collect(),
         None => return Ok(()),
     };
-    for (user, amount) in &pay {
-        super::add(db, guild_id, *user, *amount).await?;
+    let mark = format!("eko:maas:{guild_id}:{}-{}", week.year(), week.week());
+    if !crate::cache::first_time(redis, &mark, 10 * 86_400).await {
+        return Ok(());
+    }
+    // Ya hepsi ödenir ya hiçbiri: yarıda kalırsa sonraki saatte baştan denenir, kimse iki kez almaz.
+    let paid = async {
+        let mut tx = db.begin().await?;
+        for (user, amount) in &pay {
+            super::add(&mut *tx, guild_id, *user, *amount).await?;
+        }
+        tx.commit().await?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = paid.await {
+        crate::cache::forget(redis, &mark).await;
+        return Err(e);
     }
     info!(guild = %guild_id, members = pay.len(), "Haftalık maaş verildi");
     Ok(())
@@ -199,13 +201,18 @@ async fn sync_wealth_roles(ctx: &serenity::Context, db: &PgPool, guild_id: Guild
             .collect(),
         None => return Ok(()),
     };
+    let safe = crate::reaction_roles::safe_roles(ctx, guild_id, managed.iter().map(|r| RoleId::new((*r).max(1))).collect());
+    let mut failed = None;
     for (user, add, remove) in changes {
-        for role in add {
-            let _ = ctx.http.add_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await;
+        for role in add.into_iter().map(|r| RoleId::new(r.max(1))).filter(|r| safe.contains(r)) {
+            failed = ctx.http.add_member_role(guild_id, user, role, Some("Servet rolü")).await.err().or(failed);
         }
         for role in remove {
-            let _ = ctx.http.remove_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await;
+            failed = ctx.http.remove_member_role(guild_id, user, RoleId::new(role.max(1)), Some("Servet rolü")).await.err().or(failed);
         }
+    }
+    if let Some(e) = failed {
+        warn!(guild = %guild_id, error = %e, "Bazı servet rolleri güncellenemedi; sonraki turda yeniden denenecek");
     }
     Ok(())
 }
@@ -272,7 +279,7 @@ pub async fn grind(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id:
         Grind::Beg => (pick(BEGS), i64::try_from(rand_util::below(61))?),
     };
     let change = if change > 0 { change + boost_extra(settings, change).0 } else { change };
-    let wallet = super::add(db, guild_id, user, change).await?;
+    let wallet = crate::cache::or_forget(redis, &key, super::add(db, guild_id, user, change).await).await?;
     Ok(GrindResult::Done(text, change, wallet))
 }
 

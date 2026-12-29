@@ -201,9 +201,13 @@ pub const CATEGORIES: &[Category] = &[
 /// Başlığında bunlar geçen haberler gönderilmez (genel sohbet kanalına uygun olmayan içerik).
 const BLOCKED_WORDS: &[&str] = &["çıplak", "porno", "seks", "+18", "18+", "erotik", "nude", "nsfw", "porn", "sex tape", "onlyfans", "nackt", "desnud"];
 
+/// Engelli kelimeyi içeren ama sakıncasız sözler: "Seksenler dizisi", "çıplak gözle görülecek tutulma".
+const HARMLESS: &[(&str, &str)] = &[("seks", "seksen"), ("çıplak", "çıplak göz")];
+
 /// Haber sohbet kanalına uygun mu? (başlıkta yetişkin içerik kelimesi yoksa)
 pub fn is_suitable(item: &NewsItem) -> bool {
-    !BLOCKED_WORDS.iter().any(|w| contains_word(&item.title, w))
+    let harmless = |word: &str| HARMLESS.iter().any(|(blocked, phrase)| *blocked == word && contains_word(&item.title, phrase));
+    !BLOCKED_WORDS.iter().any(|w| contains_word(&item.title, w) && !harmless(w))
 }
 
 /// Büyük/küçük harf ve Türkçe I/İ farkı gözetmeden karşılaştırma için.
@@ -435,7 +439,7 @@ fn unwrap_cdata(raw: &str) -> String {
 }
 
 /// HTML kaçışları (çift kaçışlı `&amp;lt;` ve sayısal `&#34;` / `&#x27;` dahil).
-fn decode(text: &str) -> String {
+pub fn decode(text: &str) -> String {
     let mut out = text.to_owned();
     for _ in 0..2 {
         out = decode_numeric(&out);
@@ -513,7 +517,11 @@ fn excerpt(text: &str, title: &str) -> String {
     if let Some(rest) = text.strip_prefix(title) {
         text = rest.trim_start_matches([' ', '-', '–', ':']).to_owned();
     }
-    for marker in ["The post ", "appeared first on", "Devamını oku", "Read More", "[…]", "[...]"] {
+    // Yalnızca "The post" ile başlayan ek: "The post office…" diye başlayan haber metni kesilmez.
+    if let Some(i) = text.find("appeared first on") {
+        text.truncate(text[..i].rfind("The post ").unwrap_or(i));
+    }
+    for marker in [ "Devamını oku", "Read More", "[…]", "[...]"] {
         if let Some(i) = text.find(marker) {
             text.truncate(i);
         }
@@ -688,9 +696,8 @@ async fn poll(news: &NewsContext) {
             };
             for item in fresh {
                 remember_for_week(news, category.key, source.name, &item).await;
-                let duplicate = is_duplicate(news, &item).await;
                 for (guild_id, settings) in &targets {
-                    if duplicate && settings.dedupe || !settings.allows(&item) {
+                    if !settings.allows(&item) || settings.dedupe && is_duplicate(&news.redis, *guild_id, &item.title).await {
                         continue;
                     }
                     deliver(news, *guild_id, settings, category, source.name, &item).await;
@@ -706,8 +713,7 @@ async fn poll(news: &NewsContext) {
             let first: Option<String> = redis::cmd("SET")
                 .arg(format!("haber:ilk:{guild_id}:{}", category.key))
                 .arg(1)
-                .arg("EX")
-                .arg(30 * 86_400)
+                // Süresiz: süresi dolsaydı örnek haber ayda bir yeniden gönderilirdi.
                 .arg("NX")
                 .query_async(&mut conn)
                 .await
@@ -747,14 +753,20 @@ async fn fresh_items(news: &NewsContext, source: &Source, items: &[NewsItem]) ->
         .filter(|i| is_suitable(i))
         .cloned()
         .collect();
+    let known = seen.len();
     for item in items.iter().rev() {
         if !seen.contains(&item.id) {
             seen.push(item.id.clone());
         }
     }
-    let overflow = seen.len().saturating_sub(MAX_SEEN);
-    seen.drain(..overflow);
-    redis::cmd("SET").arg(&key).arg(serde_json::to_string(&seen)?).arg("EX").arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    // Liste 30 KB'ı bulur ve Redis her yazmayı diske ekler: yeni haber yoksa yalnız ömrü uzatılır.
+    if seen.len() == known && !first_read {
+        redis::cmd("EXPIRE").arg(&key).arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    } else {
+        let overflow = seen.len().saturating_sub(MAX_SEEN);
+        seen.drain(..overflow);
+        redis::cmd("SET").arg(&key).arg(serde_json::to_string(&seen)?).arg("EX").arg(30 * 86_400).query_async::<()>(&mut conn).await?;
+    }
     if first_read {
         return Ok(Vec::new());
     }
@@ -783,19 +795,22 @@ pub fn similarity(a: &str, b: &str) -> f32 {
     common / (a.len() + b.len()) as f32 * 2.0
 }
 
-/// Aynı olay son 2 günde başka bir siteden (ya da başka kategoriden) geldi mi? (başlık benzerliği)
-async fn is_duplicate(news: &NewsContext, item: &NewsItem) -> bool {
-    let key = "haber:son";
-    let mut conn = news.redis.clone();
-    let recent: Vec<String> = redis::cmd("LRANGE").arg(key).arg(0).arg(199).query_async(&mut conn).await.unwrap_or_default();
-    let duplicate = recent.iter().any(|t| similarity(t, &item.title) >= DUPLICATE_SIMILARITY);
+/// Bu sunucuya son 2 günde aynı olay başka bir siteden (ya da başka kategoriden) geldi mi? (başlık benzerliği)
+/// Sunucu başına tutulur: haberi kategorisi, dili ya da kelime süzgeci yüzünden hiç görmemiş sunucu ikincisini kaçırmaz.
+async fn is_duplicate(redis: &ConnectionManager, guild_id: GuildId, title: &str) -> bool {
+    let key = format!("haber:son:{guild_id}");
+    let mut conn = redis.clone();
+    let recent: Vec<String> = redis::cmd("LRANGE").arg(&key).arg(0).arg(199).query_async(&mut conn).await.unwrap_or_default();
+    if recent.iter().any(|t| similarity(t, title) >= DUPLICATE_SIMILARITY) {
+        return true;
+    }
     let _: redis::RedisResult<()> = redis::pipe()
-        .cmd("LPUSH").arg(key).arg(&item.title).ignore()
-        .cmd("LTRIM").arg(key).arg(0).arg(199).ignore()
-        .cmd("EXPIRE").arg(key).arg(2 * 86_400).ignore()
+        .cmd("LPUSH").arg(&key).arg(title).ignore()
+        .cmd("LTRIM").arg(&key).arg(0).arg(199).ignore()
+        .cmd("EXPIRE").arg(&key).arg(2 * 86_400).ignore()
         .query_async(&mut conn)
         .await;
-    duplicate
+    false
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1299,7 +1314,7 @@ async fn retry_untranslated(news: &NewsContext, guild_id: GuildId, settings: &Ne
 /// Türkiye saatiyle (gün 0 = Pazartesi, saat, tarih, "yıl-hafta").
 fn turkey_now() -> (u8, u8, String, String) {
     use chrono::{Datelike, Timelike};
-    let now = chrono::Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     let week = now.iso_week();
     (
         now.weekday().num_days_from_monday() as u8,
@@ -1309,16 +1324,18 @@ fn turkey_now() -> (u8, u8, String, String) {
     )
 }
 
-/// Bir kez çalışması gereken işler için Redis kilidi (`true`: ilk kez).
-async fn once(news: &NewsContext, key: String, ttl_secs: u64) -> bool {
-    let mut conn = news.redis.clone();
-    let first: Option<String> = redis::cmd("SET").arg(key).arg(1).arg("EX").arg(ttl_secs).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-    first.is_some()
+/// Gönderilemeyen özet satırlarını bekleyenler listesine geri koyar.
+pub async fn put_back(redis: &redis::aio::ConnectionManager, key: &str, raw: &[String]) {
+    let kept: redis::RedisResult<()> = redis::pipe().cmd("RPUSH").arg(key).arg(raw).ignore().cmd("EXPIRE").arg(key).arg(3 * 86_400).ignore().query_async(&mut redis.clone()).await;
+    if let Err(e) = kept {
+        warn!(key, error = %e, "Gönderilemeyen haberler saklanamadı");
+    }
 }
 
 async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSettings) {
     let (_, hour, date, _) = turkey_now();
-    if hour != settings.digest_hour || !once(news, format!("haber:gunluk:{guild_id}:{date}"), 2 * 86_400).await {
+    let mark = format!("haber:gunluk:{guild_id}:{date}");
+    if hour != settings.digest_hour || !crate::cache::first_time(&news.redis, &mark, 2 * 86_400).await {
         return;
     }
     let key = format!("haber:bekleyen:{guild_id}");
@@ -1327,10 +1344,12 @@ async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
         Ok(result) => result,
         Err(e) => {
             debug!(error = %e, "Bekleyen haberler okunamadı");
+            crate::cache::forget(&news.redis, &mark).await;
             return;
         }
     };
     let pending: Vec<Pending> = raw.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+    let mut unsent = Vec::new();
     for category in CATEGORIES {
         let lines: Vec<String> = pending
             .iter()
@@ -1355,20 +1374,35 @@ async fn daily_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSett
         }
         if let Err(e) = channel.send_message(&news.ctx.http, message).await {
             warn!(guild = %guild_id, error = %e, "Günlük haber özeti gönderilemedi");
+            if !crate::net::refused(&e) {
+                unsent.extend(pending.iter().filter(|p| p.category == category.key).filter_map(|p| serde_json::to_string(p).ok()));
+            }
         }
+    }
+    // Ağ hatasıyla gitmeyen kategoriler sonraki turda (10 dk) yeniden denenir.
+    if !unsent.is_empty() {
+        put_back(&news.redis, &key, &unsent).await;
+        crate::cache::forget(&news.redis, &mark).await;
     }
 }
 
 async fn weekly_if_due(news: &NewsContext, guild_id: GuildId, settings: &NewsSettings) {
     let (day, hour, _, week) = turkey_now();
-    if day != settings.weekly_day || hour != settings.weekly_hour || !once(news, format!("haber:haftalik:{guild_id}:{week}"), 8 * 86_400).await {
+    if day != settings.weekly_day || hour != settings.weekly_hour {
         return;
     }
     for category in CATEGORIES {
         let Some(channel) = settings.channel_for(category.key) else { continue };
+        let mark = format!("haber:haftalik:{guild_id}:{week}:{}", category.key);
+        if !crate::cache::first_time(&news.redis, &mark, 8 * 86_400).await {
+            continue;
+        }
         let Some(embed) = weekly_embed(news, category, settings).await else { continue };
         if let Err(e) = channel.send_message(&news.ctx.http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await {
             warn!(guild = %guild_id, error = %e, "Haftalık haber özeti gönderilemedi");
+            if !crate::net::refused(&e) {
+                crate::cache::forget(&news.redis, &mark).await;
+            }
         } else {
             info!(guild = %guild_id, category = category.key, "Haftalık haber özeti gönderildi");
         }
@@ -1517,6 +1551,32 @@ mod tests {
     fn unsuitable_titles_are_skipped() {
         assert!(!is_suitable(&item("Bu Sefer de 4K ÇIPLAK Videosu Sızdı", "tr")));
         assert!(is_suitable(&item("Yeni ekran kartı tanıtıldı", "tr")));
+        assert!(is_suitable(&item("Seksenler dizisi geri dönüyor", "tr")));
+        assert!(is_suitable(&item("Kuyruklu yıldız çıplak gözle görülebilecek", "tr")));
+        assert!(!is_suitable(&item("Ünlü oyuncunun seks kaseti", "tr")));
+    }
+
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerektirir (docker compose up)"]
+    async fn live_news_repeats_are_per_guild() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (first, second) = (GuildId::new(1), GuildId::new(2));
+        let title = "Apple yeni iPhone 18 modelini tanıttı";
+        assert!(!is_duplicate(&redis, first, title).await);
+        assert!(is_duplicate(&redis, first, "Apple, iPhone 18 modelini resmen tanıttı").await);
+        // İlkini hiç görmeyen sunucu ikincisini alır.
+        assert!(!is_duplicate(&redis, second, title).await);
+        for guild in [first, second] {
+            crate::cache::forget(&redis, &format!("haber:son:{guild}")).await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_wordpress_ending_is_dropped() {
+        assert_eq!(excerpt("The post office is closing 40 branches.", "Başlık"), "The post office is closing 40 branches.");
+        assert_eq!(excerpt("Kısa özet. The post Başlık appeared first on Site.", "Başlık"), "Kısa özet.");
     }
 
     #[test]

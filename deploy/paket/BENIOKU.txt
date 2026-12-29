@@ -2,7 +2,7 @@ AxBot — sunucuya kurulum
 ========================
 
 Gerekenler: Linux sunucu (Ubuntu / Debian önerilir), root veya sudo yetkisi,
-~1 GB boş RAM, ~4 GB boş disk. Dışarıya port açmaya gerek yok (bot Discord'a kendisi bağlanır).
+~2 GB boş RAM, ~4 GB boş disk. Dışarıya port açmaya gerek yok (bot Discord'a kendisi bağlanır).
 
 KURULUM
 1. AxBot-sunucu.tar.gz dosyasını sunucuya yükle (örneğin /root klasörüne).
@@ -25,7 +25,8 @@ YARARLI KOMUTLAR (önce: cd /opt/axbot)
   Tekrar başlat:   docker compose start bot
 
 MÜZİK / YOUTUBE ENGELİ
-  Müzik "YouTube bu sunucunun IP adresini bot sanıp engelledi" derse:
+  YouTube sunucuyu engellerse bot şarkıyı kendiliğinden SoundCloud'da arayıp çalar; ayar gerekmez.
+  Orada bulunmayan şarkı çalınamaz. Engelin durumunu görmek için:
       cd /opt/axbot && sudo bash youtube-test.sh
   Betik botu durdurmadan hangi yöntemin (YouTube istemcisi, IPv6, çerez) çalıştığını dener ve
   ne yapılacağını yazar.

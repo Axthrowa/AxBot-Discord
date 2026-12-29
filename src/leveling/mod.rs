@@ -9,19 +9,18 @@
 pub mod formula;
 pub mod settings;
 
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashSet;
 use poise::serenity_prelude::{ChannelId, GuildId, RoleId, UserId};
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 
 /// Bir üye en fazla bu aralıkla XP kazanır (spam ile XP kasılmasın).
@@ -63,7 +62,7 @@ pub enum Period {
 
 /// Dönemin Redis anahtarı. Haftalar Pazartesi başlar; hafta ve ay Türkiye saatiyle (UTC+3) hesaplanır.
 pub fn period_key(guild_id: GuildId, period: Period, unix: i64) -> String {
-    let local = unix + 3 * 3600;
+    let local = unix + crate::tz::TURKEY_OFFSET_SECS;
     match period {
         // 1970-01-01 Perşembe'ydi: gün sayısına 3 eklenince haftalar Pazartesi'den başlar.
         Period::Week => format!("xp:hafta:{guild_id}:{}", (local.div_euclid(86_400) + 3).div_euclid(7)),
@@ -74,7 +73,7 @@ pub fn period_key(guild_id: GuildId, period: Period, unix: i64) -> String {
     }
 }
 
-fn xp_key(guild_id: u64) -> String {
+pub(crate) fn xp_key(guild_id: u64) -> String {
     format!("xp:{guild_id}")
 }
 
@@ -122,8 +121,8 @@ pub struct Leveling {
     award: redis::Script,
     /// Bu süreçte Redis'e yüklendiği doğrulanmış sunucular.
     loaded: DashSet<GuildId>,
-    rewards: DashMap<GuildId, Arc<Vec<Reward>>>,
-    exclusions: DashMap<GuildId, Arc<Exclusions>>,
+    rewards: GuildCache<Arc<Vec<Reward>>>,
+    exclusions: GuildCache<Arc<Exclusions>>,
 }
 
 impl Leveling {
@@ -131,8 +130,8 @@ impl Leveling {
         Self {
             award: redis::Script::new(AWARD_SCRIPT),
             loaded: DashSet::new(),
-            rewards: DashMap::new(),
-            exclusions: DashMap::new(),
+            rewards: GuildCache::default(),
+            exclusions: GuildCache::default(),
         }
     }
 
@@ -253,25 +252,24 @@ impl Leveling {
         self.ensure_loaded(db, redis, guild_id).await?;
         let key = xp_key(guild_id.get());
         let mut conn = redis.clone();
-        let current: Option<f64> = redis::cmd("ZSCORE").arg(&key).arg(user_id.get()).query_async(&mut conn).await?;
-        let old = current.map_or(0, score_to_xp);
-        let new = if delta >= 0 {
-            old.saturating_add(delta.unsigned_abs())
-        } else {
-            old.saturating_sub(delta.unsigned_abs())
-        };
-        let _: () = redis::pipe()
-            .cmd("ZADD")
+        // Artırma tek adımda: okuyup yazılsaydı o anda mesajdan kazanılan XP silinirdi.
+        let change = redis::pipe()
+            .cmd("ZINCRBY")
             .arg(&key)
-            .arg(new)
+            .arg(delta)
             .arg(user_id.get())
-            .ignore()
             .cmd("SADD")
             .arg(DIRTY_KEY)
             .arg(format!("{guild_id}:{user_id}"))
             .ignore()
-            .query_async(&mut conn)
+            .query_async::<(f64,)>(&mut conn)
             .await?;
+        let (total,) = change;
+        if total < 0.0 {
+            // Sıfırın altına inmez.
+            redis::cmd("ZINCRBY").arg(&key).arg(-total).arg(user_id.get()).query_async::<f64>(&mut conn).await?;
+        }
+        let (old, new) = (score_to_xp(total - delta as f64), score_to_xp(total));
         Ok((old, new))
     }
 
@@ -363,32 +361,28 @@ impl Leveling {
     }
 
     pub async fn rewards(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<Vec<Reward>>> {
-        if let Some(rewards) = self.rewards.get(&guild_id) {
-            return Ok(Arc::clone(rewards.value()));
-        }
+        let load = async {
+            let rows: Vec<(i32, i64)> = sqlx::query_as(
+                "SELECT level, role_id FROM level_rewards WHERE guild_id = $1 ORDER BY level",
+            )
+            .bind(snowflake(guild_id.get())?)
+            .fetch_all(db)
+            .await?;
 
-        let rows: Vec<(i32, i64)> = sqlx::query_as(
-            "SELECT level, role_id FROM level_rewards WHERE guild_id = $1 ORDER BY level",
-        )
-        .bind(snowflake(guild_id.get())?)
-        .fetch_all(db)
-        .await?;
-
-        let rewards: Vec<Reward> = rows
-            .into_iter()
-            .filter_map(|(level, role)| {
-                let level = u32::try_from(level).ok()?;
-                let role = u64::try_from(role).ok().filter(|r| *r != 0)?;
-                Some(Reward {
-                    level,
-                    role_id: RoleId::new(role),
+            let rewards: Vec<Reward> = rows
+                .into_iter()
+                .filter_map(|(level, role)| {
+                    let level = u32::try_from(level).ok()?;
+                    let role = u64::try_from(role).ok().filter(|r| *r != 0)?;
+                    Some(Reward {
+                        level,
+                        role_id: RoleId::new(role),
+                    })
                 })
-            })
-            .collect();
-
-        let rewards = Arc::new(rewards);
-        self.rewards.insert(guild_id, Arc::clone(&rewards));
-        Ok(rewards)
+                .collect();
+            Ok(Arc::new(rewards))
+        };
+        self.rewards.get_or_load(guild_id, load).await
     }
 
     pub async fn set_reward(
@@ -407,7 +401,7 @@ impl Leveling {
         .bind(snowflake(role_id.get())?)
         .execute(db)
         .await?;
-        self.rewards.remove(&guild_id);
+        self.rewards.forget(guild_id);
         Ok(())
     }
 
@@ -418,29 +412,27 @@ impl Leveling {
             .bind(i32::try_from(level)?)
             .execute(db)
             .await?;
-        self.rewards.remove(&guild_id);
+        self.rewards.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 
     pub async fn exclusions(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<Exclusions>> {
-        if let Some(found) = self.exclusions.get(&guild_id) {
-            return Ok(Arc::clone(found.value()));
-        }
-        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT target_id, kind FROM xp_exclusions WHERE guild_id = $1")
-            .bind(snowflake(guild_id.get())?)
-            .fetch_all(db)
-            .await?;
-        let map: Exclusions = rows
-            .into_iter()
-            .filter_map(|(id, kind)| {
-                let id = u64::try_from(id).ok().filter(|id| *id != 0)?;
-                let kind = if kind == "role" { ExclusionKind::Role } else { ExclusionKind::Channel };
-                Some((id, kind))
-            })
-            .collect();
-        let map = Arc::new(map);
-        self.exclusions.insert(guild_id, Arc::clone(&map));
-        Ok(map)
+        let load = async {
+            let rows: Vec<(i64, String)> = sqlx::query_as("SELECT target_id, kind FROM xp_exclusions WHERE guild_id = $1")
+                .bind(snowflake(guild_id.get())?)
+                .fetch_all(db)
+                .await?;
+            let map: Exclusions = rows
+                .into_iter()
+                .filter_map(|(id, kind)| {
+                    let id = u64::try_from(id).ok().filter(|id| *id != 0)?;
+                    let kind = if kind == "role" { ExclusionKind::Role } else { ExclusionKind::Channel };
+                    Some((id, kind))
+                })
+                .collect();
+            Ok(Arc::new(map))
+        };
+        self.exclusions.get_or_load(guild_id, load).await
     }
 
     /// Mesaj bu kanalda/kategoride veya bu rollerle XP kazandırmıyorsa `true`.
@@ -479,7 +471,7 @@ impl Leveling {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.exclusions.remove(&guild_id);
+        self.exclusions.forget(guild_id);
         Ok(())
     }
 
@@ -500,7 +492,7 @@ impl Leveling {
                 .execute(db)
                 .await?;
         }
-        self.exclusions.remove(&guild_id);
+        self.exclusions.forget(guild_id);
         Ok(!removed)
     }
 }
@@ -548,7 +540,13 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
         for (guild, user) in &parsed {
             pipe.cmd("ZSCORE").arg(xp_key(*guild)).arg(*user);
         }
-        let scores: Vec<Option<f64>> = pipe.query_async(&mut conn).await?;
+        let scores: Vec<Option<f64>> = match pipe.query_async(&mut conn).await {
+            Ok(scores) => scores,
+            Err(e) => {
+                put_back(&mut conn, &members).await?;
+                return Err(e).context("XP Redis'ten okunamadı");
+            }
+        };
 
         let mut guilds = Vec::with_capacity(parsed.len());
         let mut users = Vec::with_capacity(parsed.len());
@@ -572,12 +570,7 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
         .await;
 
         if let Err(e) = result {
-            // Kayıtları geri koy; bir sonraki turda tekrar denenir.
-            let _: i64 = redis::cmd("SADD")
-                .arg(DIRTY_KEY)
-                .arg(&members)
-                .query_async(&mut conn)
-                .await?;
+            put_back(&mut conn, &members).await?;
             return Err(e).context("XP PostgreSQL'e yazılamadı");
         }
 
@@ -588,6 +581,12 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
     }
 
     Ok(written)
+}
+
+/// Yazılamayan üyeleri "yazılacaklar" listesine geri koyar; bir sonraki turda tekrar denenir.
+async fn put_back(conn: &mut ConnectionManager, members: &[String]) -> anyhow::Result<()> {
+    let _: i64 = redis::cmd("SADD").arg(DIRTY_KEY).arg(members).query_async(conn).await.context("XP listesi Redis'e geri konamadı")?;
+    Ok(())
 }
 
 /// Uygulama kapanana kadar periyodik olarak `flush` çalıştırır.
@@ -648,15 +647,37 @@ pub(crate) fn scaled_xp(amount: u64, rate_percent: u16) -> u64 {
     (amount * u64::from(rate_percent) / 100).max(1)
 }
 
-/// Harici bağımlılık olmadan [XP_MIN, XP_MAX] aralığında rastgele değer.
+/// [XP_MIN, XP_MAX] aralığında rastgele değer.
 fn random_xp() -> u64 {
-    let random = RandomState::new().hash_one(Instant::now());
-    XP_MIN + random % (XP_MAX - XP_MIN + 1)
+    XP_MIN + crate::rand_util::below(XP_MAX - XP_MIN + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_xp_gains -- --ignored` (önizleme veritabanı ve Redis bölmesi).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_xp_gains_are_all_kept() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, user) = (GuildId::new(9501), UserId::new(71));
+        let leveling = Arc::new(Leveling::new());
+        leveling.reset_member(&db, &redis, guild, user).await?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let (leveling, db, redis) = (Arc::clone(&leveling), db.clone(), redis.clone());
+            tasks.spawn(async move { leveling.add_xp(&db, &redis, guild, user, 5).await });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, 10).await?, (100, 110));
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, -1_000).await?, (110, 0));
+        assert_eq!(leveling.add_xp(&db, &redis, guild, user, 7).await?, (0, 7), "eksiye inmez");
+        leveling.reset_member(&db, &redis, guild, user).await
+    }
 
     #[test]
     fn random_xp_stays_in_range() {

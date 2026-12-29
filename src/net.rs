@@ -160,8 +160,118 @@ pub fn discord_client() -> anyhow::Result<reqwest::Client> {
     builder()?.read_timeout(Duration::from_secs(30)).build().context("Discord HTTP istemcisi oluşturulamadı")
 }
 
+/// Discord isteği anlayıp geri çevirdi mi (yetki yok, kanal silinmiş, DM kapalı…)? Böyle bir isteği yinelemek işe yaramaz;
+/// `false` ise ağ ya da sunucu hatasıdır ve daha sonra yeniden denenebilir.
+pub fn refused(error: &serenity::Error) -> bool {
+    match error {
+        serenity::Error::Http(e) => e.status_code().is_some_and(|s| s.is_client_error() && s.as_u16() != 429),
+        serenity::Error::Model(_) => true,
+        _ => false,
+    }
+}
+
+/// Geçici hatada kullanıcıya gösterilen neden.
+pub const OFFLINE: &str = "Discord'a şu an ulaşılamıyor; biraz sonra tekrar dene.";
+
+/// İsteği geçici hatada 2 saniye sonra bir kez daha dener. Yalnız yinelenmesi zararsız işler için (rol, ceza, üye düzenleme);
+/// mesaj iki kez gidebilirdi.
+#[allow(clippy::result_large_err)]
+pub async fn twice<T, F: std::future::Future<Output = serenity::Result<T>>>(request: impl Fn() -> F) -> serenity::Result<T> {
+    match request().await {
+        Err(e) if !refused(&e) => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            request().await
+        }
+        result => result,
+    }
+}
+
+/// Üye bottan özel mesaj almıyor mu?
+pub fn dm_closed(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 403))
+}
+
+/// Kanalı siler. Kanal artık yoksa `true`; silinemediyse `false` (kaydı durmalı, yoksa kanal sahipsiz kalır).
+pub async fn remove_channel(http: &serenity::Http, channel: serenity::ChannelId) -> bool {
+    match channel.delete(http).await {
+        Ok(_) => true,
+        Err(e) if missing(&e) => true,
+        Err(e) => {
+            tracing::warn!(channel = %channel, error = %e, "Kanal silinemedi");
+            false
+        }
+    }
+}
+
+/// Silinecek şey (kanal, rol, mesaj) zaten yok mu?
+pub fn missing(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.as_u16() == 404))
+}
+
 pub fn discord_http(token: &str, client: reqwest::Client) -> serenity::Http {
     serenity::HttpBuilder::new(token).client(client).build()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{dm_closed, refused, serenity};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Her isteğe verilen durumla cevap veren sahte Discord (`None`: bağlantı kurulamıyor).
+    pub(crate) async fn fake_discord(status: Option<&str>) -> anyhow::Result<serenity::Http> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        if let Some(status) = status.map(str::to_owned) {
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(&mut [0u8; 4096]).await;
+                    let body = "{\"code\":50007,\"message\":\"x\"}";
+                    let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            });
+        } else {
+            drop(listener);
+        }
+        Ok(serenity::HttpBuilder::new("MQ.sahte.deneme").proxy(format!("http://{address}")).ratelimiter_disabled(true).build())
+    }
+
+    async fn error_for(status: Option<&str>) -> anyhow::Result<serenity::Error> {
+        let http = fake_discord(status).await?;
+        match serenity::UserId::new(1).create_dm_channel(&http).await {
+            Ok(_) => anyhow::bail!("hata bekleniyordu"),
+            Err(e) => Ok(e),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_temporary_errors_are_tried_twice() -> anyhow::Result<()> {
+        for (status, expected) in [(Some("403 Forbidden"), 1), (None, 2)] {
+            let http = fake_discord(status).await?;
+            let tries = std::sync::atomic::AtomicU32::new(0);
+            let result = super::twice(|| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                http.add_member_role(serenity::GuildId::new(1), serenity::UserId::new(1), serenity::RoleId::new(1), None)
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(tries.into_inner(), expected, "{status:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_real_refusals_are_final() -> anyhow::Result<()> {
+        let closed = error_for(Some("403 Forbidden")).await?;
+        assert!(refused(&closed) && dm_closed(&closed), "{closed:?}");
+        let gone = error_for(Some("404 Not Found")).await?;
+        assert!(refused(&gone) && !dm_closed(&gone), "{gone:?}");
+        for down in [Some("502 Bad Gateway"), Some("500 Internal Server Error"), None] {
+            let error = error_for(down).await?;
+            assert!(!refused(&error) && !dm_closed(&error), "{down:?}: {error:?}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

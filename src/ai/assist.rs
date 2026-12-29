@@ -7,13 +7,14 @@
 //!   sınıflandırır; sonuç Redis'te bir gün saklanır, sunucu başına dakikalık sınır vardır.
 
 use std::hash::{Hash, Hasher};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dashmap::DashMap;
-use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, GuildId, Message, RoleId, UserId};
-use tracing::{debug, info, warn};
+use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, GuildId, Message, UserId};
+use tracing::{debug, info};
 
 use super::characters::AiSettings;
+use crate::automod::{AutoMod, Candidate};
 use crate::data::Data;
 use crate::tickets::TicketExtras;
 
@@ -50,11 +51,12 @@ pub async fn on_ticket_message(ctx: &serenity::Context, data: &Data, guild_id: G
     if AWAITING.get(&msg.channel_id).is_none_or(|opener| *opener != msg.author.id) {
         return;
     }
-    AWAITING.remove(&msg.channel_id);
+    // "slm" ya da yalnız resim soru sayılmaz: asistan asıl soruyu beklemeyi sürdürür.
     let question: String = msg.content.trim().chars().take(1500).collect();
     if question.chars().count() < 5 {
         return;
     }
+    AWAITING.remove(&msg.channel_id);
     super::modules::route_ticket(&ctx.http, data, guild_id, msg.channel_id, &question).await;
     let Ok(extras) = data.settings.get::<TicketExtras>(&data.db, guild_id).await else { return };
     // Bilet SSS'si ve sunucunun bilgi bankası birlikte kullanılır; ikisi de boşsa asistan susar.
@@ -152,22 +154,6 @@ pub fn suspicious_tokens(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Mesajda şüpheli/gizlenmiş parça var mı? (Hızlı senkron kontrol).
-pub fn has_suspicious_tokens(content: &str) -> bool {
-    content
-        .split_whitespace()
-        .filter(|token| !token.contains("://") && !token.starts_with('<') && !token.starts_with('@') && !token.starts_with('#'))
-        .map(|token| token.trim_matches(|c: char| ".,!?;:\"'()[]{}".contains(c)).to_lowercase())
-        .any(|token| {
-            let count = token.chars().count();
-            let letters = token.chars().filter(|c| c.is_alphabetic()).count();
-            let disguise = token.chars().filter(|c| c.is_ascii_digit() || ".*@$+".contains(*c)).count();
-            let inner = token.chars().skip(1).take(count.saturating_sub(2)).any(|c| !c.is_alphabetic());
-            let starts_with_digit_word = token.chars().next().is_some_and(|c| c.is_ascii_digit()) && letters >= 2 && count <= 5;
-            (2..=12).contains(&count) && letters >= 2 && disguise >= 1 && letters + disguise == count && (inner || starts_with_digit_word) && letters * 2 >= count
-        })
-}
-
 fn verdict_key(guild_id: GuildId, tokens: &[String]) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     tokens.hash(&mut hasher);
@@ -180,8 +166,10 @@ pub fn says_yes(answer: &str) -> bool {
 }
 
 /// Şüpheli mesajı modele sorar; uygunsuzsa siler. Sildiyse `true`.
-pub async fn moderate(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: &Message, roles: &[RoleId]) -> bool {
-    let tokens = suspicious_tokens(&msg.content);
+/// İletilen mesajın içeriğine ve düzenlemelere de bakılır.
+pub async fn moderate(ctx: &serenity::Context, data: &Data, msg: &Candidate<'_>) -> bool {
+    let guild_id = msg.guild_id;
+    let tokens = suspicious_tokens(msg.content);
     if tokens.is_empty() {
         return false;
     }
@@ -195,48 +183,42 @@ pub async fn moderate(ctx: &serenity::Context, data: &Data, guild_id: GuildId, m
     let rules = ai_settings.moderation_rules.clone();
     // Otomatik moderasyondan muaf roller burada da muaftır.
     if let Ok(rules) = data.settings.get::<crate::automod::rules::ModSettings>(&data.db, guild_id).await {
-        if roles.iter().any(|r| rules.exempt_roles.contains(&r.get())) {
+        if msg.roles.iter().any(|r| rules.exempt_roles.contains(&r.get())) {
             return false;
         }
     }
     // Kurallar doluysa karar mesajın tamamına bağlıdır; önbellek anahtarına kurallar ve içerik de girer.
-    let key = if rules.is_empty() { verdict_key(guild_id, &tokens) } else { verdict_key(guild_id, &[rules.clone(), msg.content.clone()]) };
+    let key = if rules.is_empty() { verdict_key(guild_id, &tokens) } else { verdict_key(guild_id, &[rules.clone(), msg.content.to_owned()]) };
     let mut conn = data.redis.clone();
     let cached: Option<String> = redis::cmd("GET").arg(&key).query_async(&mut conn).await.ok().flatten();
+    let found = Found {
+        http: Arc::clone(&ctx.http),
+        automod: Arc::clone(&data.automod),
+        db: data.db.clone(),
+        guild_configs: data.guild_configs.clone(),
+        guild_id,
+        channel: msg.channel_id,
+        message: msg.message_id,
+        user: msg.author.id,
+        content: msg.content.to_owned(),
+    };
     match cached.as_deref() {
-        Some("1") => {
-            // Önbellekte zaten zararlı olarak işaretlenmiş: anında sil
-            if let Err(e) = msg.delete(&ctx.http).await {
-                debug!(guild = %guild_id, error = %e, "Yapay zekâ moderasyonu mesajı silemedi");
-                return false;
-            }
-            info!(guild = %guild_id, user = %msg.author.id, "Yapay zekâ moderasyonu gizlenmiş küfür içeren mesajı sildi");
-            let notice = format!("<@{}>, mesajın uygunsuz bir ifade içerdiği için kaldırıldı.", msg.author.id);
-            let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().content(notice).allowed_mentions(CreateAllowedMentions::new().users([msg.author.id]))).await;
-            if let Ok(cfg) = data.guild_configs.get(&data.db, guild_id).await {
-                if let Some(log) = cfg.event_log_channel {
-                    let preview: String = msg.content.chars().take(300).collect();
-                    let text = format!("🤖 **Yapay zekâ moderasyonu** — <@{}> kullanıcısının <#{}> kanalındaki mesajı silindi.\n> {}", msg.author.id, msg.channel_id, preview.replace('\n', " "));
-                    let _ = log.send_message(&ctx.http, CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new())).await;
-                }
-            }
-            true
-        }
+        // Önbellekte zaten zararlı olarak işaretlenmiş: anında sil
+        Some("1") => found.take_down().await,
         Some(_) => false,
         None => {
             // Önbellekte yoksa: Gateway olay döngüsünü bekletmemek için LLM kontrolü arka planda (fire-and-forget) yapılır.
-            let http = std::sync::Arc::clone(&ctx.http);
-            let ai = std::sync::Arc::clone(&data.ai);
-            let db = data.db.clone();
-            let guild_configs = data.guild_configs.clone();
-            let msg = msg.clone();
+            let ai = Arc::clone(&data.ai);
             tokio::spawn(async move {
                 let limit_key = format!("ymod:hiz:{guild_id}");
-                let used: i64 = redis::cmd("INCR").arg(&limit_key).query_async(&mut conn).await.unwrap_or(i64::MAX);
-                if used == 1 {
-                    let _: redis::RedisResult<()> = redis::cmd("EXPIRE").arg(&limit_key).arg(60).query_async(&mut conn).await;
-                }
-                if used > MODERATION_PER_MINUTE {
+                // Süre sayaçla birlikte yazılır: süresiz kalan sayaç moderasyonu temelli durdururdu.
+                let used: redis::RedisResult<(i64,)> = redis::pipe()
+                    .atomic()
+                    .cmd("SET").arg(&limit_key).arg(0).arg("EX").arg(60).arg("NX").ignore()
+                    .cmd("INCR").arg(&limit_key)
+                    .query_async(&mut conn)
+                    .await;
+                if used.map_or(true, |(n,)| n > MODERATION_PER_MINUTE) {
                     return;
                 }
                 let request = if rules.is_empty() { format!(
@@ -245,31 +227,50 @@ pub async fn moderate(ctx: &serenity::Context, data: &Data, guild_id: GuildId, m
                      Parçalardan biri açıkça gizlenmiş küfür / hakaret ise yalnızca EVET, değilse (kısaltma, sürüm numarası, oyun terimi, \
                      kullanıcı adı vb.) yalnızca HAYIR yaz. Emin değilsen HAYIR yaz. Başka hiçbir şey yazma.\n\nParçalar: {}",
                     tokens.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(", ")
-                ) } else { rules_request(&rules, &msg.content) };
+                ) } else { rules_request(&rules, &found.content) };
                 let Some(Ok(answer)) = super::write_once_ai(&ai, "bu", None, &request, None).await else {
                     return;
                 };
                 let bad = says_yes(&answer);
                 let _: redis::RedisResult<()> = redis::cmd("SET").arg(&key).arg(if bad { "1" } else { "0" }).arg("EX").arg(VERDICT_TTL_SECS).query_async(&mut conn).await;
                 if bad {
-                    if let Err(e) = msg.delete(&http).await {
-                        warn!(guild = %guild_id, error = %e, "Arka plan yapay zekâ moderasyonu mesajı silemedi");
-                        return;
-                    }
-                    info!(guild = %guild_id, user = %msg.author.id, "Arka plan yapay zekâ moderasyonu gizlenmiş küfür içeren mesajı sildi");
-                    let notice = format!("<@{}>, mesajın uygunsuz bir ifade içerdiği için kaldırıldı.", msg.author.id);
-                    let _ = msg.channel_id.send_message(&http, CreateMessage::new().content(notice).allowed_mentions(CreateAllowedMentions::new().users([msg.author.id]))).await;
-                    if let Ok(cfg) = guild_configs.get(&db, guild_id).await {
-                        if let Some(log) = cfg.event_log_channel {
-                            let preview: String = msg.content.chars().take(300).collect();
-                            let text = format!("🤖 **Yapay zekâ moderasyonu** — <@{}> kullanıcısının <#{}> kanalındaki mesajı silindi.\n> {}", msg.author.id, msg.channel_id, preview.replace('\n', " "));
-                            let _ = log.send_message(&http, CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new())).await;
-                        }
-                    }
+                    found.take_down().await;
                 }
             });
             false
         }
+    }
+}
+
+/// Uygunsuz bulunan mesaj (karar arka planda verildiği için kendi kopyaları vardır).
+struct Found {
+    http: Arc<serenity::Http>,
+    automod: Arc<AutoMod>,
+    db: sqlx::PgPool,
+    guild_configs: crate::guild_config::GuildConfigs,
+    guild_id: GuildId,
+    channel: ChannelId,
+    message: serenity::MessageId,
+    user: UserId,
+    content: String,
+}
+
+impl Found {
+    /// Mesajı siler, kanala ve olay kaydına yazar. Silinemediyse `false`.
+    async fn take_down(&self) -> bool {
+        let Self { http, user, channel, .. } = self;
+        if !crate::automod::remove(http, &self.automod, *channel, self.message, Some("Yapay zekâ moderasyonu")).await {
+            return false;
+        }
+        info!(guild = %self.guild_id, user = %user, "Yapay zekâ moderasyonu gizlenmiş küfür içeren mesajı sildi");
+        let notice = format!("<@{user}>, mesajın uygunsuz bir ifade içerdiği için kaldırıldı.");
+        let _ = channel.send_message(http, CreateMessage::new().content(notice).allowed_mentions(CreateAllowedMentions::new().users([*user]))).await;
+        if let Some(log) = self.guild_configs.get(&self.db, self.guild_id).await.ok().and_then(|cfg| cfg.event_log_channel) {
+            let preview: String = self.content.chars().take(300).collect();
+            let text = format!("🤖 **Yapay zekâ moderasyonu** — <@{user}> kullanıcısının <#{channel}> kanalındaki mesajı silindi.\n> {}", preview.replace('\n', " "));
+            let _ = log.send_message(http, CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new())).await;
+        }
+        true
     }
 }
 

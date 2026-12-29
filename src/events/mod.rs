@@ -1,5 +1,10 @@
 //! Merkezi gateway event yönlendiricisi. Her event ilgili modüle dağıtılır.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId, Mentionable, Message, RoleId};
 use tracing::{debug, info, warn};
 
@@ -21,7 +26,10 @@ pub async fn handle(
     data: &Data,
 ) -> Result<(), Error> {
     let started = std::time::Instant::now();
-    let result = handle_inner(ctx, event, framework, data).await;
+    if let serenity::FullEvent::InteractionCreate { interaction } = event {
+        crate::timings::start_click(interaction);
+    }
+    let result = crate::supervise::watch_polls(event.snake_case_name(), handle_inner(ctx, event, framework, data)).await;
     let ms = started.elapsed().as_millis();
     if ms >= SLOW_EVENT_MS {
         warn!(event = event.snake_case_name(), ms, "Yavaş gateway olayı");
@@ -55,6 +63,12 @@ async fn handle_inner(
                 let modules = crate::commands::modules_of(&data.db, &data.settings, guild.id).await;
                 crate::commands::register_guild(ctx, &framework.options.commands, guild.id, &modules).await;
             }
+            // Kalabalık sunucuda Discord çevrimdışı üyelerin çoğunu göndermez; istenmezse doğum günü, ModMail ve
+            // rol sayaçları onları görmez. Gelen parçaları serenity önbelleğe kendisi ekler.
+            if data.members_intent && (guild.members.len() as u64) < guild.member_count {
+                info!(guild = %guild.id, known = guild.members.len(), total = guild.member_count, "Eksik üye listesi istendi");
+                ctx.shard.chunk_guild(guild.id, None, false, serenity::ChunkGuildFilter::None, None);
+            }
             data.invites.refresh(&ctx.http, guild.id).await;
             crate::privacy::on_present(&data.redis, guild.id).await;
         }
@@ -64,7 +78,7 @@ async fn handle_inner(
         }
         serenity::FullEvent::InviteCreate { data: invite } => {
             if let Some(guild_id) = invite.guild_id {
-                data.invites.on_create(guild_id, &invite.code, invite.inviter.as_ref().map(|u| u.id), invite.uses);
+                data.invites.on_create(guild_id, &invite.code, invite.inviter.as_ref().map(|u| u.id), invite.uses, invite.max_uses);
                 eventlog::invite_changed(ctx, data, guild_id, &invite.code, invite.channel_id, invite.inviter.as_ref(), true).await;
             }
         }
@@ -83,6 +97,9 @@ async fn handle_inner(
                 }
                 return Ok(());
             };
+            for player in data.players() {
+                player.on_chat_message(&ctx.http, guild_id, msg);
+            }
             // Klip kanalı: AxT Capture klipleri webhook ile gelir, bu yüzden aşağıdaki süzgeçten önce sayılır.
             if !msg.attachments.is_empty() && (msg.webhook_id.is_some() || !msg.author.bot) {
                 crate::community::on_clip(ctx, data, guild_id, msg).await;
@@ -93,30 +110,28 @@ async fn handle_inner(
             }
             let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
 
-            let deleted = automod::inspect(
-                ctx,
-                data,
-                Candidate {
-                    guild_id,
-                    channel_id: msg.channel_id,
-                    message_id: msg.id,
-                    author: &msg.author,
-                    roles,
-                    content: &msg.content,
-                    is_edit: false,
-                    media: media_of(&msg.attachments, &msg.embeds),
-                    attachments: &msg.attachments,
-                },
-            )
-            .await?;
+            let (content, attachments, media) = scanned(msg);
+            if media.scan != 0 {
+                whats_new(msg.id, None, media.scan);
+            }
+            let candidate = Candidate {
+                guild_id,
+                channel_id: msg.channel_id,
+                message_id: msg.id,
+                author: &msg.author,
+                roles,
+                content: &content,
+                is_edit: false,
+                media,
+                attachments: &attachments,
+            };
+            let deleted = automod::inspect(ctx, data, candidate).await?;
 
             // Auto-mod'un sildiği mesajlar XP kazandırmaz ve yapay zekâya gitmez.
             if !deleted {
                 crate::servertag::sync(ctx, data, guild_id, &msg.author, roles).await;
                 // Kelime listesinin kaçırdığı gizlenmiş küfürler (ayar açıksa, yalnızca şüpheli mesajlarda).
-                if crate::ai::assist::has_suspicious_tokens(&msg.content)
-                    && crate::ai::assist::moderate(ctx, data, guild_id, msg, roles).await
-                {
+                if crate::ai::assist::moderate(ctx, data, &candidate).await {
                     return Ok(());
                 }
                 if data.automod.has_invite(&msg.content) {
@@ -131,7 +146,7 @@ async fn handle_inner(
                 crate::engage::on_thanks(ctx, data, guild_id, msg).await;
                 // Ekonomi sohbet sandığı (ayar önbellekte; kapalıysa hemen döner).
                 if let Ok(eco) = crate::economy::load_settings(&data.settings, &data.db, guild_id).await {
-                    crate::economy::progress::on_message(ctx, guild_id, msg.channel_id, &eco).await;
+                    crate::economy::progress::on_message(ctx, &data.redis, guild_id, msg.channel_id, &eco).await;
                 }
                 // Rol yapma karakteri olarak yazıldıysa mesaj webhook ile yeniden gönderildi, asıl mesaj silindi.
                 if crate::proxy::handle(ctx, data, guild_id, msg).await {
@@ -179,7 +194,6 @@ async fn handle_inner(
         // Mesajı gönderdikten sonra düzenleyerek filtreyi atlatmayı engeller.
         serenity::FullEvent::MessageUpdate {
             event: update,
-            new,
             ..
         } => {
             if let Some(guild_id) = update.guild_id {
@@ -201,33 +215,39 @@ async fn handle_inner(
                 .and_then(|m| m.as_deref())
                 .map_or(&[][..], |m| m.roles.as_slice());
 
-            automod::inspect(
-                ctx,
-                data,
-                Candidate {
-                    guild_id,
-                    channel_id: update.channel_id,
-                    message_id: update.id,
-                    author,
-                    roles,
-                    content,
-                    is_edit: true,
-                    media,
-                    attachments: update.attachments.as_deref().unwrap_or_default(),
-                },
-            )
-            .await?;
-            if update.content.is_some() && !author.bot {
+            // Discord bağlantı önizlemesi yüklenince de "düzenlendi" gönderir; aynı mesaj ikinci kez cezalandırılmasın.
+            let (edited, flagged) = whats_new(update.id, update.edited_timestamp, media.scan);
+            if !edited && !flagged {
+                return Ok(());
+            }
+            let candidate = Candidate {
+                guild_id,
+                channel_id: update.channel_id,
+                message_id: update.id,
+                author,
+                roles,
+                content,
+                is_edit: true,
+                media,
+                attachments: update.attachments.as_deref().unwrap_or_default(),
+            };
+            let deleted = automod::inspect(ctx, data, candidate).await?;
+            if !deleted && edited && update.content.is_some() && !author.bot {
+                if crate::ai::assist::moderate(ctx, data, &candidate).await {
+                    return Ok(());
+                }
+                let mut message = Message::default();
+                update.apply_to_message(&mut message);
                 let facts = Facts {
                     trigger: Trigger::MessageEdited,
                     channel: Some(update.channel_id.get()),
                     content,
                     member_roles: roles,
                     attachments: automations::attachment_bits(update.attachments.as_deref().unwrap_or_default()),
-                    is_reply: new.as_ref().is_some_and(|m| m.message_reference.is_some()),
+                    is_reply: message.message_reference.is_some(),
                     ..Facts::default()
                 };
-                automations::run(ctx, data, automations::Event { message: new.as_ref(), ..automations::Event::new(guild_id, author, facts) }).await;
+                automations::run(ctx, data, automations::Event { message: Some(&message), ..automations::Event::new(guild_id, author, facts) }).await;
             }
         }
         serenity::FullEvent::MessageDelete {
@@ -235,21 +255,13 @@ async fn handle_inner(
             deleted_message_id,
             guild_id: Some(guild_id),
         } => {
-            // Silinen mesaj serenity önbelleğinde kalır (silme olayı önbellekten düşürmez).
-            if let Some(msg) = ctx.cache.message(*channel_id, *deleted_message_id).map(|m| m.clone()).filter(|m| !m.author.bot) {
-                let roles = msg.member.as_deref().map_or(&[][..], |m| m.roles.as_slice());
-                let facts = Facts {
-                    trigger: Trigger::MessageDeleted,
-                    channel: Some(channel_id.get()),
-                    content: &msg.content,
-                    member_roles: roles,
-                    attachments: automations::attachment_bits(&msg.attachments),
-                    is_reply: msg.message_reference.is_some(),
-                    ..Facts::default()
-                };
-                automations::run(ctx, data, automations::Event::new(*guild_id, &msg.author, facts)).await;
+            let copy = eventlog::take_copy(data, *channel_id, *deleted_message_id).await;
+            if let Some(copy) = copy.as_ref().filter(|c| !c.bot) {
+                if automations::listens(data, *guild_id, Trigger::MessageDeleted).await {
+                    run_deleted(ctx, data, *guild_id, *channel_id, copy).await;
+                }
             }
-            eventlog::message_deleted(ctx, data, *guild_id, *channel_id, *deleted_message_id).await;
+            eventlog::message_deleted(ctx, data, *guild_id, *channel_id, *deleted_message_id, copy).await;
         }
         serenity::FullEvent::MessageDeleteBulk {
             channel_id,
@@ -274,7 +286,7 @@ async fn handle_inner(
             } else if id.starts_with(giveaway::BUTTON_PREFIX) {
                 giveaway::handle_button(ctx, data, component).await?;
             } else if id.starts_with(suggestions::BUTTON_PREFIX) {
-                suggestions::handle_button(ctx, &data.db, component).await?;
+                crate::starboard::one_at_a_time(component.message.id.get(), suggestions::handle_button(ctx, &data.db, component)).await?;
             } else if id.starts_with(crate::registration::PREFIX) {
                 crate::registration::handle_component(ctx, data, component).await?;
             } else if id.starts_with(verification::PREFIX) {
@@ -285,8 +297,10 @@ async fn handle_inner(
                 applications::handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::teamup::PREFIX) {
                 crate::teamup::handle_button(ctx, &data.redis, component).await?;
+            } else if id.starts_with(crate::polls::PREFIX) {
+                crate::polls::handle_button(ctx, &data.redis, component).await?;
             } else if id.starts_with(crate::economy::progress::CRATE_PREFIX) {
-                crate::economy::progress::on_button(ctx, &data.db, component).await?;
+                crate::economy::progress::on_button(ctx, &data.db, &data.redis, component).await?;
             } else if id.starts_with(crate::games::animals::PREFIX) {
                 data.animals.handle_button(ctx, data, component).await?;
             } else if id.starts_with(crate::music::card::PREFIX) {
@@ -303,15 +317,22 @@ async fn handle_inner(
             } else if id.starts_with(crate::voice_command::PREFIX) {
                 crate::voice_command::handle_button(ctx, component).await?;
             } else if id.starts_with(crate::rsvp::POLL_PREFIX) {
-                crate::rsvp::handle_poll(ctx, data, component).await?;
+                // Aynı mesaja sırayla: çift basış iki etkinlik açmaz, eski liste yeninin üstüne yazılmaz.
+                crate::starboard::one_at_a_time(component.message.id.get(), crate::rsvp::handle_poll(ctx, data, component)).await?;
             } else if id.starts_with(crate::rsvp::PREFIX) {
-                crate::rsvp::handle_component(ctx, data, component).await?;
+                crate::starboard::one_at_a_time(component.message.id.get(), crate::rsvp::handle_component(ctx, data, component)).await?;
             } else if id.starts_with(crate::tempvoice::PREFIX) {
                 crate::tempvoice::handle_component(ctx, data, component).await?;
             } else if id.starts_with(crate::commands::RECOMMEND_PREFIX) {
                 crate::commands::handle_recommend(ctx, data, component).await?;
             } else if id.starts_with(crate::commands::TOD_PREFIX) {
                 crate::commands::handle_tod(ctx, component).await?;
+            } else if component.message.id.created_at().unix_timestamp() < started_unix(data) {
+                // Oyun ve seçim düğmelerini bekleyen komut önceki süreçle bitti; Discord "Bu etkileşim başarısız oldu" derdi.
+                let reply = serenity::CreateInteractionResponseMessage::new()
+                    .content("⌛ Bot yeniden başladığı için bu düğme artık çalışmıyor. Komutu yeniden kullanabilirsin.")
+                    .ephemeral(true);
+                component.create_response(&ctx.http, serenity::CreateInteractionResponse::Message(reply)).await?;
             }
         }
         // Form pencereleri (doğrulama sorusu, başvuru, itiraz).
@@ -461,7 +482,9 @@ async fn handle_inner(
             ..
         } => {
             eventlog::member_updated(ctx, data, old_if_available.as_ref(), update).await;
-            crate::servertag::sync(ctx, data, update.guild_id, &update.user, &update.roles).await;
+            if !crate::quarantine::hold_roles(ctx, data, update.guild_id, update.user.id, &update.roles).await {
+                crate::servertag::sync(ctx, data, update.guild_id, &update.user, &update.roles).await;
+            }
             let name_changed = old_if_available.as_ref().is_none_or(|old| {
                 old.nick != update.nick || old.user.global_name != update.user.global_name || old.user.name != update.user.name
             });
@@ -494,6 +517,10 @@ async fn handle_inner(
             crate::antinuke::record(ctx, data, *guild_id, crate::antinuke::Kind::Ban, None).await;
         }
         serenity::FullEvent::GuildBanRemoval { guild_id, unbanned_user } => {
+            // Elle kaldırılan süreli yasağın görevi, üye sonra yeniden yasaklanırsa o yasağı kaldırmasın.
+            if let Err(e) = data.scheduler.cancel_unban(*guild_id, unbanned_user.id).await {
+                tracing::warn!(guild = %guild_id, error = ?e, "Kalkan yasağın bekleyen görevi silinemedi");
+            }
             eventlog::ban_changed(ctx, data, *guild_id, unbanned_user, false).await;
         }
         serenity::FullEvent::GuildRoleCreate { new } => {
@@ -571,8 +598,11 @@ async fn handle_inner(
         }
         serenity::FullEvent::ChannelDelete { channel, .. } => {
             eventlog::channel_deleted(ctx, data, channel).await;
-            crate::antinuke::record(ctx, data, channel.guild_id, crate::antinuke::Kind::ChannelDelete, None).await;
-            crate::antinuke::keep_channel(ctx, data, channel).await;
+            // Aynı anda: yedekten geri kurma, koruyucunun açtığı kanalı görsün de ikincisini açmasın.
+            tokio::join!(
+                crate::antinuke::record(ctx, data, channel.guild_id, crate::antinuke::Kind::ChannelDelete, None),
+                crate::antinuke::keep_channel(ctx, data, channel)
+            );
             crate::cleanup::channel_deleted(ctx, data, channel.guild_id, channel.id).await;
             tickets::on_channel_deleted(&data.db, channel.id).await?;
             crate::statchannels::on_channel_deleted(&data.db, channel.id).await?;
@@ -584,12 +614,74 @@ async fn handle_inner(
     Ok(())
 }
 
+/// Bu sürecin başladığı an (unix sn).
+fn started_unix(data: &Data) -> i64 {
+    serenity::Timestamp::now().unix_timestamp() - i64::try_from(data.started_at.elapsed().as_secs()).unwrap_or(0)
+}
+
 /// Alt başlık otomasyonları: koşullar ana kanala göre denetlenir, mesaj alt başlığa gönderilir.
 async fn run_in_thread(ctx: &serenity::Context, data: &Data, event: automations::Event<'_>, thread: ChannelId) {
     automations::run_with_target(ctx, data, event, Some(thread)).await;
 }
 
 /// Eklerin tür özeti (kısıtlı kanal denetimi için).
+/// "Mesaj silindiğinde" otomasyonları, mesajın Redis'teki kopyasıyla.
+async fn run_deleted(ctx: &serenity::Context, data: &Data, guild_id: GuildId, channel_id: ChannelId, copy: &eventlog::Remembered) {
+    let author = match serenity::UserId::new(copy.author_id.max(1)).to_user(ctx).await {
+        Ok(author) => author,
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Silinen mesajın yazarı alınamadı, otomasyon çalışmadı");
+            return;
+        }
+    };
+    let roles = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&author.id).map(|m| m.roles.clone())).unwrap_or_default();
+    let facts = Facts {
+        trigger: Trigger::MessageDeleted,
+        channel: Some(channel_id.get()),
+        content: &copy.content,
+        member_roles: &roles,
+        attachments: copy.attachments,
+        is_reply: copy.is_reply,
+        ..Facts::default()
+    };
+    automations::run(ctx, data, automations::Event::new(guild_id, &author, facts)).await;
+}
+
+/// Mesaj güncellemesinde yeni ne var: (üye düzenledi mi, içerik taraması yeni işaret koydu mu)? Discord bağlantı
+/// önizlemesi yüklenince ve mesaj sabitlenince de güncelleme gönderir; bunlar eski düzenleme zamanını taşır.
+fn whats_new(id: serenity::MessageId, edited: Option<serenity::Timestamp>, scan: u64) -> (bool, bool) {
+    type Seen = (Option<serenity::Timestamp>, u64, Instant);
+    static SEEN: LazyLock<DashMap<serenity::MessageId, Seen>> = LazyLock::new(DashMap::new);
+    const RECENT: Duration = Duration::from_secs(600);
+    if SEEN.len() > 1_000 {
+        SEEN.retain(|_, seen| seen.2.elapsed() < RECENT);
+    }
+    let edited = edited.filter(|at| at.unix_timestamp() > serenity::Timestamp::now().unix_timestamp() - 600);
+    let mut seen = SEEN.entry(id).or_insert((None, 0, Instant::now()));
+    let new = (edited.is_some() && edited != seen.0, scan & !seen.1 != 0);
+    *seen = (edited.or(seen.0), seen.1 | scan, Instant::now());
+    new
+}
+
+/// Otomatik moderasyonun bakacağı metin, ekler ve medya: iletilen mesajın içeriği de sayılır, yoksa yasaklı davet
+/// ya da resim başka yerden iletilerek paylaşılabilirdi.
+fn scanned(msg: &serenity::Message) -> (Cow<'_, str>, Cow<'_, [serenity::Attachment]>, crate::automod::rules::Media) {
+    if msg.message_snapshots.is_empty() {
+        return (Cow::Borrowed(&msg.content), Cow::Borrowed(&msg.attachments), media_of(&msg.attachments, &msg.embeds));
+    }
+    let (mut content, mut attachments, mut embeds) = (msg.content.clone(), msg.attachments.clone(), msg.embeds.clone());
+    for forwarded in &msg.message_snapshots {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&forwarded.content);
+        attachments.extend_from_slice(&forwarded.attachments);
+        embeds.extend_from_slice(&forwarded.embeds);
+    }
+    let media = media_of(&attachments, &embeds);
+    (Cow::Owned(content), Cow::Owned(attachments), media)
+}
+
 fn media_of(attachments: &[serenity::Attachment], embeds: &[serenity::Embed]) -> crate::automod::rules::Media {
     use crate::automod::rules::scan;
     let mut media = crate::automod::rules::Media::default();
@@ -721,44 +813,14 @@ async fn award_xp(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg: 
     };
     // "Sadece en yüksek ödül" ayarında eski ödül rolleri geri alınır.
     for role in outdated.into_iter().filter(|r| roles.contains(r)) {
-        if let Err(e) = ctx.http.remove_member_role(guild_id, msg.author.id, role, Some("Daha yüksek seviye ödülü kazanıldı")).await {
-            warn!(guild = %guild_id, role = %role, error = %e, "Eski seviye ödül rolü alınamadı");
-        }
+        crate::members::take_role(&ctx.http, &data.db, guild_id, msg.author.id, role, "Daha yüksek seviye ödülü kazanıldı").await;
     }
 
-    // Rol sonradan yönetici yetkisi almış olabilir: verirken yeniden denetlenir (önbellek kilidi `await`'ten önce bırakılır).
-    let earned: Vec<RoleId> = {
-        let roles: Vec<serenity::Role> = ctx
-            .cache
-            .guild(guild_id)
-            .map(|g| earned.iter().filter_map(|r| g.roles.get(r).cloned()).collect())
-            .unwrap_or_default();
-        roles
-            .into_iter()
-            .filter(|role| match crate::reaction_roles::check_role(ctx, guild_id, role) {
-                Ok(()) => true,
-                Err(reason) => {
-                    warn!(guild = %guild_id, role = %role.id, reason, "Seviye ödülü verilmedi");
-                    false
-                }
-            })
-            .map(|role| role.id)
-            .collect()
-    };
+    let earned = reaction_roles::safe_roles(ctx, guild_id, earned);
     let mut granted = Vec::new();
     for role in earned {
-        match ctx
-            .http
-            .add_member_role(guild_id, msg.author.id, role, Some("Seviye ödülü"))
-            .await
-        {
-            Ok(()) => granted.push(role),
-            Err(e) => warn!(
-                guild = %guild_id,
-                role = %role,
-                error = %e,
-                "Seviye ödül rolü verilemedi (botun rolü ödül rolünün üstünde mi?)"
-            ),
+        if crate::members::reward_role(&ctx.http, &data.db, guild_id, msg.author.id, role, "Seviye ödülü").await {
+            granted.push(role);
         }
     }
 
@@ -843,4 +905,34 @@ pub async fn levelup_card(data: &Data, guild_id: serenity::GuildId, user: &seren
 /// Müzik kartının sahibi çalar (yardımcı botun kartı yardımcıyı yönetir).
 fn card_owner(data: &Data, guild_id: Option<serenity::GuildId>, message: serenity::MessageId) -> &crate::music::Music {
     guild_id.and_then(|g| data.players().find(|p| p.owns_card(g, message))).unwrap_or(&data.music)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_edits_and_new_flags_are_news() {
+        let id = serenity::MessageId::new(77);
+        let now = serenity::Timestamp::now().unix_timestamp();
+        let at = |secs: i64| serenity::Timestamp::from_unix_timestamp(now + secs).ok();
+        assert_eq!(whats_new(id, None, 0), (false, false), "bağlantı önizlemesi");
+        assert_eq!(whats_new(id, at(0), 0), (true, false), "düzenleme");
+        assert_eq!(whats_new(id, at(0), 0), (false, false), "düzenlenen mesajın önizlemesi");
+        assert_eq!(whats_new(id, at(5), 4), (true, true), "ikinci düzenleme");
+        assert_eq!(whats_new(id, at(5), 4), (false, false), "aynı işaret");
+        assert_eq!(whats_new(serenity::MessageId::new(78), at(-86_400), 0), (false, false), "eskiden düzenlenmiş mesaj sabitlendi");
+    }
+
+    #[test]
+    fn forwarded_content_is_scanned() -> anyhow::Result<()> {
+        let mut msg = Message::default();
+        msg.message_snapshots.push(serde_json::from_value(serde_json::json!({
+            "content": "gel discord.gg/abc", "timestamp": "2026-12-22T10:00:00Z", "edited_timestamp": null, "mentions": [], "embeds": [], "type": 0,
+            "attachments": [{ "id": "1", "filename": "a.png", "size": 5, "url": "u", "proxy_url": "u", "content_type": "image/png" }]
+        }))?);
+        let (content, attachments, media) = scanned(&msg);
+        assert_eq!((content.as_ref(), attachments.len(), media.images), ("gel discord.gg/abc", 1, 1));
+        Ok(())
+    }
 }

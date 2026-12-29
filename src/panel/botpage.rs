@@ -341,16 +341,14 @@ pub async fn test_chat_handler(
     Ok(axum::Json(serde_json::json!({ "text": text })))
 }
 
-pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
-    let failed = failed(guild_id, "yapay zekâ ayarı");
-    let wanted = input.ids("ai_channel", &input.options.channels, "kanal")?;
+/// Formu ayara uygular; sohbet geçmişi sıfırlanacak kanalları döner.
+fn apply_ai(settings: &mut AiSettings, input: &Input<'_>, wanted: &[u64]) -> Result<Vec<u64>, &'static str> {
     let persona = optional(input, "persona", characters::MAX_PROMPT_LEN)?;
     let removed: Vec<u32> = input.all("char_del").into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect::<Result<_, _>>()?;
     let new_name = optional(input, "new_name", characters::MAX_NAME_LEN)?;
     let new_prompt = optional(input, "new_prompt", characters::MAX_PROMPT_LEN)?;
 
-    let current = state.settings.get::<AiSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
+    let current = settings.clone();
     settings.persona = persona;
     settings.moderation = input.checked("moderation");
     let rules = input.raw("moderation_rules").replace("\r\n", "\n");
@@ -418,7 +416,7 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
             c.profile.merge(profile);
             c
         } else {
-            let Some(prompt) = new_prompt.or_else(|| (profile != Profile::default()).then(String::new)) else { return Err("bos") };
+            let Some(prompt) = new_prompt.or_else(|| (profile != Profile::default()).then(String::new)) else { return Err(input.at("new_prompt", "bos")) };
             if settings.characters.len() >= characters::MAX_CHARACTERS {
                 return Err("limit");
             }
@@ -432,12 +430,12 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
         };
         character.full = character.full_prompt();
     } else if new_prompt.is_some() {
-        return Err("bos");
+        return Err(input.at("new_name", "bos"));
     }
 
     // Kanal karakterleri: yalnızca seçili sohbet kanalları için; anahtar var olan bir karakteri göstermeli.
     let mut reset: Vec<u64> = Vec::new();
-    for channel in &wanted {
+    for channel in wanted {
         let key = input.raw(&format!("char_{channel}"));
         let key = if key.is_empty() {
             None
@@ -455,6 +453,18 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
     }
     settings.assignments.retain(|a| wanted.contains(&a.channel));
     settings.prune();
+    // Sunucu kişiliği değiştiyse karakteri olmayan kanallar da yeni kişilikle başlar.
+    if current.persona != settings.persona {
+        reset.extend(wanted.iter().copied().filter(|c| settings.key_of(*c).is_none()));
+    }
+    Ok(reset)
+}
+
+pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
+    let failed = failed(guild_id, "yapay zekâ ayarı");
+    let wanted = input.ids("ai_channel", &input.options.channels, "kanal")?;
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut AiSettings| apply_ai(settings, input, &wanted));
+    let mut reset = saved.await.map_err(&failed)??;
 
     let before = state.ai.channels(&state.db, guild_id).await.map_err(&failed)?;
     for channel in &wanted {
@@ -466,11 +476,6 @@ pub async fn ai_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> 
         state.ai.remove_channel(&state.db, guild_id, *channel).await.map_err(&failed)?;
         reset.push(channel.get());
     }
-    // Sunucu kişiliği değiştiyse karakteri olmayan kanallar da yeni kişilikle başlar.
-    if current.persona != settings.persona {
-        reset.extend(wanted.iter().copied().filter(|c| settings.key_of(*c).is_none()));
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
     for channel in reset {
         if let Err(e) = crate::ai::clear_history(&state.redis, ChannelId::new(channel.max(1))).await {
             warn!(channel, error = %e, "Panel: sohbet geçmişi silinemedi");
@@ -553,7 +558,7 @@ pub async fn profile_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
         return Ok(());
     }
     presence::apply_profile(&state.http, guild_id, &old, &new).await.map_err(|e| match e {
-        ProfileError::Image => "adres",
+        ProfileError::Image => input.at("", "adres"),
         ProfileError::Discord => "discord",
     })?;
     state.settings.set(&state.db, guild_id, new).await.map_err(&failed)
@@ -578,7 +583,7 @@ pub async fn presence_form(state: &WebState, csrf: &str, flash: Option<&str>) ->
         _ => "",
     };
     format!(
-        "{message}<form method=\"post\" action=\"/panel/sistem/durum\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{status}{activity}{text}\
+        "{message}<form method=\"post\" data-yerinde action=\"/panel/sistem/durum\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">{status}{activity}{text}\
          <div class=\"savebar\"><button>Durumu kaydet</button></div></form>\
          <p class=\"note\">Bütün sunucularda aynı görünür ve bot yeniden başlasa da korunur.</p>",
         csrf = escape(csrf),
@@ -598,7 +603,7 @@ pub async fn presence_save(State(state): State<WebState>, headers: HeaderMap, Fo
     }
     let back = |code: &str| Redirect::to(&format!("/panel/sistem?durum={code}")).into_response();
     let Some(new) = Presence::parse(get("status"), get("activity"), get("text")) else {
-        return back("gecersiz");
+        return back("gecersiz&alan=text");
     };
     if let Err(e) = presence::save(&state.redis, &new).await {
         warn!(error = ?e, "Panel: bot durumu kaydedilemedi");

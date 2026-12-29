@@ -249,12 +249,15 @@ async fn kapat(
     let guild_id = ctx.guild_id().ok_or_else(|| anyhow!("guild_only komut sunucu dışında çalıştı"))?;
     let data = ctx.data();
     let member = ctx.author_member().await;
+    let extras = data.settings.get::<tickets::TicketExtras>(&data.db, guild_id).await?;
     let closing = match tickets::begin_close(&data.db, guild_id, ctx.channel_id(), ctx.author().id, member.as_deref(), gerekce.as_deref()).await? {
         Ok(closing) => closing,
         Err(reason) => return reply_private(ctx, reason).await,
     };
-    let extras = data.settings.get::<tickets::TicketExtras>(&data.db, guild_id).await?;
-    ctx.say(tickets::closing_notice(ctx.author().id, extras.keep_closed)).await?;
+    // Bilet artık kapalı: bildirim gönderilemese de kapatma tamamlanır.
+    if let Err(e) = ctx.say(tickets::closing_notice(ctx.author().id, extras.keep_closed)).await {
+        tracing::warn!(channel = %ctx.channel_id(), error = %e, "Bilet kapatma bildirimi gönderilemedi");
+    }
     tickets::finish_close(ctx.serenity_context(), &data.db, &data.modlog, guild_id, ctx.channel_id(), closing, ctx.author(), &extras).await;
     Ok(())
 }

@@ -8,8 +8,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::body::{Body, HttpBody as _};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Form, Router};
@@ -42,6 +44,8 @@ pub struct WebState {
     pub tags: Arc<crate::tags::Tags>,
     pub scheduler: Arc<crate::scheduler::Scheduler>,
     pub music: crate::music::Music,
+    /// Yardımcı müzik botu (varsa).
+    pub music_helper: Option<crate::music::Music>,
     pub event_bus: tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
     /// Web doğrulamada istemci IP'si hangi kaynaktan okunur.
     pub trusted_proxy: crate::config::TrustedProxy,
@@ -54,11 +58,54 @@ pub fn router(state: WebState) -> Router {
         .route("/dogrula/{token}", get(crate::webverify::show).post(crate::webverify::submit))
         .route("/takvim/{guild}/{file}", get(calendar))
         .merge(crate::panel::router())
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::panel::history::record))
         // En büyük form (moderasyon sayfasındaki 500 kelimelik listeler; Türkçe harfler adres kodlamasında
         // 6 bayta çıkar) için yeterli; daha büyük istekler reddedilir.
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn(compress_html))
+        .layer(axum::middleware::from_fn(time_request))
         .with_state(state)
+}
+
+/// Sunucu tarafı istek süresi, rota kalıbı başına (adresin kendisi değil: anahtar ve kimlik içerir).
+async fn time_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    // Yalnız GET ve POST: uydurma yöntem adları ölçüm tablosunu şişiremesin.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .filter(|_| method == Method::GET || method == Method::POST)
+        .map(|path| format!("{method} {}", path.as_str()));
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    if let Some(route) = route {
+        crate::timings::record(crate::timings::Kind::Web, &route, started.elapsed());
+    }
+    response
+}
+
+/// HTML sayfaları sıkıştırılmış gider (durağan dosyalar zaten sıkıştırılmış durur, `panel::assets`).
+async fn compress_html(request: Request, next: Next) -> Response {
+    let accepted = crate::panel::assets::accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    let html = response.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+    // Küçük gövdede kazanç yok; HEAD cevabının gövdesi de boştur.
+    let large = response.body().size_hint().exact().is_some_and(|size| size > 1024);
+    if !(accepted && html && large) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(plain) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(gzip) = crate::panel::assets::gzip(&plain, flate2::Compression::fast()) else {
+        return Response::from_parts(parts, Body::from(plain));
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts.headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    Response::from_parts(parts, Body::from(gzip))
 }
 
 /// Tarayıcı güvenlik başlıkları: sayfa başka sitede çerçevelenemez, dış kaynak yüklenmez,
@@ -68,12 +115,13 @@ async fn security_headers(mut response: Response) -> Response {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Kendi kuralını yazan cevaplar (durağan dosyalar, rozet resimleri) dışında hiçbir şey saklanmaz.
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         // Panel: kendi betiği, Discord avatarları ve kendi adresine istekler dışında hiçbir şey yüklenmez.
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.discordapp.com;              connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.discordapp.com;              connect-src 'self'; form-action 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     response
@@ -177,8 +225,11 @@ async fn submit_form(State(state): State<WebState>, Path(token): Path<String>, F
 }
 
 async fn file(state: &WebState, guild_id: poise::serenity_prelude::GuildId, user_id: poise::serenity_prelude::UserId, why: &str, plea: &str) -> anyhow::Result<Filed> {
-    let user = state.http.get_user(user_id).await?;
     let channel = appeals::appeal_channel(&state.db, guild_id).await?;
+    if channel.is_none() {
+        return Ok(Filed::Closed);
+    }
+    let user = state.http.get_user(user_id).await?;
     appeals::file_appeal(&state.http, &state.db, guild_id, channel, &user, why, plea).await
 }
 
@@ -331,6 +382,7 @@ mod live_tests {
             tags: Arc::new(crate::tags::Tags::default()),
             scheduler: crate::scheduler::Scheduler::new(db.clone()),
             music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
+            music_helper: None,
             event_bus,
             trusted_proxy: crate::config::TrustedProxy::None,
         };
@@ -419,7 +471,14 @@ mod live_tests {
     #[ignore = "gerçek PostgreSQL + Redis gerektirir; elle çalıştırılır"]
     async fn live_panel_preview() -> anyhow::Result<()> {
         let _ = dotenvy::dotenv();
-        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        // Ayrı veritabanı: denemede kaydedilen ayarları ve yeni göçleri çalışan bot görmesin.
+        let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL")?)?;
+        let main = sqlx::PgPool::connect(url.as_str()).await?;
+        // Zaten varsa hata verir; önemli değil, bağlantı aşağıda denenir.
+        let _ = sqlx::query("CREATE DATABASE axbot_onizleme").execute(&main).await;
+        main.close().await;
+        url.set_path("axbot_onizleme");
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: url.into(), max_connections: 2 }).await?;
         let http = Arc::new(crate::net::discord_http(&std::env::var("DISCORD_TOKEN")?, crate::net::http_client()?));
         let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
         let panel = Arc::new(crate::panel::PanelInfo::new(
@@ -433,7 +492,20 @@ mod live_tests {
         let cache = Arc::new(Cache::new());
         let mut event: poise::serenity_prelude::GuildCreateEvent = serde_json::from_value(preview_guild(cache.current_user().id.get()))?;
         cache.update(&mut event);
-        let (event_bus, _) = tokio::sync::broadcast::channel(16);
+        // Canlı akış denensin diye 1 numaralı sunucuya birkaç saniyede bir örnek olay.
+        let event_bus = crate::panel::ws::event_bus();
+        tokio::spawn(async {
+            use crate::panel::RealtimeEvent as E;
+            for i in 0u64..u64::MAX {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                crate::panel::publish(match i % 4 {
+                    0 => E::MemberFlow { guild_id: 1, joined: i % 8 == 0, tag: "deneme_uye".to_owned() },
+                    1 => E::TrackChange { guild_id: 1, title: format!("Şarkı {i}"), artist: Some("Sanatçı".to_owned()) },
+                    2 => E::Ticket { guild_id: 1, ticket_id: i, status: "open".to_owned() },
+                    _ => E::Moderation { guild_id: 1, action: "🔨 Yasaklama".to_owned(), target: "<b>kotu</b>".to_owned() },
+                });
+            }
+        });
         let state = WebState {
             http,
             cache,
@@ -452,6 +524,7 @@ mod live_tests {
             tags: Arc::new(crate::tags::Tags::default()),
             scheduler: crate::scheduler::Scheduler::new(db.clone()),
             music: crate::music::Music::new(songbird::Songbird::serenity(), reqwest::Client::new()),
+            music_helper: None,
             event_bus,
             trusted_proxy: crate::config::TrustedProxy::None,
         };
@@ -479,7 +552,8 @@ mod live_tests {
             "premium_tier": 0, "preferred_locale": "tr", "nsfw_level": 0, "premium_progress_bar_enabled": false,
             "joined_at": "2026-01-01T00:00:00Z", "large": false, "unavailable": false, "member_count": 42,
             "emojis": [], "stickers": [],
-            "members": [{ "user": { "id": bot_id.to_string(), "username": "AxBot", "discriminator": "0000", "avatar": null, "bot": true }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 }], "voice_states": [], "presences": [], "threads": [],
+            "members": [{ "user": { "id": bot_id.to_string(), "username": "AxBot", "discriminator": "0000", "avatar": null, "bot": true }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 },
+                { "user": { "id": "1", "username": "Önizleme", "discriminator": "0000", "avatar": null }, "roles": ["10"], "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 }], "voice_states": [], "presences": [], "threads": [],
             "stage_instances": [], "guild_scheduled_events": [],
             "roles": [role(1, "@everyone", 0, 0, "0"), role(10, "Yönetici", 0xE5534B, 3, "8"), role(11, "Moderatör", 0x4C8DF6, 2, "0"), role(12, "Üye", 0x3FBF6F, 1, "0")],
             "channels": [

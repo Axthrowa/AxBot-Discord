@@ -1,4 +1,4 @@
-//! `/akış`: Reddit, Bluesky, Rumble, RSS ve podcast duyuruları.
+//! `/akış`: Bluesky, Rumble, RSS ve podcast duyuruları.
 
 use poise::serenity_prelude::{self as serenity, Mentionable};
 
@@ -7,7 +7,7 @@ use crate::data::Context;
 use crate::error::Error;
 use crate::feeds::{self, FeedSettings, Kind};
 
-/// Reddit, Bluesky, Rumble, RSS ve podcast duyuruları.
+/// Bluesky, Rumble, RSS ve podcast duyuruları.
 #[poise::command(
     slash_command,
     guild_only,
@@ -96,63 +96,65 @@ async fn akis_haberler(
         return Ok(());
     };
     let data = ctx.data();
-    let mut settings = (*data.settings.get::<NewsSettings>(&data.db, guild_id).await?).clone();
+    if let Some(problem) = kanal.as_ref().and_then(|channel| super::community::cannot_send(ctx, channel)) {
+        return reply_private(ctx, problem).await;
+    }
     let key = kategori.and_then(NewsChoice::key);
     let keys: Vec<&str> = match key {
         Some(k) => vec![k],
         None => CATEGORIES.iter().map(|c| c.key).collect(),
     };
-    if let Some(dil) = dil {
-        settings.output_language = dil.code().to_owned();
-    }
-    let text = match &kanal {
-        Some(channel) => {
-            if let Some(problem) = super::community::cannot_send(ctx, channel) {
-                return reply_private(ctx, problem).await;
+    let saved = data.settings.update(&data.db, guild_id, |settings: &mut NewsSettings| {
+        if let Some(dil) = dil {
+            settings.output_language = dil.code().to_owned();
+        }
+        match &kanal {
+            Some(channel) => {
+                settings.enabled = true;
+                if key.is_some() || !settings.categories.is_empty() {
+                    for k in &keys {
+                        if !settings.categories.iter().any(|c| c == k) {
+                            settings.categories.push((*k).to_owned());
+                        }
+                    }
+                }
+                match key {
+                    // Tek kategori: o kategoriye özel kanal (diğerleri kendi kanalında kalır).
+                    Some(k) if settings.channel.is_some() => {
+                        settings.channels.insert(k.to_owned(), channel.id.get());
+                    }
+                    _ => {
+                        settings.channel = Some(channel.id.get());
+                        if key.is_none() {
+                            settings.channels.clear();
+                        }
+                    }
+                }
+                let language = crate::news::language(&settings.output_language).map_or("haberin kendi dili".to_owned(), |l| format!("{} {}", l.flag, l.name));
+                format!(
+                    "📰 **{}** haberleri artık {} kanalına gelecek (dil: {language}). Yeni haber çıktıkça otomatik yazılır; \
+                     her kategoriden en yeni haber birkaç dakika içinde örnek olarak gelir. Kaynak dilleri, anahtar kelimeler, \
+                     görünüm ve günlük özet: `/panel` → **Haberler**.",
+                    keys.iter().filter_map(|k| crate::news::category(k)).map(|c| c.name).collect::<Vec<_>>().join(", "),
+                    channel.id.mention()
+                )
             }
-            settings.enabled = true;
-            if key.is_some() || !settings.categories.is_empty() {
+            None => {
+                if settings.categories.is_empty() {
+                    settings.categories = CATEGORIES.iter().map(|c| c.key.to_owned()).collect();
+                }
+                settings.categories.retain(|c| !keys.contains(&c.as_str()));
                 for k in &keys {
-                    if !settings.categories.iter().any(|c| c == k) {
-                        settings.categories.push((*k).to_owned());
-                    }
+                    settings.channels.remove(*k);
                 }
+                if settings.categories.is_empty() {
+                    settings.enabled = false;
+                }
+                "📰 Seçilen haberler kapatıldı.".to_owned()
             }
-            match key {
-                // Tek kategori: o kategoriye özel kanal (diğerleri kendi kanalında kalır).
-                Some(k) if settings.channel.is_some() => {
-                    settings.channels.insert(k.to_owned(), channel.id.get());
-                }
-                _ => {
-                    settings.channel = Some(channel.id.get());
-                    if key.is_none() {
-                        settings.channels.clear();
-                    }
-                }
-            }
-            let language = crate::news::language(&settings.output_language).map_or("haberin kendi dili".to_owned(), |l| format!("{} {}", l.flag, l.name));
-            format!(
-                "📰 **{}** haberleri artık {} kanalına gelecek (dil: {language}). Yeni haber çıktıkça otomatik yazılır; \
-                 her kategoriden en yeni haber birkaç dakika içinde örnek olarak gelir. Kaynak dilleri, anahtar kelimeler, \
-                 görünüm ve günlük özet: `/panel` → **Haberler**.",
-                keys.iter().filter_map(|k| crate::news::category(k)).map(|c| c.name).collect::<Vec<_>>().join(", "),
-                channel.id.mention()
-            )
         }
-        None => {
-            settings.categories = if settings.categories.is_empty() { CATEGORIES.iter().map(|c| c.key.to_owned()).collect() } else { settings.categories };
-            settings.categories.retain(|c| !keys.contains(&c.as_str()));
-            for k in &keys {
-                settings.channels.remove(*k);
-            }
-            if settings.categories.is_empty() {
-                settings.enabled = false;
-            }
-            "📰 Seçilen haberler kapatıldı.".to_owned()
-        }
-    };
-    data.settings.set(&data.db, guild_id, settings).await?;
-    reply_private(ctx, text).await
+    });
+    reply_private(ctx, saved.await?).await
 }
 
 type HaberOzetCacheEntry = (Vec<serenity::CreateEmbed>, Option<String>, std::time::Instant);
@@ -175,15 +177,16 @@ async fn akis_haber_ozeti(ctx: Context<'_>, #[description = "Hangi kategori"] ka
     let category = news::category(kategori.key().unwrap_or("teknoloji")).ok_or_else(|| anyhow::anyhow!("kategori yok"))?;
 
     let cache_key = format!("{guild_id}:{}:{}", category.key, settings.target_language().unwrap_or(""));
-    if let Some(entry) = HABER_OZET_CACHE.get(&cache_key) {
-        let (ref embeds, ref note, at) = *entry;
+    // Kopyalanır: kilit mesaj gönderilirken tutulursa aynı tabloya gelen başka görev iş parçacığını durdurur.
+    let cached = HABER_OZET_CACHE.get(&cache_key).map(|entry| entry.clone());
+    if let Some((embeds, note, at)) = cached {
         if at.elapsed() < HABER_OZET_CACHE_TTL {
             let mut reply = poise::CreateReply::default().allowed_mentions(serenity::CreateAllowedMentions::new());
             if let Some(note) = note {
                 reply = reply.content(note);
             }
             for embed in embeds {
-                reply = reply.embed(embed.clone());
+                reply = reply.embed(embed);
             }
             ctx.send(reply).await?;
             return Ok(());
@@ -236,7 +239,7 @@ async fn akis_ekle(
     #[description = "Kaynağın türü"]
     #[rename = "tür"]
     kind: Kind,
-    #[description = "Subreddit adı, Bluesky kullanıcı adı, Rumble kanal adı ya da https akış adresi"]
+    #[description = "Bluesky kullanıcı adı, Rumble kanal adı ya da https akış adresi"]
     #[max_length = 400]
     kaynak: String,
     #[description = "Duyuruların gönderileceği kanal"]
@@ -261,15 +264,15 @@ async fn akis_ekle(
         Err(problem) => return reply_private(ctx, format!("❌ {problem}")).await,
     };
     // Okuma sürerken liste değişmiş olabilir: güncel hâli alınır.
-    let mut settings = (*data.settings.get::<FeedSettings>(&data.db, guild_id).await?).clone();
-    if settings.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
-        return reply_private(ctx, "Bu kaynak bu kanalda zaten takip ediliyor.").await;
-    }
-    let feed = feeds::Feed { id: settings.next_id(), ..feed };
     let text = format!("✅ **{}** ({}) takip ediliyor; yeni paylaşımlar {} kanalına duyurulacak.", feed.name, kind.label(), kanal.id.mention());
-    settings.feeds.push(feed);
-    data.settings.set(&data.db, guild_id, settings).await?;
-    reply_private(ctx, text).await
+    let added = data.settings.try_update(&data.db, guild_id, |s: &mut FeedSettings| {
+        if s.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
+            return Err("Bu kaynak bu kanalda zaten takip ediliyor.");
+        }
+        s.feeds.push(feeds::Feed { id: s.next_id(), ..feed });
+        Ok(text)
+    });
+    reply_private(ctx, added.await?.unwrap_or_else(str::to_owned)).await
 }
 
 /// Takip edilen bir akışı kaldırır.
@@ -279,13 +282,17 @@ async fn akis_sil(ctx: Context<'_>, #[description = "Akışın numarası (/akı�
         return Ok(());
     };
     let data = ctx.data();
-    let mut settings = (*data.settings.get::<FeedSettings>(&data.db, guild_id).await?).clone();
-    let before = settings.feeds.len();
-    settings.feeds.retain(|f| f.id != numara);
-    if settings.feeds.len() == before {
+    let removed = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut FeedSettings| {
+            let before = s.feeds.len();
+            s.feeds.retain(|f| f.id != numara);
+            s.feeds.len() < before
+        })
+        .await?;
+    if !removed {
         return reply_private(ctx, "Bu numarada bir akış yok. `/akış liste` ile bakabilirsin.").await;
     }
-    data.settings.set(&data.db, guild_id, settings).await?;
     reply_private(ctx, "🗑️ Akış kaldırıldı.").await
 }
 

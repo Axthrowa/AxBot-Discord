@@ -169,7 +169,8 @@ async fn run(state: &WebState, guild_id: GuildId, form: &[(String, String)]) -> 
         }
         "davet" => {
             let Some(options) = Options::load(state, guild_id) else { return "hata" };
-            let input = super::plugins::Input { form: &[("kanal".to_owned(), get("kanal").to_owned())], options: &options };
+            let chosen = [("kanal".to_owned(), get("kanal").to_owned())];
+            let input = super::plugins::Input::new(&chosen, &options);
             let Ok(Some(channel)) = input.channel("kanal") else { return "davet_hata" };
             let builder = CreateInvite::new().max_age(0).max_uses(0).unique(false).audit_log_reason("Panel: sıralama sayfası daveti");
             let Ok(invite) = channel.create_invite(&state.http, builder).await else { return "davet_hata" };
@@ -181,12 +182,7 @@ async fn run(state: &WebState, guild_id: GuildId, form: &[(String, String)]) -> 
 }
 
 async fn set_invite(state: &WebState, guild_id: GuildId, code: Option<String>, done: &'static str) -> &'static str {
-    let saved = async {
-        let mut settings: LevelSettings = (*state.settings.get::<LevelSettings>(&state.db, guild_id).await?).clone();
-        settings.join_invite = code;
-        state.settings.set(&state.db, guild_id, settings).await
-    }
-    .await;
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut LevelSettings| s.join_invite = code).await;
     ok(saved, guild_id, done)
 }
 

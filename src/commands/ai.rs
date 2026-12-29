@@ -79,25 +79,29 @@ async fn karakter(
     let guild_id = guild_id(ctx)?;
     let data = ctx.data();
     let channel = ctx.channel_id();
-    let mut settings = (*data.settings.get::<AiSettings>(&data.db, guild_id).await?).clone();
-    let (key, text) = match ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        None => (None, "✅ Bu kanal varsayılan kişiliğe döndü.".to_owned()),
-        Some(name) => match settings.find_by_name(name) {
-            Some(key) => {
-                let shown = settings.resolve(&key).map_or_else(String::new, |(name, _)| name.to_owned());
-                (Some(key), format!("✅ Bu kanalda artık **{shown}** konuşuyor."))
-            }
-            None => {
-                let names: Vec<String> = settings.choices().into_iter().map(|(_, name)| name).collect();
-                return reply(ctx, format!("Böyle bir karakter yok. Seçenekler: {}", names.join(", "))).await;
-            }
-        },
+    let saved = data.settings.try_update(&data.db, guild_id, |settings: &mut AiSettings| {
+        let (key, text) = match ad.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            None => (None, "✅ Bu kanal varsayılan kişiliğe döndü.".to_owned()),
+            Some(name) => match settings.find_by_name(name) {
+                Some(key) => {
+                    let shown = settings.resolve(&key).map_or_else(String::new, |(name, _)| name.to_owned());
+                    (Some(key), format!("✅ Bu kanalda artık **{shown}** konuşuyor."))
+                }
+                None => {
+                    let names: Vec<String> = settings.choices().into_iter().map(|(_, name)| name).collect();
+                    return Err(format!("Böyle bir karakter yok. Seçenekler: {}", names.join(", ")));
+                }
+            },
+        };
+        Ok((settings.assign(channel.get(), key), text))
+    });
+    let (changed, mut text) = match saved.await? {
+        Ok(saved) => saved,
+        Err(problem) => return reply(ctx, problem).await,
     };
-    if settings.assign(channel.get(), key) {
-        data.settings.set(&data.db, guild_id, settings).await?;
+    if changed {
         ai::clear_history(&data.redis, channel).await?;
     }
-    let mut text = text;
     if !data.ai.channels(&data.db, guild_id).await?.contains(&channel) {
         text.push_str("\nℹ️ Bu kanal henüz yapay zekâ kanalı değil; `/ai kanal-ekle` ile açabilirsin.");
     }
@@ -281,14 +285,18 @@ async fn otomasyon(
     if !confirm(ctx, embed, "Kaydet").await? {
         return Ok(());
     }
-    let mut settings = (*data.settings.get::<AutomationSettings>(&data.db, guild_id).await?).clone();
-    if settings.automations.len() >= MAX_AUTOMATIONS {
+    let name = automation.name.clone();
+    let saved = data.settings.update(&data.db, guild_id, |s: &mut AutomationSettings| {
+        let room = s.automations.len() < MAX_AUTOMATIONS;
+        if room {
+            automation.id = s.next_id();
+            s.automations.push(automation);
+        }
+        room
+    });
+    if !saved.await? {
         return reply(ctx, format!("❌ En fazla {MAX_AUTOMATIONS} otomasyon olabilir.")).await;
     }
-    automation.id = settings.next_id();
-    let name = automation.name.clone();
-    settings.automations.push(automation);
-    data.settings.set(&data.db, guild_id, settings).await?;
     tracing::info!(guild = %guild_id, user = %ctx.author().id, name, "YZ otomasyonu kaydedildi");
     reply(ctx, format!("✅ **{name}** otomasyonu kaydedildi ve açık. Panel → Otomasyonlar'dan düzenleyebilir ya da kapatabilirsin.")).await
 }
@@ -525,13 +533,15 @@ async fn asistan(
             Approval::No => return Ok(()),
             Approval::Once => {}
             Approval::Always => {
-                let mut updated = (*settings).clone();
-                for step in &steps {
-                    if !updated.assistant_allowed.iter().any(|k| k == step.kind()) {
-                        updated.assistant_allowed.push(step.kind().to_owned());
-                    }
-                }
-                data.settings.set(&data.db, guild_id, updated).await?;
+                data.settings
+                    .update(&data.db, guild_id, |s: &mut AiSettings| {
+                        for step in &steps {
+                            if !s.assistant_allowed.iter().any(|k| k == step.kind()) {
+                                s.assistant_allowed.push(step.kind().to_owned());
+                            }
+                        }
+                    })
+                    .await?;
             }
         }
     }
@@ -670,17 +680,21 @@ async fn karakter_uret(
         return Ok(());
     }
     let data = ctx.data();
-    let mut settings = (*data.settings.get::<AiSettings>(&data.db, guild_id).await?).clone();
-    if settings.characters.len() >= characters::MAX_CHARACTERS {
+    let saved = data.settings.update(&data.db, guild_id, |s: &mut AiSettings| {
+        if s.characters.len() >= characters::MAX_CHARACTERS {
+            return None;
+        }
+        character.id = s.next_id();
+        if s.find_by_name(&character.name).is_some() {
+            character.name = format!("{} {}", character.name.chars().take(characters::MAX_NAME_LEN.saturating_sub(3)).collect::<String>(), character.id);
+        }
+        let name = character.name.clone();
+        s.characters.push(character);
+        Some(name)
+    });
+    let Some(name) = saved.await? else {
         return reply(ctx, format!("❌ En fazla {} özel karakter olabilir.", characters::MAX_CHARACTERS)).await;
-    }
-    if settings.find_by_name(&character.name).is_some() {
-        character.name = format!("{} {}", character.name.chars().take(characters::MAX_NAME_LEN.saturating_sub(3)).collect::<String>(), settings.next_id());
-    }
-    character.id = settings.next_id();
-    let name = character.name.clone();
-    settings.characters.push(character);
-    data.settings.set(&data.db, guild_id, settings).await?;
+    };
     reply(ctx, format!("✅ **{name}** kaydedildi. Bir kanala atamak için: `/ai karakter`.")).await
 }
 

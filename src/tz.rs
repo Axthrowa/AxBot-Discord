@@ -7,6 +7,14 @@ use sqlx::PgPool;
 
 pub const DEFAULT: Tz = chrono_tz::Europe::Istanbul;
 
+/// Türkiye saatinin UTC'den farkı (saniye); yaz saati yok.
+pub const TURKEY_OFFSET_SECS: i64 = 3 * 3600;
+
+/// Şu anki Türkiye saati. Tür `Utc` görünür ama gün, saat ve dakika Türkiye'nindir: yalnız takvim bilgisi için.
+pub fn turkey_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::seconds(TURKEY_OFFSET_SECS)
+}
+
 /// IANA adı (büyük/küçük harf fark etmez) ya da sık kullanılan Türkçe takma ad → saat dilimi.
 pub fn parse(name: &str) -> Option<Tz> {
     let name = name.trim();

@@ -110,7 +110,7 @@ async fn sayac_ekle(
     #[description = "Para (sadece 'Kripto para fiyatı' için; ör. bitcoin, ethereum, dogecoin)"]
     #[max_length = 50]
     para: Option<String>,
-    #[description = "Bluesky adı, subreddit (r/rust), Steam oyun numarası/bağlantısı ya da oyun adı; yalnız o türler için"]
+    #[description = "Bluesky adı, Steam oyun numarası/bağlantısı ya da oyun adı; yalnız o türler için"]
     #[max_length = 100]
     hesap: Option<String>,
     #[description = "Kanalın oluşturulacağı kategori"]
@@ -140,8 +140,7 @@ async fn sayac_ekle(
             StatKind::Crypto => "💰 'Kripto para fiyatı' için `para` yaz (CoinGecko adıyla: `bitcoin`, `ethereum`, `dogecoin`…).",
             StatKind::Bluesky => "🦋 'Bluesky takipçileri' için `hesap` seçeneğine Bluesky adını yaz (ör. `ad.bsky.social`).",
             StatKind::SteamPlayers => "🎮 Steam sayacı için `hesap` seçeneğine oyunun mağaza bağlantısını ya da numarasını yaz (ör. `730`).",
-            StatKind::Playing => "🎮 'Oyunu oynayan üyeler' için `hesap` seçeneğine oyun adını yaz (ör. `Minecraft`).",
-            _ => "👽 'Reddit üyeleri' için `hesap` seçeneğine subreddit adını yaz (ör. `r/rust`).",
+            _ => "🎮 'Oyunu oynayan üyeler' için `hesap` seçeneğine oyun adını yaz (ör. `Minecraft`).",
         };
         return reply_private(ctx, hint).await;
     }
@@ -179,10 +178,13 @@ async fn sayac_sil(
     kanal: serenity::GuildChannel,
 ) -> Result<(), Error> {
     let data = ctx.data();
-    if !statchannels::on_channel_deleted(&data.db, kanal.id).await? {
+    if !statchannels::list(&data.db, kanal.guild_id).await?.iter().any(|(channel, ..)| *channel == kanal.id) {
         return reply_private(ctx, "Bu bir sayaç kanalı değil.").await;
     }
-    let _ = kanal.id.delete(ctx).await;
+    if !crate::net::remove_channel(ctx.http(), kanal.id).await {
+        return reply_private(ctx, "❌ Kanal silinemedi. Botun **Kanalları Yönet** izni olduğundan emin ol ya da biraz sonra tekrar dene.").await;
+    }
+    statchannels::on_channel_deleted(&data.db, kanal.id).await?;
     reply_private(ctx, "🗑️ Sayaç kanalı silindi.").await
 }
 
@@ -304,7 +306,7 @@ async fn dg_sil(
         return reply_private(ctx, "❌ Başkasının doğum gününü silmek için 'Sunucuyu Yönet' iznin olmalı.").await;
     }
     let own = target == ctx.author().id;
-    let text = match (birthdays::remove(&ctx.data().db, guild_id, target).await?, own) {
+    let text = match (birthdays::remove(ctx.http(), &ctx.data().db, guild_id, target).await?, own) {
         (true, true) => "🗑️ Doğum günün silindi.".to_owned(),
         (true, false) => format!("🗑️ {} için kayıtlı doğum günü silindi.", target.mention()),
         (false, true) => "Kayıtlı bir doğum günün yok.".to_owned(),
@@ -451,16 +453,20 @@ pub async fn gecici_oda(
         }
     };
     data.guild_configs.set(&data.db, guild_id, Setting::TempVoiceHub(Some(hub))).await?;
+    let mut note = "";
     if panel == Some(true) {
         let (embed, components) = crate::tempvoice::build_main_hub_message();
         let msg = serenity::CreateMessage::new().embed(embed).components(components);
-        let _ = ctx.channel_id().send_message(ctx.http(), msg).await;
+        if let Err(e) = ctx.channel_id().send_message(ctx.http(), msg).await {
+            tracing::warn!(guild = %guild_id, error = %e, "Geçici oda paneli gönderilemedi");
+            note = "\n⚠️ Panel mesajı bu kanala gönderilemedi; botun buraya yazma izni olduğundan emin olup komutu yeniden kullan.";
+        }
     }
     reply_private(
         ctx,
         format!(
             "✅ {} kanalına giren üyelere kendi ses odası açılacak; oda boşalınca silinir.\n\
-             Oda sahibi `/oda isim`, `/oda limit`, `/oda kilitle`, `/oda aç` komutlarını kullanabilir.",
+             Oda sahibi `/oda isim`, `/oda limit`, `/oda kilitle`, `/oda aç` komutlarını kullanabilir.{note}",
             hub.mention()
         ),
     )
@@ -527,6 +533,7 @@ async fn oda_panel(ctx: Context<'_>) -> Result<(), Error> {
         guild_id,
         channel,
         ctx.author().id,
+        None,
     )
     .await;
     ctx.send(
@@ -551,8 +558,11 @@ async fn oda_isim(
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    channel.edit(ctx, EditChannel::new().name(name.trim())).await?;
-    reply_private(ctx, "✅ Oda adı değiştirildi. _(Discord bir kanalın adını 10 dakikada en fazla 2 kez değiştirmeye izin verir.)_").await
+    ctx.defer_ephemeral().await?;
+    match crate::tempvoice::rename(ctx.serenity_context(), channel, name.trim()).await {
+        Ok(_) => reply_private(ctx, "✅ Oda adı değiştirildi. _(Discord bir kanalın adını 10 dakikada en fazla 2 kez değiştirmeye izin verir.)_").await,
+        Err(problem) => reply_private(ctx, problem).await,
+    }
 }
 
 /// Odaya girebilecek kişi sayısını ayarlar (0 = sınırsız).
@@ -580,12 +590,7 @@ async fn oda_kilitle(ctx: Context<'_>) -> Result<(), Error> {
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    let overwrite = PermissionOverwrite {
-        allow: Permissions::empty(),
-        deny: Permissions::CONNECT,
-        kind: PermissionOverwriteType::Role(guild_id.everyone_role()),
-    };
-    channel.create_permission(ctx, overwrite).await?;
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::CONNECT, true).await?;
     reply_private(ctx, "🔒 Oda kilitlendi.").await
 }
 
@@ -596,9 +601,7 @@ async fn oda_ac(ctx: Context<'_>) -> Result<(), Error> {
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    channel
-        .delete_permission(ctx, PermissionOverwriteType::Role(guild_id.everyone_role()))
-        .await?;
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::CONNECT, false).await?;
     reply_private(ctx, "🔓 Oda herkese açıldı.").await
 }
 
@@ -621,9 +624,8 @@ async fn oda_sahiplen(ctx: Context<'_>) -> Result<(), Error> {
         return reply_private(ctx, "Oda sahibi hâlâ odada; sahiplenemezsin.").await;
     }
     let user = ctx.author().id;
-    let manage = Permissions::VIEW_CHANNEL | Permissions::CONNECT | Permissions::SPEAK | Permissions::MANAGE_CHANNELS | Permissions::MOVE_MEMBERS;
     channel
-        .create_permission(ctx, PermissionOverwrite { allow: manage, deny: Permissions::empty(), kind: PermissionOverwriteType::Member(user) })
+        .create_permission(ctx, PermissionOverwrite { allow: ROOM_MANAGE, deny: Permissions::empty(), kind: PermissionOverwriteType::Member(user) })
         .await?;
     if let Some(old) = owner {
         let _ = channel.delete_permission(ctx, PermissionOverwriteType::Member(old)).await;
@@ -739,11 +741,7 @@ async fn yt_liste(ctx: Context<'_>) -> Result<(), Error> {
 
 // ===================== Geçici oda: ek komutlar =====================
 
-const ROOM_MANAGE: Permissions = Permissions::VIEW_CHANNEL
-    .union(Permissions::CONNECT)
-    .union(Permissions::SPEAK)
-    .union(Permissions::MANAGE_CHANNELS)
-    .union(Permissions::MOVE_MEMBERS);
+use crate::tempvoice::ROOM_MANAGE;
 
 /// Hedef, oda sahibinin işlem yapabileceği biri mi? Değilse açıklama döner.
 fn room_target_problem(ctx: Context<'_>, target: &serenity::User) -> Option<&'static str> {
@@ -818,27 +816,13 @@ async fn oda_goster(ctx: Context<'_>) -> Result<(), Error> {
     set_room_visibility(ctx, true).await
 }
 
-/// @everyone için "Kanalı Gör" iznini değiştirir; kilit (Bağlan yasağı) olduğu gibi korunur.
+/// "Kanalı Gör" iznini değiştirir; kilit (Bağlan yasağı) olduğu gibi korunur.
 async fn set_room_visibility(ctx: Context<'_>, visible: bool) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let Some(channel) = my_room(ctx, true).await? else {
         return Ok(());
     };
-    let everyone = PermissionOverwriteType::Role(guild_id.everyone_role());
-    let locked = ctx.guild().is_some_and(|g| {
-        g.channels.get(&channel).is_some_and(|c| {
-            c.permission_overwrites.iter().any(|o| o.kind == everyone && o.deny.contains(Permissions::CONNECT))
-        })
-    });
-    let mut deny = if locked { Permissions::CONNECT } else { Permissions::empty() };
-    if !visible {
-        deny |= Permissions::VIEW_CHANNEL;
-    }
-    if deny.is_empty() {
-        channel.delete_permission(ctx, everyone).await?;
-    } else {
-        channel.create_permission(ctx, PermissionOverwrite { allow: Permissions::empty(), deny, kind: everyone }).await?;
-    }
+    crate::tempvoice::set_closed(ctx.serenity_context(), guild_id, channel, Permissions::VIEW_CHANNEL, !visible).await?;
     reply_private(ctx, if visible { "👁️ Oda yeniden herkese görünür." } else { "🙈 Oda gizlendi." }).await
 }
 

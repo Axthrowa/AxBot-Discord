@@ -112,7 +112,7 @@ pub async fn run(State(state): State<WebState>, headers: HeaderMap, Path(guild):
     let Some(options) = Options::load(&state, guild_id) else {
         return super::pages::forbidden();
     };
-    let input = Input { form: &form, options: &options };
+    let input = Input::new(&form, &options);
     let result = match input.raw("wizard") {
         "setup" => setup(&state, guild_id, &input).await,
         "revert" => revert(&state, guild_id).await,
@@ -167,6 +167,12 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
                 kind: PermissionOverwriteType::Role(everyone),
             },
             PermissionOverwrite { allow: Permissions::empty(), deny: Permissions::VIEW_CHANNEL, kind: PermissionOverwriteType::Role(role) },
+            // @everyone yazamaz: botun kendi izni olmazsa doğrulama mesajını o da gönderemezdi.
+            PermissionOverwrite {
+                allow: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::EMBED_LINKS,
+                deny: Permissions::empty(),
+                kind: PermissionOverwriteType::Member(state.cache.current_user().id),
+            },
         ];
         let channel = guild_id
             .create_channel(http, CreateChannel::new("doğrulama").kind(ChannelType::Text).permissions(overwrites).audit_log_reason(REASON))
@@ -175,22 +181,27 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
         record.created_channel = Some(channel.id.get());
     }
     // 3. İzinler: önce rol @everyone'ın izinlerini alır, sonra @everyone görmeyi kaybeder (kimse kilitli kalmasın).
-    if input.checked("wz_gizle") && record.everyone_before.is_none() {
-        let (everyone, current) = state
+    // Eski izinler değiştirmeden ÖNCE kaydedilir: istek yarıda kalsa da "Geri al" onları bilir, sihirbaz da kaldığı yerden sürer.
+    if input.checked("wz_gizle") {
+        let (now, current) = state
             .cache
             .guild(guild_id)
             .and_then(|g| Some((g.roles.get(&guild_id.everyone_role())?.permissions, g.roles.get(&role)?.permissions)))
             .ok_or("hata")?;
-        guild_id
-            .edit_role(http, role, EditRole::new().permissions(current | everyone).audit_log_reason(REASON))
-            .await
-            .map_err(|e| code(&e))?;
-        record.role_before = Some(current.bits());
-        guild_id
-            .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(everyone - Permissions::VIEW_CHANNEL).audit_log_reason(REASON))
-            .await
-            .map_err(|e| code(&e))?;
-        record.everyone_before = Some(everyone.bits());
+        if record.everyone_before.is_none() || now.contains(Permissions::VIEW_CHANNEL) {
+            let everyone = record.everyone_before.map_or(now, Permissions::from_bits_truncate);
+            record.everyone_before = Some(everyone.bits());
+            record.role_before.get_or_insert(current.bits());
+            save(state, guild_id, record).await?;
+            guild_id
+                .edit_role(http, role, EditRole::new().permissions(current | everyone).audit_log_reason(REASON))
+                .await
+                .map_err(|e| code(&e))?;
+            guild_id
+                .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(everyone - Permissions::VIEW_CHANNEL).audit_log_reason(REASON))
+                .await
+                .map_err(|e| code(&e))?;
+        }
     }
     // 4. Doğrula butonlu mesaj.
     if input.checked("wz_yayinla") && record.panel.is_none() {
@@ -205,14 +216,26 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
     if input.checked("wz_ver") {
         let http = state.http.clone();
         tokio::spawn(async move {
-            let (mut given, mut failed) = (0u32, 0u32);
+            let (mut given, mut failed, mut unread) = (0u32, 0u32, 0u32);
             let mut members = std::pin::pin!(guild_id.members_iter(&http));
             while let Some(member) = members.next().await {
-                let Ok(member) = member else { break };
+                // Rolü almayan üye kanalları göremez: okunamayan sayfa yeniden istenir.
+                let member = match member {
+                    Ok(member) => member,
+                    Err(_) if unread < 10 => {
+                        unread += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(guild = %guild_id, given, error = %e, "Doğrulama sihirbazı: üye listesi okunamadı; kalan üyelere rol verilmedi");
+                        return;
+                    }
+                };
                 if member.user.bot || member.roles.contains(&role) {
                     continue;
                 }
-                match http.add_member_role(guild_id, member.user.id, role, Some(REASON)).await {
+                match crate::net::twice(|| http.add_member_role(guild_id, member.user.id, role, Some(REASON))).await {
                     Ok(()) => given += 1,
                     Err(_) => failed += 1,
                 }
@@ -223,15 +246,18 @@ async fn steps(state: &WebState, guild_id: GuildId, input: &Input<'_>, record: &
     Ok(if input.checked("wz_ver") { "sz_ok_arka" } else { "sz_ok" })
 }
 
+/// Silme sonucu: zaten yoksa da tamamdır.
+fn removed<T>(result: serenity::Result<T>) -> Result<(), &'static str> {
+    match result {
+        Err(e) if !crate::net::missing(&e) => Err(code(&e)),
+        _ => Ok(()),
+    }
+}
+
 async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'static str> {
     let http = &state.http;
     let mut record = state.settings.get::<VerifySetup>(&state.db, guild_id).await.map(|r| (*r).clone()).map_err(|_| "hata")?;
     let result = async {
-        if let Some((channel, message)) = record.panel {
-            // Mesaj elle silinmiş olabilir; geri almayı durdurmaz.
-            let _ = ChannelId::new(channel).delete_message(http, MessageId::new(message)).await;
-            record.panel = None;
-        }
         if let Some(bits) = record.everyone_before {
             guild_id
                 .edit_role(http, guild_id.everyone_role(), EditRole::new().permissions(Permissions::from_bits_truncate(bits)).audit_log_reason(REASON))
@@ -240,7 +266,8 @@ async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'s
             record.everyone_before = None;
         }
         if let Some(role) = record.created_role {
-            let _ = guild_id.delete_role(http, RoleId::new(role)).await;
+            // Silinemeyen rol kayıtta kalır; "Geri al" yeniden kullanılabilir.
+            removed(guild_id.delete_role(http, RoleId::new(role)).await)?;
             let math = state.configs.get(&state.db, guild_id).await.map(|c| c.verify_math).unwrap_or(false);
             state.configs.set(&state.db, guild_id, Setting::Verify(None, math)).await.map_err(|_| "hata")?;
             record.created_role = None;
@@ -254,8 +281,12 @@ async fn revert(state: &WebState, guild_id: GuildId) -> Result<&'static str, &'s
             }
             record.role_before = None;
         }
+        if let Some((channel, message)) = record.panel {
+            removed(ChannelId::new(channel).delete_message(http, MessageId::new(message)).await)?;
+            record.panel = None;
+        }
         if let Some(channel) = record.created_channel {
-            let _ = ChannelId::new(channel).delete(http).await;
+            removed(ChannelId::new(channel).delete(http).await)?;
             record.created_channel = None;
         }
         Ok("sz_geri")

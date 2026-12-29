@@ -19,6 +19,8 @@ use tracing::{info, warn};
 
 const LIST_URL: &str = "https://raw.githubusercontent.com/nikolaischunk/discord-phishing-links/main/domain-list.json";
 const REFRESH: Duration = Duration::from_secs(6 * 3600);
+/// İndirilemeyen liste bu kadar sonra yeniden denenir (açılışta ağ yoksa kural saatlerce boş listeyle kalmasın).
+const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Bu süredir güncellenemeyen liste panelde "eski" diye gösterilir.
 const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -135,7 +137,8 @@ async fn any_guild_enabled(db: &PgPool) -> anyhow::Result<bool> {
     Ok(enabled)
 }
 
-async fn refresh(db: &PgPool, client: &reqwest::Client) {
+/// Liste güncelse (ya da gerekmiyorsa) `true`; `false` ise kısa süre sonra yeniden denenir.
+async fn refresh(db: &PgPool, client: &reqwest::Client) -> bool {
     match any_guild_enabled(db).await {
         Ok(true) => {}
         Ok(false) => {
@@ -143,19 +146,23 @@ async fn refresh(db: &PgPool, client: &reqwest::Client) {
                 info!("Hiçbir sunucuda dolandırıcı bağlantı kuralı açık değil; liste bellekten atıldı");
             }
             store(HashSet::new(), None);
-            return;
+            return true;
         }
         Err(e) => {
             warn!(error = ?e, "Dolandırıcı bağlantı kuralı sorgulanamadı; liste olduğu gibi kalıyor");
-            return;
+            return false;
         }
     }
     match fetch(client).await {
         Ok(set) => {
             info!(domains = set.len(), "Oltalama alan adı listesi güncellendi");
             store(set, Some(Instant::now()));
+            true
         }
-        Err(e) => warn!(error = ?e, "Oltalama listesi indirilemedi; eski liste kullanılmaya devam ediyor"),
+        Err(e) => {
+            warn!(error = ?e, "Oltalama listesi indirilemedi; eski liste kullanılmaya devam ediyor");
+            false
+        }
     }
 }
 
@@ -169,7 +176,11 @@ pub fn spawn(db: PgPool, client: reqwest::Client) {
                 _ = ticker.tick() => {}
                 () = WAKE.notified() => {}
             }
-            crate::supervise::round("oltalama listesi", Duration::from_secs(120), refresh(&db, &client)).await;
+            let mut done = false;
+            crate::supervise::round("oltalama listesi", Duration::from_secs(120), async { done = refresh(&db, &client).await }).await;
+            if !done {
+                ticker.reset_after(RETRY);
+            }
         }
     });
 }

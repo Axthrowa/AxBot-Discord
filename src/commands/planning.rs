@@ -77,7 +77,7 @@ async fn etkinlik_olustur(
     // Başlık ve açıklama herkese gösterileceği için sunucunun kelime filtresinden geçer.
     let slot_names: Vec<&str> = slots.iter().map(|s| s.name.as_str()).collect();
     let text = format!("{title} {} {}", description.as_deref().unwrap_or_default(), slot_names.join(" "));
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &text).await {
+    if data.automod.has_profanity(&data.db, guild_id, &text).await {
         return reply_private(ctx, "Başlık ya da açıklama sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     ctx.defer_ephemeral().await?;
@@ -161,7 +161,7 @@ async fn etkinlik_zaman_bul(
         Ok(_) => return reply_private(ctx, "2 ile 10 arasında farklı zaman yaz.").await,
         Err(bad) => return reply_private(ctx, format!("`{bad}` okunamadı ya da geçmiş/bir yıldan uzak. Biçim: `25.12 20:00, 26.12 21:00`")).await,
     };
-    if data.automod.has_profanity(&data.db, &data.redis, guild_id, &title).await {
+    if data.automod.has_profanity(&data.db, guild_id, &title).await {
         return reply_private(ctx, "Başlık sunucunun yasaklı kelimelerini içeriyor.").await;
     }
     ctx.defer_ephemeral().await?;
@@ -187,17 +187,21 @@ async fn etkinlik_takvim(
     let Some(base) = data.public_url.public() else {
         return reply_private(ctx, "Takvim bağlantısı için panelin internetten erişilen bir `https://` adresi olmalı (WEB_PUBLIC_URL).").await;
     };
-    let mut settings = (*data.settings.get::<EventSettings>(&data.db, guild_id).await?).clone();
-    if settings.ical_token.is_empty() || renew.unwrap_or(false) {
-        settings.ical_token = uuid::Uuid::new_v4().simple().to_string();
-        data.settings.set(&data.db, guild_id, settings.clone()).await?;
-    }
+    let token = data
+        .settings
+        .update(&data.db, guild_id, |s: &mut EventSettings| {
+            if s.ical_token.is_empty() || renew.unwrap_or(false) {
+                s.ical_token = uuid::Uuid::new_v4().simple().to_string();
+            }
+            s.ical_token.clone()
+        })
+        .await?;
     reply_private(
         ctx,
         format!(
             "📆 Takvim bağlantısı (gizli tut; bilen herkes etkinlik listesini görür):\n<{base}/takvim/{guild_id}/{}.ics>\n\
              Google Takvim → Diğer takvimler → **URL ile** ekle. Sızdıysa `/etkinlik takvim yenile:True`.",
-            settings.ical_token
+            token
         ),
     )
     .await
@@ -236,7 +240,7 @@ async fn yedek_al(
         return reply_private(ctx, format!("En fazla {} yedek tutulur; önce `/yedek sil` ile birini kaldır.", backup::MAX_BACKUPS)).await;
     }
     let cache = &ctx.serenity_context().cache;
-    let Some(mut snapshot) = backup::take(cache, guild_id) else {
+    let Some(mut snapshot) = backup::take_lasting(cache, db, guild_id).await? else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
     ctx.defer_ephemeral().await?;
@@ -369,7 +373,7 @@ async fn yedek_yukle(
         let bot = cache.current_user().id;
         cache.guild(guild_id).and_then(|g| g.members.get(&bot).map(|me| g.member_permissions(me))).unwrap_or_else(serenity::Permissions::empty)
     };
-    let Some(done) = backup::restore(ctx.http(), cache, guild_id, &snapshot, bot_permissions).await else {
+    let Some(done) = backup::restore(ctx.http(), guild_id, &snapshot, bot_permissions).await else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
     tracing::info!(guild = %guild_id, user = %ctx.author().id, backup = numara, roles = done.roles, channels = done.channels, failed = done.failed, "Yedek geri yüklendi");
@@ -413,17 +417,15 @@ async fn sablon_olustur(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let Some(snapshot) = backup::take(&ctx.serenity_context().cache, guild_id) else {
+    let Some(snapshot) = backup::take_lasting(&ctx.serenity_context().cache, &ctx.data().db, guild_id).await? else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
-    let safe_settings = crate::panel::transfer::export_safe_settings(&ctx.data().db, guild_id).await.ok();
     let tmpl = backup::ServerTemplate {
         id: backup::generate_template_id(),
         name: ad.trim().to_owned(),
         description: aciklama.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty()),
         category: kategori.map(|k| k.trim().to_lowercase()).unwrap_or_else(|| "genel".to_owned()),
         snapshot,
-        settings: safe_settings,
     };
     let template_id = backup::save_template(&ctx.data().db, Some(guild_id), Some(ctx.author().id), &tmpl).await?;
     reply_private(
@@ -500,15 +502,18 @@ async fn sablon_yukle(
     };
 
     let _ = backup::get_template(db, kod.trim()).await;
-    let Some(done) = backup::restore(ctx.http(), cache, guild_id, &tmpl.snapshot, bot_permissions).await else {
+    let Some(done) = backup::restore(ctx.http(), guild_id, &tmpl.snapshot, bot_permissions).await else {
         return reply_private(ctx, "Sunucu bilgisi okunamadı, biraz sonra tekrar dene.").await;
     };
 
     reply_private(
         ctx,
         format!(
-            "♻️ **{}** şablonu uygulandı: **{}** rol, **{}** kanal oluşturuldu (kanal izin ezmeleri uygulandı).",
-            tmpl.name, done.roles, done.channels
+            "♻️ **{}** şablonu uygulandı: **{}** rol, **{}** kanal oluşturuldu (kanal izin ezmeleri uygulandı).{}",
+            tmpl.name,
+            done.roles,
+            done.channels,
+            if done.failed > 0 { format!(" {} öğe oluşturulamadı; komutu yeniden kullanırsan yalnız eksikler denenir.", done.failed) } else { String::new() }
         ),
     )
     .await
@@ -532,8 +537,7 @@ async fn sablon_bilgi(
         .field("Kod", format!("`{}`", tmpl.id), true)
         .field("Kategori", format!("`{}`", tmpl.category), true)
         .field("Rol Sayısı", tmpl.snapshot.roles.len().to_string(), true)
-        .field("Kanal Sayısı", tmpl.snapshot.channels.len().to_string(), true)
-        .field("Ayarlar", if tmpl.settings.is_some() { "✅ Var" } else { "❌ Yok" }, true);
+        .field("Kanal Sayısı", tmpl.snapshot.channels.len().to_string(), true);
 
     ctx.send(CreateReply::default().embed(embed).ephemeral(true)).await?;
     Ok(())

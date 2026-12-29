@@ -25,17 +25,23 @@ use crate::music::Music;
 
 pub const PREFIX: &str = "seslikomut:";
 const MAX_DURATION: Duration = Duration::from_secs(3 * 3600);
-/// 20 ms'lik tık: 35 tık (0,7 sn) sessizlik konuşmayı bitirir.
-const END_SILENCE_TICKS: u32 = 35;
+/// 20 ms'lik tık: 30 tık (0,6 sn) sessizlik konuşmayı bitirir.
+const END_SILENCE_TICKS: u32 = 30;
 const SAMPLE_RATE: usize = 48_000;
 const MIN_SAMPLES: usize = SAMPLE_RATE * 3 / 10;
-const MAX_SAMPLES: usize = SAMPLE_RATE * 8;
+/// Komutlar kısa; mikrofon susmasa da en geç 6 sn'de çözülür.
+const MAX_SAMPLES: usize = SAMPLE_RATE * 6;
+/// Ortalama genliği bunun altındaki dilim sessiz sayılır: mikrofon gürültüsü paket göndermeye devam
+/// etse de konuşmanın bittiği anlaşılır (yoksa her konuşma 6 sn'yi bekler).
+/// shortcut: sabit eşik; kısık mikrofonlu üye kesik duyulursa kişiye göre (gürültü tabanı) ayarlanmalı.
+const LOUD_LEVEL: i64 = 200;
 /// Sunucu başına aynı anda çözülen konuşma; fazlası atılır (kuyruk birikip komutlar gecikmesin).
 const MAX_PARALLEL: usize = 2;
 const STT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Whisper'a örnek: çağrı sözcüğünü ve komutları doğru yazsın.
-const STT_PROMPT: &str = "Ax geç. Ax durdur. Ax devam et. Bot sesi kıs. Ax tarkan çal.";
-const WAKE_WORDS: [&str; 4] = ["ax", "aks", "axe", "bot"];
+const STT_PROMPT: &str = "Ax, geç. Ax, durdur. Ax, devam et. Ax, sesi kıs. Ax, sesi aç. Ax, tarkan çal.";
+/// Whisper "Ax"ı farklı yazabiliyor (küçük modelde "X.", "Eks", "Bat").
+const WAKE_WORDS: [&str; 8] = ["ax", "aks", "axe", "eks", "ex", "x", "bot", "bat"];
 const VOLUME_STEP: f32 = 0.1;
 const MAX_VOLUME: f32 = 1.5;
 
@@ -173,11 +179,25 @@ pub fn consent(guild: GuildId, user: UserId, join: bool) -> Result<(), &'static 
 }
 
 /// Bir tıktaki sesler eklenir; biten (sessizlik ya da süre sınırı) ve yeterince uzun konuşmalar döner.
+fn is_loud(pcm: &[i16]) -> bool {
+    let sum: i64 = pcm.iter().map(|&s| i64::from(s).abs()).sum();
+    !pcm.is_empty() && sum / pcm.len() as i64 >= LOUD_LEVEL
+}
+
 fn step(speech: &mut HashMap<UserId, Speech>, heard: &HashMap<UserId, &[i16]>) -> Vec<(UserId, Vec<i16>)> {
     for (user, pcm) in heard {
-        let entry = speech.entry(*user).or_default();
-        entry.pcm.extend_from_slice(pcm);
-        entry.quiet = 0;
+        let loud = is_loud(pcm);
+        match speech.get_mut(user) {
+            Some(entry) => {
+                entry.pcm.extend_from_slice(pcm);
+                entry.quiet = if loud { 0 } else { entry.quiet + 1 };
+            }
+            // Konuşma yalnızca gerçek sesle başlar (gürültü dilimi yeni konuşma açmaz).
+            None if loud => {
+                speech.insert(*user, Speech { pcm: pcm.to_vec(), quiet: 0 });
+            }
+            None => {}
+        }
     }
     for (user, entry) in speech.iter_mut() {
         if !heard.contains_key(user) {
@@ -229,17 +249,34 @@ fn normalize(text: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Cümle çağrı sözcüğüyle başlıyorsa geri kalanı ("hey ax, geç" → "geç"); değilse `None` (bota değil).
-fn command_text(text: &str) -> Option<String> {
+/// Çağrı sözcüğünden sonra gelen parçalar ("tamam ax sesi kıs" → ["sesi kıs"]); her çağrı sözcüğü yeni
+/// parça başlatır ("ax geç ax geç" → iki "geç"). Mikrofon susmazsa konuşma 8 sn'lik tek parça gelir;
+/// komut cümlenin ortasında da kalabilir. İkinci değer: cümle çağrı sözcüğüyle mi başladı (yalnız o
+/// zaman "anlamadım" denir; sohbette geçen "bot" sözcüğüne cevap verilmez).
+fn commands(text: &str) -> (Vec<String>, bool) {
     let normalized = normalize(text);
-    let mut words = normalized.split(' ').skip_while(|w| matches!(*w, "hey" | "hadi" | "ey"));
-    let wake = words.next()?;
-    if !WAKE_WORDS.contains(&wake) {
-        return None;
+    // Dolgu sözcükleri ("sesi biraz kıs", "hadi şunu geç") komutu bozmasın.
+    let words: Vec<&str> = normalized.split(' ').filter(|w| !matches!(*w, "" | "lütfen" | "biraz" | "şunu" | "hadi")).collect();
+    let starts = words.iter().find(|w| !matches!(**w, "hey" | "hadi" | "ey" | "tamam")).is_some_and(|w| WAKE_WORDS.contains(w));
+    let mut parts: Vec<Vec<String>> = Vec::new();
+    for word in words {
+        if WAKE_WORDS.contains(&word) {
+            parts.push(Vec::new());
+        } else if let Some(rest) = glued(word) {
+            parts.push(vec![rest]);
+        } else if let Some(part) = parts.last_mut() {
+            part.push(word.to_owned());
+        }
     }
-    // Whisper belirsiz seste aynı cümleyi tekrarlayabilir ("ax geç ax geç …"): ilk komut alınır.
-    let rest: Vec<&str> = words.take_while(|w| !WAKE_WORDS.contains(w)).filter(|w| *w != "lütfen").collect();
-    Some(rest.join(" "))
+    (parts.into_iter().map(|p| p.join(" ")).collect(), starts)
+}
+
+/// Bitişik duyulan "Ax sesi aç": Whisper "aksesi" / "axesi" yazar. "Ax"ın "s"si sonraki sözcüğe geçer.
+fn glued(word: &str) -> Option<String> {
+    if let Some(rest) = word.strip_prefix("aks").filter(|r| r.chars().count() >= 2) {
+        return Some(format!("s{rest}"));
+    }
+    word.strip_prefix("ax").filter(|r| r.chars().count() >= 2).map(|rest| format!("s{rest}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,7 +298,8 @@ enum Fixed {
 /// Söyleniş → komut (normalize edilmiş, tam eşleşme).
 const FIXED: &[(Fixed, &[&str])] = &[
     (Fixed::Pause, &["durdur", "duraklat", "dur", "bekle", "müziği durdur", "şarkıyı durdur"]),
-    (Fixed::Resume, &["devam", "devam et", "devam ettir", "sürdür", "oynat", "müziğe devam"]),
+    // "sürdür" yok: hata payıyla "durdur"a karışır (zıt anlam).
+    (Fixed::Resume, &["devam", "devam et", "devam ettir", "oynat", "müziğe devam"]),
     (Fixed::Skip, &["geç", "atla", "sonraki", "sıradaki", "sonraki şarkı", "şarkıyı geç", "şarkıyı atla", "diğer şarkı"]),
     (Fixed::Previous, &["önceki", "önceki şarkı", "geri", "geri dön", "öncekine dön"]),
     (Fixed::VolumeUp, &["sesi aç", "sesi yükselt", "sesi artır", "sesi arttır", "yükselt", "daha yüksek"]),
@@ -285,20 +323,71 @@ enum Intent {
     Ask(String),
 }
 
+/// Türkçe harfler sadeleşir, boşluk atılır ("Devam eti" ile "devam et" karşılaştırılabilsin).
+fn fold(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            'ç' => 'c',
+            'ğ' => 'g',
+            'ı' => 'i',
+            'ö' => 'o',
+            'ş' => 's',
+            'ü' => 'u',
+            // Whisper bazen "ı" yerine "ý" yazıyor ("sesi kýs").
+            'ý' => 'i',
+            c => c,
+        })
+        .collect()
+}
+
+/// Harf düzeyinde düzenleme uzaklığı (Levenshtein).
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(prev + usize::from(ca != *cb));
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// Duyulanın söylenişe uzaklığı, hata payı içindeyse. Pay: 3 harfe kadar yalnız Türkçe harf farkı
+/// ("gec" = "geç"), 4-6 harfte 1, daha uzunda 2 harf (küçük model "devam eti", "zaret", "sesekos" yazabiliyor).
+fn closeness(heard: &str, phrase: &str) -> Option<usize> {
+    let phrase = fold(phrase);
+    let allowed = match phrase.chars().count() {
+        0..=3 => 0,
+        4..=6 => 1,
+        _ => 2,
+    };
+    Some(distance(&fold(heard), &phrase)).filter(|d| *d <= allowed)
+}
+
 fn intent(command: &str) -> Option<Intent> {
-    if let Some((fixed, _)) = FIXED.iter().find(|(_, phrases)| phrases.contains(&command)) {
-        return Some(Intent::Fixed(*fixed));
+    let fixed = FIXED
+        .iter()
+        .flat_map(|(fixed, phrases)| phrases.iter().filter_map(move |p| closeness(command, p).map(|d| (d, *fixed))))
+        .min_by_key(|(d, _)| *d);
+    if let Some((_, fixed)) = fixed {
+        return Some(Intent::Fixed(fixed));
     }
     let words: Vec<&str> = command.split(' ').filter(|w| !w.is_empty()).collect();
     let (first, last) = (words.first()?, words.last()?);
+    let is_play = |w: &str| PLAY_WORDS.iter().any(|p| fold(p) == fold(w));
     if words.len() >= 2 {
-        if *first == "sor" {
+        if fold(first) == "sor" {
             return Some(Intent::Ask(words[1..].join(" ")));
         }
-        if PLAY_WORDS.contains(first) {
+        if is_play(first) {
             return Some(Intent::Play(words[1..].join(" ")));
         }
-        if PLAY_WORDS.contains(last) {
+        if is_play(last) {
             return Some(Intent::Play(words[..words.len() - 1].join(" ")));
         }
     }
@@ -335,7 +424,7 @@ impl EventHandler for Listener {
                     _ => Vec::new(),
                 };
                 for (user, pcm) in done {
-                    tokio::spawn(handle(Arc::clone(&session), self.guild, user, pcm));
+                    tokio::spawn(handle(Arc::clone(&session), self.guild, user, pcm, std::time::Instant::now()));
                 }
             }
             EventContext::DriverDisconnect(_) => {
@@ -385,7 +474,8 @@ async fn transcribe(engine: &Engine, wav: Vec<u8>) -> anyhow::Result<String> {
     Ok(reply.text.trim().to_owned())
 }
 
-async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i16>) {
+/// `ended`: konuşmanın bittiği an (süre ölçümü için).
+async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i16>, ended: std::time::Instant) {
     let (Some(engine), Ok(_permit)) = (ENGINE.get(), session.busy.try_acquire()) else {
         debug!(guild = %guild, "Sesli komut meşgul; konuşma atlandı");
         return;
@@ -397,15 +487,24 @@ async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i1
             return;
         }
     };
-    let Some(command) = command_text(&text) else {
+    let stt_ms = ended.elapsed().as_millis();
+    let (parts, starts) = commands(&text);
+    if parts.is_empty() {
         return;
-    };
-    let result = match intent(&command) {
+    }
+    let result = match parts.iter().find_map(|p| intent(p)) {
         Some(intent) => run(&session, engine, guild, user, intent).await.unwrap_or_else(|e| {
             warn!(guild = %guild, error = ?e, "Sesli komut çalıştırılamadı");
             "❌ Komut çalıştırılamadı.".to_owned()
         }),
-        None => "❓ Anlamadım. Örnek: *Ax geç*, *Ax durdur*, *Ax sesi kıs*, *Ax tarkan çal*, *Ax sor …*".to_owned(),
+        None => {
+            // Söyleniş listesini gerçek hatalara göre genişletmek için.
+            info!(guild = %guild, heard = %text, "Sesli komut anlaşılamadı");
+            if !starts {
+                return;
+            }
+            "❓ Anlamadım. Örnek: *Ax geç*, *Ax durdur*, *Ax sesi kıs*, *Ax tarkan çal*, *Ax sor …*".to_owned()
+        }
     };
     let heard: String = text.chars().take(200).collect();
     let message = serenity::CreateMessage::new()
@@ -414,6 +513,9 @@ async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i1
     if let Err(e) = session.text_channel.send_message(&session.ctx.http, message).await {
         warn!(guild = %guild, error = %e, "Sesli komut cevabı gönderilemedi");
     }
+    // Hız ölçümü: konuşma sonundan yazıya çevrilene ve cevap gönderilene kadar (öncesinde 0,6 sn sessizlik beklenir).
+    let audio_ms = pcm.len() * 1000 / SAMPLE_RATE;
+    info!(guild = %guild, heard = %text, audio_ms, stt_ms, total_ms = ended.elapsed().as_millis(), "Sesli komut");
 }
 
 async fn run(session: &Session, engine: &Engine, guild: GuildId, user: UserId, intent: Intent) -> anyhow::Result<String> {
@@ -488,7 +590,7 @@ async fn run_fixed(session: &Session, guild: GuildId, fixed: Fixed) -> anyhow::R
             "🔀 Sıra karıştırıldı."
         }
         Fixed::Loop => {
-            if current.get_info().await?.loops != LoopState::default() {
+            if crate::music::track_state(&current).await?.loops != LoopState::default() {
                 current.disable_loop()?;
                 "🔁 Tekrar kapandı."
             } else {
@@ -555,13 +657,24 @@ mod tests {
 
     #[test]
     fn needs_the_wake_word() {
-        assert_eq!(command_text("Ax, geç."), Some("geç".to_owned()));
-        assert_eq!(command_text("Hey AKS sesi KIS lütfen!"), Some("sesi kıs".to_owned()));
-        assert_eq!(command_text("Bot durdur"), Some("durdur".to_owned()));
-        assert_eq!(command_text("Ax geç. Ax geç. Ax geç geç geç"), Some("geç".to_owned()));
-        assert_eq!(command_text("şarkıyı geç"), None);
-        assert_eq!(command_text("Altyazı M.K."), None);
-        assert_eq!(command_text(""), None);
+        let first = |text: &str| commands(text).0.into_iter().next();
+        assert_eq!(first("Ax, geç."), Some("geç".to_owned()));
+        assert_eq!(first("Hey AKS sesi KIS lütfen!"), Some("sesi kıs".to_owned()));
+        assert_eq!(first("Bot durdur"), Some("durdur".to_owned()));
+        assert_eq!(first("Ax geç. Ax geç. Ax geç geç geç"), Some("geç".to_owned()));
+        assert_eq!(first("şarkıyı geç"), None);
+        assert_eq!(first("Altyazı M.K."), None);
+        assert_eq!(first(""), None);
+        // Bitişik: "Aksesi aç", "Axesi kıs".
+        assert_eq!(first("Aksesi aç."), Some("sesi aç".to_owned()));
+        assert_eq!(first("Axesi kıs"), Some("sesi kıs".to_owned()));
+        // Mikrofon susmayınca komut uzun konuşmanın ortasında kalır.
+        let (parts, starts) = commands("tamam şimdi şarkı güzel ax sesi biraz kıs lütfen");
+        assert_eq!(parts, vec!["sesi kıs".to_owned()]);
+        assert!(!starts);
+        assert_eq!(commands("Ax hadi şunu geç").0, vec!["geç".to_owned()]);
+        let (parts, _) = commands("bu şarkı güzel ax sesi kıs");
+        assert_eq!(parts.iter().find_map(|p| intent(p)), Some(Intent::Fixed(Fixed::VolumeDown)));
     }
 
     #[test]
@@ -579,6 +692,42 @@ mod tests {
     }
 
     #[test]
+    fn tolerates_small_model_mistakes() {
+        // base modelinin gerçek çıktıları.
+        let understood = |text: &str| commands(text).0.iter().find_map(|p| intent(p));
+        assert_eq!(understood("Ax. Devam eti."), Some(Intent::Fixed(Fixed::Resume)));
+        assert_eq!(understood("Bot. Zaret."), Some(Intent::Fixed(Fixed::Dice)));
+        assert_eq!(understood("x. Durdur"), Some(Intent::Fixed(Fixed::Pause)));
+        assert_eq!(understood("Ax sesi kız."), Some(Intent::Fixed(Fixed::VolumeDown)));
+        // Canlı denemede duyulanlar (2026-12-16).
+        assert_eq!(understood("Ax sesekos."), Some(Intent::Fixed(Fixed::VolumeDown)));
+        assert_eq!(understood("Ax. Sesi kýs."), Some(Intent::Fixed(Fixed::VolumeDown)));
+        assert_eq!(intent("sesi kis"), Some(Intent::Fixed(Fixed::VolumeDown)));
+        assert_eq!(intent("gec"), Some(Intent::Fixed(Fixed::Skip)));
+        assert_eq!(intent("tarkan cal"), Some(Intent::Play("tarkan".to_owned())));
+        // Pay kısa sözcükte sıfır: "kick" ≠ "geç", "dar" ≠ "dur".
+        assert_eq!(intent("kick"), None);
+        assert_eq!(intent("dar"), None);
+        assert_eq!(distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn no_two_commands_are_within_the_error_margin() {
+        for (a, phrases_a) in FIXED {
+            for (b, phrases_b) in FIXED {
+                if a == b {
+                    continue;
+                }
+                for pa in *phrases_a {
+                    for pb in *phrases_b {
+                        assert!(closeness(pa, pb).is_none(), "{pa:?} ({a:?}) ile {pb:?} ({b:?}) birbirine çok yakın");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_phrase_is_normalized_and_unique() {
         let mut seen = std::collections::HashSet::new();
         for (_, phrases) in FIXED {
@@ -592,7 +741,7 @@ mod tests {
     #[test]
     fn speech_ends_after_silence_and_short_noise_is_dropped() {
         let (a, b) = (UserId::new(1), UserId::new(2));
-        let frame = vec![1i16; 960];
+        let frame = vec![1000i16; 960];
         let mut speech = HashMap::new();
         // a: 0,4 sn konuşur; b: tek tık (öksürük).
         for i in 0..20 {
@@ -614,8 +763,28 @@ mod tests {
     }
 
     #[test]
+    fn speech_ends_when_only_mic_noise_keeps_coming() {
+        let user = UserId::new(1);
+        let (voice, noise) = (vec![1000i16; 960], vec![-30i16; 960]);
+        let mut speech = HashMap::new();
+        // Yalnız gürültüyle konuşma başlamaz.
+        assert!(step(&mut speech, &HashMap::from([(user, noise.as_slice())])).is_empty());
+        assert!(speech.is_empty());
+        for _ in 0..20 {
+            assert!(step(&mut speech, &HashMap::from([(user, voice.as_slice())])).is_empty());
+        }
+        // Paket gelmeye devam etse de sessizlik süresi dolunca konuşma biter (6 sn beklenmez).
+        let mut done = Vec::new();
+        for _ in 0..END_SILENCE_TICKS {
+            done.extend(step(&mut speech, &HashMap::from([(user, noise.as_slice())])));
+        }
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].1.len(), (20 + END_SILENCE_TICKS as usize) * 960);
+    }
+
+    #[test]
     fn long_speech_is_cut_at_the_limit() {
-        let frame = vec![0i16; 960];
+        let frame = vec![1000i16; 960];
         let user = UserId::new(1);
         let mut speech = HashMap::new();
         let mut done = Vec::new();
@@ -639,9 +808,10 @@ mod tests {
             ai: Arc::new(Ai::new(None, reqwest::Client::new())),
         };
         let text = transcribe(&engine, wav_16k(&pcm48)).await?;
-        let command = command_text(&text);
-        println!("duyulan: {text:?} → komut: {command:?} → {:?}", command.as_deref().and_then(intent));
-        assert!(command.as_deref().and_then(intent).is_some());
+        let (parts, _) = commands(&text);
+        let understood = parts.iter().find_map(|p| intent(p));
+        println!("duyulan: {text:?} → parçalar: {parts:?} → {understood:?}");
+        assert!(understood.is_some());
         Ok(())
     }
 

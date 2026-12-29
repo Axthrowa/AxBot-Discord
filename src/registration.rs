@@ -125,6 +125,29 @@ pub struct Request<'a> {
     pub role: RoleId,
 }
 
+/// Discord reddettiyse `refused`, ulaşılamadıysa geçici hata metni.
+fn why(error: &serenity::Error, refused: &str) -> String {
+    if crate::net::refused(error) { refused } else { crate::net::OFFLINE }.to_owned()
+}
+
+/// Üyenin rollerinden `taken` çıkarılır, `given` eklenir.
+fn swap_roles(current: &[RoleId], taken: &[RoleId], given: Option<RoleId>) -> Vec<RoleId> {
+    let kept = current.iter().copied().filter(|r| !taken.contains(r) && Some(*r) != given);
+    kept.chain(given).collect()
+}
+
+/// Üyenin geri alınmamış son kaydı: (kimlik, verilen roller).
+async fn last_registration(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<Option<(i64, Vec<RoleId>)>> {
+    let row: Option<(i64, Vec<i64>)> = sqlx::query_as(
+        "SELECT id, roles FROM member_registrations WHERE guild_id = $1 AND user_id = $2 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .bind(snowflake(user.get())?)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(id, roles)| (id, roles.iter().filter_map(|r| u64::try_from(*r).ok()).filter(|r| *r != 0).map(RoleId::new).collect())))
+}
+
 /// Kaydı yapar: takma ad + roller tek istekte, sonra veritabanı ve log. Hata metni kullanıcıya gösterilir.
 pub async fn register(ctx: &serenity::Context, data: &Data, guild_id: GuildId, request: Request<'_>) -> Result<String, String> {
     let Request { target, staff, name: raw_name, age, role } = request;
@@ -147,7 +170,7 @@ pub async fn register(ctx: &serenity::Context, data: &Data, guild_id: GuildId, r
             return Err(format!("Bu sunucuya kayıt için en az {} yaşında olmak gerekiyor.", settings.min_age));
         }
     }
-    let member = guild_id.member(ctx, target).await.map_err(|_| "Üye sunucuda bulunamadı.".to_owned())?;
+    let member = guild_id.member(ctx, target).await.map_err(|e| why(&e, "Üye sunucuda bulunamadı."))?;
     if member.user.bot {
         return Err("Botlar kaydedilmez.".to_owned());
     }
@@ -160,11 +183,16 @@ pub async fn register(ctx: &serenity::Context, data: &Data, guild_id: GuildId, r
     }
 
     let nick = format_name(settings.format(), settings.tag.as_deref(), &name, age);
-    let unregistered = settings.unregistered_role.map(RoleId::new);
-    let mut roles: Vec<RoleId> = member.roles.iter().copied().filter(|r| Some(*r) != unregistered).collect();
-    if !roles.contains(&role) {
-        roles.push(role);
-    }
+    // Yeniden kayıtta önceki kaydın rolü de alınır; yoksa üye iki kayıt rolünü birden taşırdı.
+    let mut taken = match last_registration(&data.db, guild_id, target).await {
+        Ok(last) => last.map(|(_, roles)| roles).unwrap_or_default(),
+        Err(e) => {
+            warn!(guild = %guild_id, error = ?e, "Önceki kayıt okunamadı; eski kayıt rolü üyede kalabilir");
+            Vec::new()
+        }
+    };
+    taken.extend(settings.unregistered_role.map(RoleId::new));
+    let roles = swap_roles(&member.roles, &taken, Some(role));
     let reason = match staff {
         Some(staff) => format!("Üye kaydı ({staff})"),
         None => "Üye kendi kendine kaydoldu".to_owned(),
@@ -175,18 +203,20 @@ pub async fn register(ctx: &serenity::Context, data: &Data, guild_id: GuildId, r
     if !is_owner {
         edit = edit.nickname(&nick);
     }
-    guild_id.edit_member(ctx, target, edit).await.map_err(|e| {
+    crate::net::twice(|| guild_id.edit_member(ctx, target, edit.clone())).await.map_err(|e| {
         warn!(guild = %guild_id, user = %target, error = %e, "Üye kaydı uygulanamadı");
-        "Kayıt uygulanamadı: botun rolü üyenin ve kayıt rolünün üstünde olmalı, 'Rolleri Yönet' ve 'Kullanıcı Adlarını Yönet' izni olmalı.".to_owned()
+        why(&e, "Kayıt uygulanamadı: botun rolü üyenin ve kayıt rolünün üstünde olmalı, 'Rolleri Yönet' ve 'Kullanıcı Adlarını Yönet' izni olmalı.")
     })?;
 
+    let mut note = "";
     if let Err(e) = save(&data.db, guild_id, target, staff, &name, age, role).await {
         warn!(guild = %guild_id, error = ?e, "Üye kaydı veritabanına yazılamadı");
+        note = "\n⚠️ Rol verildi ama kayıt geçmişe yazılamadı; geri alınabilmesi için biraz sonra yeniden kaydet.";
     }
     info!(guild = %guild_id, user = %target, staff = ?staff, "Üye kaydedildi");
     let by = staff.map_or_else(|| "kendisi".to_owned(), |s| s.mention().to_string());
     log(ctx, data, guild_id, &settings, format!("{} kaydedildi: **{nick}**, rol {} (kaydeden: {by})", target.mention(), role.mention())).await;
-    Ok(format!("✅ {} kaydedildi: **{nick}** ({})", target.mention(), role.mention()))
+    Ok(format!("✅ {} kaydedildi: **{nick}** ({}){note}", target.mention(), role.mention()))
 }
 
 async fn save(db: &PgPool, guild_id: GuildId, user: UserId, staff: Option<UserId>, name: &str, age: Option<u32>, role: RoleId) -> anyhow::Result<()> {
@@ -209,28 +239,15 @@ pub async fn unregister(ctx: &serenity::Context, data: &Data, guild_id: GuildId,
         warn!(guild = %guild_id, error = ?e, "Kayıt geri alınamadı");
         "Veritabanı hatası; tekrar dene.".to_owned()
     };
-    let (guild, user) = (snowflake(guild_id.get()).map_err(failed)?, snowflake(target.get()).map_err(failed)?);
-    let last: Option<(i64, Vec<i64>)> = sqlx::query_as(
-        "SELECT id, roles FROM member_registrations WHERE guild_id = $1 AND user_id = $2 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
-    )
-    .bind(guild)
-    .bind(user)
-    .fetch_optional(&data.db)
-    .await
-    .map_err(|e| failed(e.into()))?;
-    let member = guild_id.member(ctx, target).await.map_err(|_| "Üye sunucuda bulunamadı.".to_owned())?;
-    let taken: Vec<u64> = last.as_ref().map(|(_, roles)| roles.iter().filter_map(|r| u64::try_from(*r).ok()).collect()).unwrap_or_default();
-    let mut roles: Vec<RoleId> = member.roles.iter().copied().filter(|r| !taken.contains(&r.get())).collect();
-    if let Some(role) = settings.unregistered_role.map(RoleId::new) {
-        if !roles.contains(&role) {
-            roles.push(role);
-        }
-    }
+    let last = last_registration(&data.db, guild_id, target).await.map_err(failed)?;
+    let member = guild_id.member(ctx, target).await.map_err(|e| why(&e, "Üye sunucuda bulunamadı."))?;
+    let taken = last.as_ref().map_or(&[][..], |(_, roles)| roles);
+    let roles = swap_roles(&member.roles, taken, settings.unregistered_role.map(RoleId::new));
     let reason = format!("Kayıt geri alındı ({staff})");
     let edit = EditMember::new().roles(roles).nickname("").audit_log_reason(&reason);
-    guild_id.edit_member(ctx, target, edit).await.map_err(|e| {
+    crate::net::twice(|| guild_id.edit_member(ctx, target, edit.clone())).await.map_err(|e| {
         warn!(guild = %guild_id, user = %target, error = %e, "Kayıt geri alınamadı");
-        "Kayıt geri alınamadı: botun rolü üyenin üstünde olmalı.".to_owned()
+        why(&e, "Kayıt geri alınamadı: botun rolü üyenin üstünde olmalı.")
     })?;
     if let Some((id, _)) = last {
         if let Err(e) = sqlx::query("UPDATE member_registrations SET undone_at = now() WHERE id = $1").bind(id).execute(&data.db).await {
@@ -301,9 +318,7 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &serenity::Me
         return;
     }
     if let Some(role) = settings.unregistered_role.map(RoleId::new) {
-        if let Err(e) = member.add_role(&ctx.http, role).await {
-            warn!(guild = %guild_id, error = %e, "Kayıtsız rolü verilemedi");
-        }
+        crate::members::give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &[role]).await;
     }
     let Some(channel) = settings.channel.map(ChannelId::new) else {
         return;
@@ -347,8 +362,11 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &serenity::Me
         .content(user.mention().to_string())
         .embed(embed)
         .components(rows)
-        .allowed_mentions(CreateAllowedMentions::new().users(vec![user]));
-    if let Err(e) = channel.send_message(&ctx.http, message).await {
+        .allowed_mentions(CreateAllowedMentions::new().users(vec![user]))
+        // Karşılama gelmezse üye butonsuz kalır, kaydolamaz; ağ hatasında aynı `nonce` ile bir kez daha denenir.
+        .nonce(serenity::Nonce::String(crate::rand_util::random_u64().to_string()))
+        .enforce_nonce(true);
+    if let Err(e) = crate::net::twice(|| channel.send_message(&ctx.http, message.clone())).await {
         warn!(channel = %channel, error = %e, "Kayıt karşılaması gönderilemedi");
     }
 }
@@ -435,6 +453,16 @@ pub async fn handle_modal(ctx: &serenity::Context, data: &Data, modal: &ModalInt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registering_again_swaps_the_role() {
+        let [other, unregistered, old, new] = [1, 2, 3, 4].map(RoleId::new);
+        assert_eq!(swap_roles(&[other, unregistered], &[unregistered], Some(old)), [other, old]);
+        assert_eq!(swap_roles(&[other, old], &[old, unregistered], Some(new)), [other, new]);
+        // Aynı rolle yeniden kayıt rolü ne siler ne çoğaltır.
+        assert_eq!(swap_roles(&[old, other], &[old, unregistered], Some(old)), [other, old]);
+        assert_eq!(swap_roles(&[other, old], &[old], None), [other]);
+    }
 
     #[test]
     fn names_are_cleaned_and_capitalised() {

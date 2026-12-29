@@ -1,5 +1,5 @@
 //! Sayfa gövdesini İngilizceye çevirir. Panel sayfaları Türkçe yazılmıştır; oturum dili İngilizceyse
-//! bitmiş HTML'deki metin düğümleri ve `placeholder` / `title` / `aria-label` değerleri
+//! bitmiş HTML'deki metin düğümleri ve `placeholder` / `title` / `aria-label` / `data-confirm` değerleri
 //! `locales/panel-en.json` sözlüğünden (Türkçe metin → İngilizce) değiştirilir.
 //! `{}` / `{ad}` içeren anahtarlar kalıptır: aradaki değer olduğu gibi taşınır.
 //! `<script>`, `<style>` ve `<textarea>` içine dokunulmaz (kayıtlı metin değişmesin).
@@ -123,7 +123,7 @@ fn translate_text(html: &str) -> Option<String> {
 }
 
 static ATTR: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#"\b(placeholder|title|aria-label)="([^"]*)""#)
+    Regex::new(r#"\b(placeholder|title|aria-label|data-confirm)="([^"]*)""#)
         .inspect_err(|e| tracing::error!(error = %e, "Panel öznitelik kalıbı derlenemedi; öznitelikler çevrilmez"))
         .ok()
 });
@@ -135,6 +135,14 @@ fn translate_tag(tag: &str) -> String {
         None => c[0].to_owned(),
     })
     .into_owned()
+}
+
+/// Sayfa dışında dönen tek satır (JSON cevabı) oturumun dilinde; sözlükte yoksa Türkçe kalır.
+pub fn line(lang: crate::i18n::Lang, text: &str) -> String {
+    match lang {
+        crate::i18n::Lang::En => lookup(text).unwrap_or_else(|| text.to_owned()),
+        crate::i18n::Lang::Tr => text.to_owned(),
+    }
 }
 
 /// Bütün sayfayı çevirir.

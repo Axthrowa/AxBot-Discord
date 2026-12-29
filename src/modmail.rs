@@ -22,6 +22,10 @@ pub const MAX_GREETING: usize = 500;
 const LINK_SECS: u64 = 30 * 24 * 3600;
 /// Üye başına dakikada en fazla bu kadar özel mesaj iletilir.
 const RATE_LIMIT: i64 = 6;
+/// Gömülü mesaj metninin Discord sınırı.
+const MAX_TEXT: usize = 4096;
+/// Ek bağlantılarına ayrılan en çok yer; kalanı metnindir.
+const MAX_LINKS: usize = 3000;
 const NOTE_PREFIX: char = '.';
 const CLOSE_COMMAND: &str = "!kapat";
 const DEFAULT_GREETING: &str = "Mesajın yetkili ekibine iletildi. Cevap geldiğinde buradan haber vereceğim.";
@@ -49,15 +53,16 @@ fn thread_key(thread: ChannelId) -> String {
 
 /// Mesajın iletilecek metni: içerik + eklerin bağlantıları (Discord gömülü metin sınırına göre kırpılır).
 pub fn relay_text(content: &str, attachments: &[String]) -> String {
-    let mut text: String = content.trim().chars().take(3500).collect();
-    for url in attachments.iter().take(6) {
-        if !text.is_empty() {
-            text.push('\n');
+    let mut links = String::new();
+    for url in attachments {
+        let line = format!("\n📎 {url}");
+        if links.chars().count() + line.chars().count() <= MAX_LINKS {
+            links.push_str(&line);
         }
-        text.push_str("📎 ");
-        text.push_str(url);
     }
-    text
+    let room = MAX_TEXT - links.chars().count();
+    let content: String = content.trim().chars().take(room).collect();
+    format!("{content}{links}").trim_start().to_owned()
 }
 
 /// Alt başlıktaki yetkili mesajının türü.
@@ -79,17 +84,23 @@ pub fn classify(content: &str) -> StaffMessage {
     }
 }
 
-async fn redis_get(redis: &ConnectionManager, key: &str) -> Option<u64> {
+async fn redis_get(redis: &ConnectionManager, key: &str) -> redis::RedisResult<Option<u64>> {
     let mut conn = redis.clone();
-    redis::cmd("GET").arg(key).query_async::<Option<u64>>(&mut conn).await.ok().flatten().filter(|id| *id != 0)
+    Ok(redis::cmd("GET").arg(key).query_async::<Option<u64>>(&mut conn).await?.filter(|id| *id != 0))
 }
 
-async fn redis_set(redis: &ConnectionManager, key: &str, value: u64) {
+/// Konuşmanın iki yönlü eşleşmesini yazar; her mesajda süresi de uzar.
+async fn link(redis: &ConnectionManager, guild_id: GuildId, user: UserId, thread: ChannelId) -> bool {
     let mut conn = redis.clone();
-    let saved: redis::RedisResult<()> = redis::cmd("SET").arg(key).arg(value).arg("EX").arg(LINK_SECS).query_async(&mut conn).await;
-    if let Err(e) = saved {
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .cmd("SET").arg(user_key(guild_id, user)).arg(thread.get()).arg("EX").arg(LINK_SECS).ignore()
+        .cmd("SET").arg(thread_key(thread)).arg(user.get()).arg("EX").arg(LINK_SECS).ignore();
+    let saved: redis::RedisResult<()> = pipe.query_async(&mut conn).await;
+    if let Err(e) = &saved {
         warn!(error = %e, "ModMail eşleşmesi kaydedilemedi");
     }
+    saved.is_ok()
 }
 
 async fn redis_del(redis: &ConnectionManager, keys: &[String]) {
@@ -97,28 +108,36 @@ async fn redis_del(redis: &ConnectionManager, keys: &[String]) {
     let _: redis::RedisResult<()> = redis::cmd("DEL").arg(keys).query_async(&mut conn).await;
 }
 
-async fn within_rate_limit(redis: &ConnectionManager, user: UserId) -> bool {
+/// Üyenin bu dakikadaki kaçıncı mesajı. Süre sayaçla birlikte başlar; ayrı yazılsaydı süresiz kalan sayaç üyeyi hep engellerdi.
+async fn sent_this_minute(redis: &ConnectionManager, user: UserId) -> i64 {
     let key = format!("modmail:hiz:{user}");
     let mut conn = redis.clone();
-    let count: redis::RedisResult<i64> = redis::cmd("INCR").arg(&key).query_async(&mut conn).await;
-    if count.as_ref().is_ok_and(|c| *c == 1) {
-        let _: redis::RedisResult<()> = redis::cmd("EXPIRE").arg(&key).arg(60).query_async(&mut conn).await;
-    }
-    count.map_or(true, |c| c <= RATE_LIMIT)
+    let mut pipe = redis::pipe();
+    pipe.atomic().cmd("SET").arg(&key).arg(0).arg("EX").arg(60).arg("NX").ignore().cmd("INCR").arg(&key);
+    pipe.query_async::<(i64,)>(&mut conn).await.map_or(1, |(count,)| count)
 }
 
-/// Üyenin bulunduğu ve ModMail'i açık olan ilk sunucu.
+/// Üyenin bulunduğu ve ModMail'i açık olan sunucu. Birden çoksa açık konuşması olan, o da yoksa hep aynı (ilk) sunucu:
+/// cevap başka sunucunun yetkililerine gitmesin.
 async fn target_guild(ctx: &serenity::Context, data: &Data, user: UserId) -> Option<(GuildId, ChannelId, std::sync::Arc<ModmailSettings>)> {
-    for guild_id in ctx.cache.guilds() {
+    let mut guilds = ctx.cache.guilds();
+    guilds.sort_unstable();
+    let mut first = None;
+    for guild_id in guilds {
         let Ok(settings) = data.settings.get::<ModmailSettings>(&data.db, guild_id).await else { continue };
         let Some(channel) = settings.channel.filter(|c| *c != 0) else { continue };
         // Önbellek kilidi hemen bırakılır.
         let is_member = ctx.cache.guild(guild_id).is_some_and(|g| g.members.contains_key(&user));
-        if is_member {
-            return Some((guild_id, ChannelId::new(channel), settings));
+        if !is_member {
+            continue;
         }
+        let found = (guild_id, ChannelId::new(channel), settings);
+        if matches!(redis_get(&data.redis, &user_key(guild_id, user)).await, Ok(Some(_))) {
+            return Some(found);
+        }
+        first.get_or_insert(found);
     }
-    None
+    first
 }
 
 fn attachment_urls(msg: &Message) -> Vec<String> {
@@ -136,24 +155,57 @@ pub async fn on_dm(ctx: &serenity::Context, data: &Data, msg: &Message) {
     let Some((guild_id, staff_channel, settings)) = target_guild(ctx, data, msg.author.id).await else {
         return;
     };
-    if !within_rate_limit(&data.redis, msg.author.id).await {
+    let count = sent_this_minute(&data.redis, msg.author.id).await;
+    if count > RATE_LIMIT {
+        if count == RATE_LIMIT + 1 {
+            let _ = msg.channel_id.say(&ctx.http, "⏳ Çok hızlı yazıyorsun; bu mesajın iletilmedi. Bir dakika sonra tekrar yaz.").await;
+        }
         return;
     }
+    // Art arda yazılan ilk iki mesaj iki ayrı konuşma açmasın.
+    let delivered = crate::starboard::one_at_a_time(msg.author.id.get(), relay_dm(ctx, data, msg, &text, guild_id, staff_channel, &settings)).await;
+    if !delivered {
+        let _ = msg.channel_id.say(&ctx.http, "⚠️ Mesajın şu an iletilemedi; lütfen biraz sonra tekrar dene.").await;
+    }
+}
+
+/// Üyenin mesajını alt başlığına iletir, yoksa alt başlığı açar. `false`: iletilemedi.
+async fn relay_dm(
+    ctx: &serenity::Context,
+    data: &Data,
+    msg: &Message,
+    text: &str,
+    guild_id: GuildId,
+    staff_channel: ChannelId,
+    settings: &ModmailSettings,
+) -> bool {
     let embed = CreateEmbed::new()
         .author(CreateEmbedAuthor::new(msg.author.tag()).icon_url(msg.author.face()))
-        .description(&text)
+        .description(text)
         .colour(serenity::Colour::from_rgb(52, 152, 219))
         .footer(CreateEmbedFooter::new(format!("Üye kimliği: {}", msg.author.id)));
     let relay = || CreateMessage::new().embed(embed.clone()).allowed_mentions(CreateAllowedMentions::new());
 
     // Açık konuşma varsa oraya; alt başlık silinmiş / arşivlenip kilitlenmişse yenisi açılır.
-    let key = user_key(guild_id, msg.author.id);
-    if let Some(thread) = redis_get(&data.redis, &key).await.map(ChannelId::new) {
-        if thread.send_message(&ctx.http, relay()).await.is_ok() {
-            let _ = msg.react(&ctx.http, ReactionType::Unicode("✅".to_owned())).await;
-            return;
+    match redis_get(&data.redis, &user_key(guild_id, msg.author.id)).await.map(|id| id.map(ChannelId::new)) {
+        Ok(Some(thread)) => match thread.send_message(&ctx.http, relay()).await {
+            Ok(_) => {
+                link(&data.redis, guild_id, msg.author.id, thread).await;
+                let _ = msg.react(&ctx.http, ReactionType::Unicode("✅".to_owned())).await;
+                return true;
+            }
+            Err(e) if crate::net::refused(&e) => redis_del(&data.redis, &[user_key(guild_id, msg.author.id), thread_key(thread)]).await,
+            // Geçici hata: konuşma ikiye bölünmesin.
+            Err(e) => {
+                warn!(guild = %guild_id, error = %e, "ModMail mesajı iletilemedi");
+                return false;
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "ModMail eşleşmesi okunamadı");
+            return false;
         }
-        redis_del(&data.redis, &[key.clone(), thread_key(thread)]).await;
     }
 
     let name: String = format!("modmail-{}", msg.author.name).chars().take(90).collect();
@@ -162,23 +214,27 @@ pub async fn on_dm(ctx: &serenity::Context, data: &Data, msg: &Message) {
         Ok(thread) => thread,
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "ModMail alt başlığı açılamadı");
-            let _ = msg.channel_id.say(&ctx.http, "⚠️ Mesajın şu an iletilemedi; lütfen daha sonra tekrar dene.").await;
-            return;
+            return false;
         }
     };
+    if !link(&data.redis, guild_id, msg.author.id, thread.id).await {
+        // Eşleşmesi olmayan alt başlıktan üyeye cevap gitmez.
+        crate::net::remove_channel(&ctx.http, thread.id).await;
+        return false;
+    }
     let intro = format!(
         "📬 **Yeni ModMail** — <@{}> (`{}`)\nBu alt başlığa yazdığın her mesaj üyeye **yetkili ekibi** adına özelden gider. \
          `.` ile başlayan mesajlar iç nottur (gitmez). Konuşmayı bitirmek için `{CLOSE_COMMAND}` yaz.",
         msg.author.id, msg.author.id
     );
     let _ = thread.id.send_message(&ctx.http, CreateMessage::new().content(intro).allowed_mentions(CreateAllowedMentions::new())).await;
-    if thread.id.send_message(&ctx.http, relay()).await.is_err() {
-        return;
+    if let Err(e) = thread.id.send_message(&ctx.http, relay()).await {
+        warn!(guild = %guild_id, error = %e, "ModMail mesajı iletilemedi");
+        return false;
     }
-    redis_set(&data.redis, &key, thread.id.get()).await;
-    redis_set(&data.redis, &thread_key(thread.id), msg.author.id.get()).await;
     let greeting = settings.greeting.as_deref().filter(|g| !g.trim().is_empty()).unwrap_or(DEFAULT_GREETING);
     let _ = msg.channel_id.send_message(&ctx.http, CreateMessage::new().content(format!("📨 {greeting}")).allowed_mentions(CreateAllowedMentions::new())).await;
+    true
 }
 
 /// Sunucu mesajı bir ModMail alt başlığındaysa işler. Ayar bellekten, alt başlık bilgisi önbellekten okunur;
@@ -193,8 +249,16 @@ pub async fn on_staff_message(ctx: &serenity::Context, data: &Data, guild_id: Gu
     if !in_modmail_thread {
         return;
     }
-    let Some(user) = redis_get(&data.redis, &thread_key(msg.channel_id)).await.map(UserId::new) else {
-        return;
+    let user = match redis_get(&data.redis, &thread_key(msg.channel_id)).await {
+        Ok(Some(user)) => UserId::new(user),
+        Ok(None) => return,
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "ModMail eşleşmesi okunamadı");
+            if classify(&msg.content) != StaffMessage::Note {
+                let _ = msg.channel_id.say(&ctx.http, "❌ Şu an iletilemedi; biraz sonra tekrar yaz.").await;
+            }
+            return;
+        }
     };
     let guild_name = ctx.cache.guild(guild_id).map_or_else(|| "Sunucu".to_owned(), |g| g.name.clone());
     let send_dm = |text: String, colour: serenity::Colour| {
@@ -226,9 +290,17 @@ pub async fn on_staff_message(ctx: &serenity::Context, data: &Data, guild_id: Gu
                 return;
             }
             let reaction = match send_dm(text, serenity::Colour::from_rgb(46, 204, 113)).await {
-                Ok(_) => "✅",
-                Err(_) => {
-                    let _ = msg.channel_id.say(&ctx.http, "❌ Mesaj iletilemedi: üye özel mesajlarını kapatmış ya da sunucudan ayrılmış olabilir.").await;
+                Ok(_) => {
+                    link(&data.redis, guild_id, user, msg.channel_id).await;
+                    "✅"
+                }
+                Err(e) => {
+                    let why = if crate::net::refused(&e) {
+                        "üye özel mesajlarını kapatmış ya da sunucudan ayrılmış olabilir."
+                    } else {
+                        "Discord'a şu an ulaşılamıyor; biraz sonra tekrar yaz."
+                    };
+                    let _ = msg.channel_id.say(&ctx.http, format!("❌ Mesaj iletilemedi: {why}")).await;
                     "❌"
                 }
             };
@@ -254,7 +326,11 @@ mod tests {
         assert_eq!(relay_text("  selam ", &[]), "selam");
         assert_eq!(relay_text("", &["https://cdn/a.png".to_owned()]), "📎 https://cdn/a.png");
         assert_eq!(relay_text("bak", &["https://cdn/a.png".to_owned()]), "bak\n📎 https://cdn/a.png");
-        assert!(relay_text(&"a".repeat(9000), &[]).chars().count() <= 3500);
+        assert_eq!(relay_text(&"a".repeat(4000), &[]).chars().count(), 4000, "Discord'un izin verdiği en uzun mesaj kırpılmaz");
+        let files = vec![format!("https://cdn/{}", "b".repeat(300)); 10];
+        let full = relay_text(&"a".repeat(4000), &files);
+        assert_eq!(full.chars().count(), 4096, "ekli uzun mesaj da gömülü mesaja sığar");
+        assert_eq!(full.matches("📎").count(), 9);
         assert_eq!(relay_text("   ", &[]), "");
     }
 }

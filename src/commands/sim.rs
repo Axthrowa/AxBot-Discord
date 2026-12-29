@@ -3,13 +3,13 @@
 use std::time::Duration;
 
 use poise::serenity_prelude::{
-    self as serenity, ButtonStyle, ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind, CreateActionRow, CreateButton,
-    CreateInteractionResponse, CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, GuildId, Mentionable,
+    self as serenity, ButtonStyle, ComponentInteractionCollector, ComponentInteractionDataKind, CreateActionRow, CreateButton,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, GuildId, Mentionable,
     UserId,
 };
 use poise::CreateReply;
 
-use super::fun::{game_embed, opponent, reject, reward};
+use super::fun::{finish, game_embed, opponent, reject, reward, update};
 use super::moderation::reply_private;
 use crate::data::Context;
 use crate::db::snowflake;
@@ -94,19 +94,18 @@ pub async fn satranc(
     let message = reply.message().await?.id;
     loop {
         let Some(press) = ComponentInteractionCollector::new(ctx.serenity_context()).message_id(message).timeout(Duration::from_secs(600)).await else {
-            reply.edit(ctx, CreateReply::default().embed(game_embed(title, text(&pos, None, &format!("⏰ {} 10 dakika oynamadı; oyun bitti.", name(pos.white))))).components(Vec::new())).await?;
-            return Ok(());
+            return finish(ctx, &reply, message, CreateReply::default().embed(game_embed(title, text(&pos, None, &format!("⏰ {} 10 dakika oynamadı; oyun bitti.", name(pos.white))))).components(Vec::new())).await;
         };
         let player = if pos.white { Some(white) } else { black };
         let action = press.data.custom_id.rsplit(':').next().unwrap_or_default().to_owned();
         if action == "pes" && (press.user.id == white || Some(press.user.id) == black) {
             let quitter_white = press.user.id == white;
             let line = format!("🏳️ {} pes etti. Kazanan: {}", name(quitter_white), name(!quitter_white));
-            update(ctx, &press, game_embed(title, text(&pos, None, &line)), Vec::new()).await?;
+            update(ctx, &press, game_embed(title, text(&pos, None, &line)), Vec::new()).await;
             return Ok(());
         }
         if Some(press.user.id) != player {
-            reject(ctx, &press, if press.user.id == white || Some(press.user.id) == black { "Sıra sende değil." } else { "Bu oyunda değilsin." }).await?;
+            reject(ctx, &press, if press.user.id == white || Some(press.user.id) == black { "Sıra sende değil." } else { "Bu oyunda değilsin." }).await;
             continue;
         }
         let value = match &press.data.kind {
@@ -118,7 +117,7 @@ pub async fn satranc(
             ("from", Some(from), _) => picked = Some(from),
             ("to", Some(to), Some(from)) => {
                 let Some(m) = moves_of(&pos).into_iter().find(|m| m.from == from && m.to == to) else {
-                    reject(ctx, &press, "Bu hamle geçersiz.").await?;
+                    reject(ctx, &press, "Bu hamle geçersiz.").await;
                     continue;
                 };
                 pos = pos.apply(m);
@@ -146,23 +145,16 @@ pub async fn satranc(
                     _ => None,
                 };
                 if let Some(end) = end {
-                    update(ctx, &press, game_embed(title, text(&pos, None, &format!("{line}\n{end}"))), Vec::new()).await?;
+                    update(ctx, &press, game_embed(title, text(&pos, None, &format!("{line}\n{end}"))), Vec::new()).await;
                     return Ok(());
                 }
-                update(ctx, &press, game_embed(title, text(&pos, None, &line)), controls(&pos, None, false)).await?;
+                update(ctx, &press, game_embed(title, text(&pos, None, &line)), controls(&pos, None, false)).await;
                 continue;
             }
             _ => {}
         }
-        update(ctx, &press, game_embed(title, text(&pos, picked, "")), controls(&pos, picked, false)).await?;
+        update(ctx, &press, game_embed(title, text(&pos, picked, "")), controls(&pos, picked, false)).await;
     }
-}
-
-async fn update(ctx: Context<'_>, press: &ComponentInteraction, embed: serenity::CreateEmbed, rows: Vec<CreateActionRow>) -> Result<(), Error> {
-    press
-        .create_response(ctx, CreateInteractionResponse::UpdateMessage(CreateInteractionResponseMessage::new().embed(embed).components(rows)))
-        .await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------- Evcil hayvan
@@ -260,10 +252,12 @@ pub async fn evcil(
             Ok(())
         }
         (PetAction::Feed, Some((name, kind, xp, _, played))) => {
-            if economy::spend(db, guild, user, collect::FEED_COST).await?.is_none() {
+            let mut tx = db.begin().await?;
+            if economy::spend(&mut *tx, guild, user, collect::FEED_COST).await?.is_none() {
                 return reply_private(ctx, format!("Mama {} — cüzdanında yeterli para yok.", cash(guild, collect::FEED_COST))).await;
             }
-            sqlx::query("UPDATE game_pets SET last_fed = now(), xp = xp + 5 WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).execute(db).await?;
+            sqlx::query("UPDATE game_pets SET last_fed = now(), xp = xp + 5 WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).execute(&mut *tx).await?;
+            tx.commit().await?;
             let line = format!("🍖 {name} karnını doyurdu! (-{}, +5 XP)", cash(guild, collect::FEED_COST));
             ctx.send(CreateReply::default().embed(card(&name, &kind, xp + 5, t, played, &line))).await?;
             Ok(())
@@ -272,7 +266,19 @@ pub async fn evcil(
             if t - played < collect::PLAY_COOLDOWN_SECS {
                 return reply_private(ctx, format!("{name} biraz dinleniyor; <t:{}:R> tekrar oynayabilirsin.", played + collect::PLAY_COOLDOWN_SECS)).await;
             }
-            sqlx::query("UPDATE game_pets SET last_played = now(), xp = xp + 10 WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).execute(db).await?;
+            // Süre veritabanında da denetlenir: aynı anda iki kez kullanılırsa ödül bir kez verilir.
+            let rested = sqlx::query(
+                "UPDATE game_pets SET last_played = now(), xp = xp + 10
+                 WHERE guild_id = $1 AND user_id = $2 AND EXTRACT(EPOCH FROM now() - last_played) >= $3 - 1",
+            )
+            .bind(g)
+            .bind(u)
+            .bind(collect::PLAY_COOLDOWN_SECS)
+            .execute(db)
+            .await?;
+            if rested.rows_affected() == 0 {
+                return reply_private(ctx, format!("{name} biraz dinleniyor; az önce oynadınız.")).await;
+            }
             // Tok ve mutlu hayvan sahibine ufak bir hediye getirir.
             let gift = if collect::fullness(t - fed) >= 50 { reward(ctx, user, 15).await } else { String::new() };
             let line = format!("🎾 {name} ile oynadın! (+10 XP){gift}");
@@ -339,19 +345,27 @@ pub async fn ciftlik(
             };
             let empty: Vec<i16> = (1..=collect::PLOTS).filter(|p| !plots.iter().any(|(q, _, _)| q == p)).collect();
             let mut planted = 0;
+            let mut tx = db.begin().await?;
             for plot in empty {
-                if economy::spend(db, guild, user, crop.seed).await?.is_none() {
+                if economy::spend(&mut *tx, guild, user, crop.seed).await?.is_none() {
                     break;
                 }
-                sqlx::query("INSERT INTO game_farm_plots (guild_id, user_id, plot, crop) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+                let sown = sqlx::query("INSERT INTO game_farm_plots (guild_id, user_id, plot, crop) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
                     .bind(g)
                     .bind(u)
                     .bind(plot)
                     .bind(crop.name)
-                    .execute(db)
-                    .await?;
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if sown == 0 {
+                    // Aynı anda gelen başka bir komut bu tarlayı ekmiş: tohum parası geri verilir.
+                    economy::add(&mut *tx, guild, user, crop.seed).await?;
+                    continue;
+                }
                 planted += 1;
             }
+            tx.commit().await?;
             line = match planted {
                 0 => "Boş tarla ya da tohum parası yok.".to_owned(),
                 n => format!("{} {n} tarlaya {} ekildi (-{}). Hasat: <t:{}:R>", crop.emoji, crop.name, cash(guild, crop.seed * n), t + crop.hours * 3600),
@@ -441,7 +455,8 @@ pub async fn gacha(
     match islem {
         GachaAction::Draw => {
             let me = ctx.author().id;
-            if economy::spend(db, guild, me, collect::GACHA_COST).await?.is_none() {
+            let mut tx = db.begin().await?;
+            if economy::spend(&mut *tx, guild, me, collect::GACHA_COST).await?.is_none() {
                 return reply_private(ctx, format!("Bir çekiliş {} — cüzdanında yeterli para yok.", cash(guild, collect::GACHA_COST))).await;
             }
             let card = collect::draw(crate::rand_util::random_u64(), crate::rand_util::random_u64());
@@ -453,8 +468,9 @@ pub async fn gacha(
             .bind(g)
             .bind(m)
             .bind(card.name)
-            .fetch_one(db)
+            .fetch_one(&mut *tx)
             .await?;
+            tx.commit().await?;
             let wishers: Vec<(i64,)> = sqlx::query_as("SELECT user_id FROM game_gacha_wishlist WHERE guild_id = $1 AND card = $2 AND user_id <> $3 LIMIT 10")
                 .bind(g)
                 .bind(card.name)

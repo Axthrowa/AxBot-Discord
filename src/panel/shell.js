@@ -36,6 +36,12 @@
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") setSide(false); });
 
+  // ---- Geri alınamayan formlar (`data-confirm`) göndermeden önce sorar.
+  document.addEventListener("submit", function (e) {
+    var question = e.target.getAttribute("data-confirm");
+    if (question && !confirm(question)) e.preventDefault();
+  });
+
   // ---- Dil seçimi.
   document.querySelectorAll("[data-lang]").forEach(function (link) {
     link.addEventListener("click", function (e) {
@@ -50,7 +56,9 @@
   var seen = {};
   document.querySelectorAll(".side .snav a[href], .top .pop a[href]").forEach(function (a) {
     var href = a.getAttribute("href");
+    var count = a.querySelector(".linum");
     var label = (a.getAttribute("title") || a.textContent || "").trim();
+    if (count && count.textContent) label = label.slice(0, -count.textContent.length);
     if (!label || href === "#" || seen[href + label]) return;
     seen[href + label] = true;
     var group = a.closest(".sgrp");
@@ -150,7 +158,9 @@
 
 // Kaydedilmemiş değişiklikler: `.savebar` içeren her form izlenir. Değişen alan sayısı
 // kaydet çubuğunda ve üst çubukta görünür; "Geri al" formu ilk hâline döndürür,
-// kaydetmeden sayfadan çıkarken tarayıcı uyarır.
+// kaydetmeden sayfadan çıkarken tarayıcı uyarır. `data-yerinde` formlar arka planda kaydedilir:
+// sunucunun döndürdüğü sayfa ekrandakiyle aynıysa sayfa yenilenmez, liste değiştiyse aynı yerden yenilenir.
+// `data-yerinde="tek"`: ayar değil tek seferlik iş (davet oluşturma); sonuç çubukta gösterilir, form olduğu gibi kalır.
 (function () {
   var en = document.documentElement.lang === "en";
   var badge = document.querySelector("[data-dirty]");
@@ -166,6 +176,12 @@
     });
     return out;
   }
+  // Alanların dizilişi: listeye öğe eklenip silindiyse (işaretsiz "sil" kutusu dahil) değişir.
+  function shape(form) {
+    return Array.prototype.map.call(form.querySelectorAll("[name]"), function (f) {
+      return f.name + (f.type === "checkbox" || f.type === "radio" ? "=" + f.value : "");
+    }).join("\u0000");
+  }
   function changed(a, b) {
     var n = 0, seen = {};
     Object.keys(a).concat(Object.keys(b)).forEach(function (k) {
@@ -174,6 +190,25 @@
       if ((a[k] || []).join("\u0000") !== (b[k] || []).join("\u0000")) n++;
     });
     return n;
+  }
+  // Sayfa açıkken başka bir yöneticinin ya da komutun değiştirdiği alanlar. Formun tamamı gönderildiği için
+  // birleştirilmezse eski değerleri geri yazılırdı. `take`: benim dokunmadıklarım (ve kutu listeleri); `clash`: ikimizin de değiştirdiği.
+  // shortcut: okuma ile kayıt arasındaki saniyenin altındaki boşluk korunmaz; gerekirse sunucuda sürüm denetimi.
+  function merge(page, start, mine, fresh) {
+    var out = { take: {}, clash: [] };
+    var same = function (a, b) { return a.join("\u0000") === b.join("\u0000"); };
+    Object.keys(Object.assign({}, start, mine, fresh)).forEach(function (k) {
+      var was = start[k] || [], my = mine[k] || [], now = fresh[k] || [];
+      if (same(was, now) || same(my, now)) return;
+      var field = Array.prototype.find.call(page.elements, function (f) { return f.name === k; });
+      if (!field) return; // tarayıcıda eklenen alan
+      if (field.type === "checkbox" || field.multiple) {
+        out.take[k] = now.filter(function (v) { return my.includes(v) || !was.includes(v); })
+          .concat(my.filter(function (v) { return !was.includes(v) && !now.includes(v); }));
+      } else if (same(was, my)) out.take[k] = now;
+      else out.clash.push(k);
+    });
+    return out;
   }
   function label(n) {
     return en ? n + (n === 1 ? " unsaved change" : " unsaved changes") : n + " kaydedilmemiş değişiklik";
@@ -186,10 +221,60 @@
     if (badge) { badge.hidden = !n; badge.textContent = "● " + label(n); }
   }
 
+  var scrollKey = "axbot-kaydirma";
+  function leave(url) {
+    submitting = true;
+    try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (e) {}
+    location.replace(url + location.hash);
+  }
+  // Sunucunun `alan` ile bildirdiği hatalı alan: açıklama altına yazılır, gizli sekmedeyse sekmesi açılır.
+  function unpin() {
+    document.querySelectorAll(".fielderr").forEach(function (n) { n.remove(); });
+    document.querySelectorAll("[aria-errormessage]").forEach(function (n) {
+      n.removeAttribute("aria-errormessage"); n.removeAttribute("aria-invalid");
+    });
+  }
+  function pin(form, name, text) {
+    unpin();
+    var field = name && Array.prototype.find.call(form.elements, function (f) { return f.name === name && f.type !== "hidden"; });
+    if (!field) return false;
+    var box = field.closest(".checks") || field.closest("label") || field;
+    // Aramalı seçicide görünen kutu, gizlenen `select`in yanındadır.
+    var control = field.hidden ? box.querySelector(".cbx-in") || field : field;
+    var note = document.createElement("small");
+    note.className = "fielderr";
+    note.id = "alan-hatasi";
+    note.textContent = text;
+    if (box.matches("label.field")) box.appendChild(note); else box.after(note);
+    control.setAttribute("aria-invalid", "true");
+    control.setAttribute("aria-errormessage", note.id);
+    field.addEventListener("input", unpin, { once: true });
+    field.addEventListener("change", unpin, { once: true });
+    field.dispatchEvent(new CustomEvent("ax:reveal", { bubbles: true }));
+    var fold = field.closest("details");
+    if (fold) fold.open = true;
+    box.scrollIntoView({ block: "center" });
+    // Seçiciye odaklanmak listesini açar ve açıklamayı örter.
+    if (control === field) field.focus({ preventScroll: true });
+    return true;
+  }
+  // `durum` adresten silinir: yenileyince eski "Kaydedildi" çıkmasın, aynı adrese dönüş gerçekten yüklensin.
+  var here = new URL(location.href);
+  var wrong = here.searchParams.get("alan");
+  if (here.searchParams.has("durum")) {
+    here.searchParams.delete("durum");
+    here.searchParams.delete("alan");
+    history.replaceState(null, "", here.pathname + here.search + here.hash);
+  }
+  var scroll = null;
+  try { scroll = sessionStorage.getItem(scrollKey); sessionStorage.removeItem(scrollKey); } catch (e) {}
+  if (scroll !== null) window.addEventListener("load", function () { window.scrollTo(0, Number(scroll)); });
+
   forms.forEach(function (form) {
     var bar = form.querySelector(".savebar");
     var info = document.createElement("span");
     info.className = "sbinfo";
+    info.setAttribute("role", "status");
     var undo = document.createElement("button");
     undo.type = "button";
     undo.className = "ghost";
@@ -198,19 +283,108 @@
     bar.appendChild(undo);
     bar.appendChild(info);
     var start = snapshot(form);
+    var layout = shape(form);
+    function say(text, kind) {
+      info.textContent = text;
+      info.className = "sbinfo" + (kind ? " " + kind : "");
+    }
     function update() {
       form._dirty = changed(start, snapshot(form));
       bar.classList.toggle("on", form._dirty > 0);
       // Discord'a yayın yapan formlarda (gömülü mesaj, rol menüsü) "taslak" etiketi.
       form.querySelectorAll("[data-draft]").forEach(function (d) { d.hidden = !form._dirty; });
       undo.hidden = !form._dirty;
-      info.textContent = form._dirty ? label(form._dirty) : "";
+      say(form._dirty ? label(form._dirty) : "");
       refresh();
     }
     form.addEventListener("input", update);
     form.addEventListener("change", update);
-    undo.addEventListener("click", function () { form.reset(); update(); });
-    form.addEventListener("submit", function () { submitting = true; });
+    undo.addEventListener("click", function () {
+      // Başkasının yazdığı görünsün. `durum` adresi değiştirir: aynı adrese (#sekme) dönüş sayfayı yüklemezdi.
+      if (form._stale) return leave(location.pathname + (location.search ? location.search + "&" : "?") + "durum=yenile");
+      form.reset(); update();
+    });
+    var flash = document.querySelector(".flash");
+    if (scroll !== null && flash) say(flash.textContent, flash.classList.contains("ok") ? "ok" : "err");
+    // Sekmeler ve seçiciler kurulduktan sonra.
+    if (wrong && flash) window.addEventListener("load", function () { pin(form, wrong, flash.textContent); });
+
+    form.addEventListener("submit", function (e) {
+      var by = e.submitter;
+      // Kendi adresi ya da değeri olan düğmeler (doğrulama sihirbazı) olağan yolla gider; `data-yerinde` düğmeler hariç.
+      if (!form.hasAttribute("data-yerinde") || (by && !by.hasAttribute("data-yerinde") && (by.name || by.hasAttribute("formaction")))) { submitting = true; return; }
+      e.preventDefault();
+      var sent = snapshot(form), body = new URLSearchParams(new FormData(form)), focused = document.activeElement;
+      var once = form.dataset.yerinde === "tek", extra = by && by.name;
+      if (extra) body.append(by.name, by.value);
+      form.inert = true; // yanıt gelene kadar ikinci gönderim ve düzenleme olmasın
+      say(en ? "Saving…" : "Kaydediliyor…");
+      var read = function (res) { return res.text().then(function (html) { return { res: res, page: new DOMParser().parseFromString(html, "text/html") }; }); };
+      var seen = start, rows = layout, clash = null;
+      (once ? Promise.resolve() : fetch(location.pathname + location.search, { credentials: "same-origin", cache: "no-store" }).then(read).then(function (r) {
+        var current = r.page.querySelector("form[data-yerinde]");
+        if (!r.res.ok || !current) throw r.res.status;
+        seen = snapshot(current);
+        rows = shape(current);
+        var both = merge(current, start, sent, seen);
+        if (both.clash.length) {
+          clash = both.clash;
+          clash.forEach(function (k) { start[k] = seen[k] || []; }); // yeniden kaydedince benimki geçerli olur
+          form._stale = true;
+          return;
+        }
+        Object.keys(both.take).forEach(function (k) {
+          body.delete(k);
+          both.take[k].forEach(function (v) { body.append(k, v); });
+        });
+      }))
+        .then(function () { return clash ? null : fetch(form.action, { method: "POST", body: body, credentials: "same-origin" }).then(read); })
+        .then(function (r) {
+          if (!r) {
+            form.inert = false;
+            var why = en
+              ? "⚠️ Not saved: someone else changed this while you were editing. Press Save again to keep yours, or Undo to see theirs."
+              : "⚠️ Kaydedilmedi: sen düzenlerken burayı başka biri de değiştirdi. Seninki kalsın diyorsan tekrar Kaydet'e, onunkini görmek için Geri al'a bas.";
+            pin(form, clash[0], why);
+            say(why, "err");
+            return;
+          }
+          var page = r.page;
+          var fresh = page.querySelector("form[data-yerinde]"), result = page.querySelector(".flash");
+          if (!r.res.ok || !fresh || !result) throw r.res.status;
+          var ok = result.classList.contains("ok");
+          // Hata olsa da bir şey yazılmış olabilir (deneme mesajı gitmedi ama zamanlayıcı eklendi): o zaman da yenile.
+          if (!once && ((ok && extra) || shape(fresh) !== (ok ? layout : rows) || changed(ok ? sent : seen, snapshot(fresh)))) return leave(r.res.url);
+          form.inert = false;
+          var old = document.querySelector(".flash");
+          if (old) old.remove();
+          unpin();
+          if (ok) {
+            // "Geri al" artık kaydedilen hâle döner.
+            Array.prototype.forEach.call(form.elements, function (f) {
+              if (f.type === "checkbox" || f.type === "radio") f.defaultChecked = f.checked;
+              else if (f.tagName === "SELECT") Array.prototype.forEach.call(f.options, function (o) { o.defaultSelected = o.selected; });
+              else if ("defaultValue" in f) f.defaultValue = f.value;
+            });
+            start = sent;
+            form._stale = false;
+            var title = document.querySelector(".mtitle h1"), now = page.querySelector(".mtitle h1");
+            if (title && now) title.replaceWith(document.importNode(now, true)); // AÇIK / KAPALI rozeti
+            update();
+          }
+          say(result.textContent, ok ? "ok" : "err");
+          if (once && ok) info.replaceChildren.apply(info, Array.from(document.importNode(result, true).childNodes)); // bağlantı tıklanabilsin
+          var pinned = !ok && pin(form, new URL(r.res.url).searchParams.get("alan"), result.textContent);
+          if (focused && !pinned) focused.focus({ preventScroll: true });
+        })
+        .catch(function (status) {
+          form.inert = false;
+          say(status === 401
+            ? (en ? "❌ Not saved: you are signed out. Type /panel in Discord to sign in again." : "❌ Kaydedilmedi: oturumun kapanmış. Discord'da /panel yazıp yeniden giriş yap.")
+            : (en ? "❌ Could not save. Your edits are still here; try again." : "❌ Kaydedilemedi. Yazdıkların duruyor; tekrar dene."), "err");
+          if (focused) focused.focus({ preventScroll: true });
+        });
+    });
   });
 
   window.addEventListener("beforeunload", function (e) {
@@ -291,6 +465,7 @@
     if (focus) tabs[i].focus();
     // Adres #sekmeN: bir öğenin kimliğiyle aynı olursa tarayıcı Tab gezinmesini oradan başlatır (içeriğe geç bağlantısı atlanır).
     if (!preview) history.replaceState(null, "", "#sekme" + i);
+    if (panels[i]) panels[i].dispatchEvent(new CustomEvent("ax:sekme", { bubbles: true }));
   }
   function visible() { return tabs.filter(function (t) { return t.offsetParent !== null; }); }
   tabs.forEach(function (t, i) {
@@ -331,7 +506,9 @@
   if (!box || typeof AxDiscord === "undefined") return;
   var en = document.documentElement.lang === "en";
   var out = box.querySelector("[data-prev]"), note = box.querySelector("[data-prev-note]");
-  var current = document.querySelector("textarea[data-msg]");
+  // Açık sekmedeki ilk mesaj; hiçbiri görünmüyorsa sayfadaki ilk mesaj.
+  function firstIn(root) { return Array.prototype.find.call(root.querySelectorAll("textarea[data-msg]"), function (t) { return t.offsetParent !== null; }); }
+  var current = firstIn(document) || document.querySelector("textarea[data-msg]");
   var user = box.dataset.user || "", guild = box.dataset.guild || "", members = box.dataset.members || "0";
   var bot = box.dataset.bot || "AxBot";
   var ctx = { en: en, user: user };
@@ -532,7 +709,49 @@
     });
   });
   document.addEventListener("reset", function () { setTimeout(render, 0); }, true);
+  // Sekme değişince o sekmenin mesajı gösterilir.
+  document.addEventListener("ax:sekme", function (e) {
+    var ta = !e.target.contains(current) && firstIn(e.target);
+    if (ta) { current = ta; render(); }
+  });
   render();
+})();
+
+/* Sunucuda çizilen önizlemeler (kartlar, rozetler): `data-canli` alanlarının kaydedilmemiş değerleri adrese eklenir.
+   Aynı anda tek istek gider; o sürerken yazılanların yalnız sonuncusu çizilir. Çizilemezse eldeki resim kalır. */
+(function () {
+  document.querySelectorAll("img[data-canli]").forEach(function (img) {
+    var form = img.closest("form");
+    if (!form) return;
+    var base = img.getAttribute("src"), names = img.dataset.canli.split(" "), busy = false, timer;
+    function wanted() {
+      var query = new URLSearchParams();
+      for (var i = 0; i < names.length; i++) {
+        var field = form.elements[names[i]];
+        if (!field) continue;
+        // Yarım yazılmış adres indirilmeye çalışılmaz.
+        if (/(_url|_background)$|^b_image_/.test(names[i]) && field.value && !/^https:\/\/[^\s\/]+\.[^\s\/]+\/\S/.test(field.value)) return null;
+        query.append(names[i], field.value);
+      }
+      return query.toString();
+    }
+    var shown = wanted();
+    function draw() {
+      var query = wanted();
+      if (busy || query === null || query === shown) return;
+      busy = true;
+      var next = new Image();
+      next.onload = next.onerror = function (e) {
+        busy = false;
+        shown = query;
+        if (e.type === "load") { Array.prototype.forEach.call(img.attributes, function (a) { if (a.name !== "src" && a.name !== "loading") next.setAttribute(a.name, a.value); }); img.replaceWith(next); img = next; }
+        draw();
+      };
+      next.src = base + (base.indexOf("?") < 0 ? "?" : "&") + query;
+    }
+    function later() { clearTimeout(timer); timer = setTimeout(draw, 250); }
+    ["input", "change", "reset"].forEach(function (type) { form.addEventListener(type, later); });
+  });
 })();
 
 /* Aramalı kanal / rol seçici: `select[data-pick]` gizlenir (değeri o taşır), yerine yazınca süzen liste gelir.
@@ -1064,4 +1283,263 @@
       tiles.forEach(([g, b]) => { b.hidden = !!q && !(g.n + " " + slug(g.t).replace(/_/g, " ")).includes(q); });
     });
   }
+})();
+
+// ---- Canlı bağlantı: oturum açık her sayfada tek WebSocket. Sunucu sayfasında olaylar "Canlı akış"a eklenir.
+(function () {
+  var badge = document.getElementById("ws-live-badge");
+  if (!badge) return; // giriş ve hata sayfalarında oturum yok
+  var en = document.documentElement.lang === "en";
+  var feed = document.getElementById("canli-akis");
+  var lastTrack = "";
+  function line(ev) {
+    var d = ev.data;
+    switch (ev.type) {
+      case "member_flow": return (d.joined ? "📥 " : "📤 ") + d.tag + (d.joined ? (en ? " joined" : " sunucuya katıldı") : (en ? " left" : " sunucudan ayrıldı"));
+      case "moderation": return d.action + " · " + d.target;
+      case "ticket": return "🎫 " + (en ? "Ticket #" : "Bilet #") + d.ticket_id + " " + (d.status === "open" ? (en ? "opened" : "açıldı") : (en ? "closed" : "kapandı"));
+      case "track_change":
+        if (d.title === lastTrack) return null; // duraklatıp devam etme
+        lastTrack = d.title;
+        return "🎵 " + d.title + (d.artist ? " · " + d.artist : "");
+      case "stream_status": return d.live ? "🔴 " + d.streamer + (en ? " is live" : " yayında") + (d.title ? ": " + d.title : "") : null;
+    }
+    return null;
+  }
+  function add(ev) {
+    if (!feed || !ev.data || ev.data.guild_id !== feed.getAttribute("data-guild")) return;
+    var text = line(ev);
+    if (!text) return;
+    var empty = feed.querySelector(".note");
+    if (empty) empty.remove();
+    var li = document.createElement("li");
+    var time = document.createElement("time");
+    time.textContent = new Date().toLocaleTimeString(en ? "en-GB" : "tr-TR", { hour: "2-digit", minute: "2-digit" });
+    li.append(time, " " + text);
+    feed.prepend(li);
+    while (feed.children.length > 30) feed.lastElementChild.remove();
+  }
+  function status(live) {
+    badge.textContent = live ? (en ? "● Live" : "● Canlı") : (en ? "○ Connecting" : "○ Bağlanıyor");
+    badge.style.color = live ? "var(--ok)" : "var(--warn)";
+  }
+  function tell(ev) { document.dispatchEvent(new CustomEvent("ax:canli", { detail: ev })); }
+  function connect() {
+    var ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/panel/ws");
+    // Bağlantı kopukken olanlar kaçmış olabilir: dinleyen sayfa parçaları durumu yeniden okur.
+    ws.onopen = function () { status(true); tell({ type: "baglandi" }); };
+    ws.onmessage = function (e) { try { var ev = JSON.parse(e.data); add(ev); tell(ev); } catch (err) {} };
+    ws.onclose = function () { status(false); setTimeout(connect, 3000); };
+  }
+  connect();
+})();
+
+// ---- Canlı müzik kumandası (müzik modülü, "Şu an çalan"): bkz. player.rs.
+(function () {
+  var root = document.getElementById("calan");
+  if (!root) return;
+  var en = document.documentElement.lang === "en", guild = root.getAttribute("data-guild");
+  var url = "/panel/sunucu/" + guild + "/calan", csrf = root.closest("form").querySelector("input[name=csrf]").value;
+  var boxes = {}, timer = 0, reading = 0, lost = false, shown = null;
+  function T(tr, e) { return en ? e : tr; }
+  function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; }
+  function clock(s) {
+    s = Math.max(0, Math.floor(s));
+    var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = ("0" + s % 60).slice(-2);
+    return h ? h + ":" + ("0" + m).slice(-2) + ":" + sec : m + ":" + sec;
+  }
+  function button(text, label, run) {
+    var b = el("button", "ghost", text);
+    b.type = "button"; b.title = label; b.setAttribute("aria-label", label);
+    b.onclick = run;
+    return b;
+  }
+  function title(node, t) {
+    node.replaceChildren();
+    if (/^https?:\/\//.test(t.adres || "")) {
+      var a = el("a", "", t.ad); a.href = t.adres; a.target = "_blank"; a.rel = "noopener noreferrer"; node.append(a);
+    } else node.append(t.ad);
+  }
+  // Durumu okur; arka arkaya gelen olaylarda yalnız son cevap yazılır.
+  function read(body) {
+    var no = ++reading;
+    return fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF": csrf }, body: JSON.stringify(body) } : {})
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d.hata) throw d.hata; if (lost) { lost = false; note(""); } if (no === reading) draw(d.calarlar); if (d.mesaj) note(d.mesaj, true); return true; })
+      .catch(function (e) { note(typeof e === "string" ? e : T("Bota ulaşılamadı.", "Could not reach the bot.")); lost = !body; soon(body ? 150 : 5000); });
+  }
+  function soon(ms) { clearTimeout(timer); timer = setTimeout(read, ms || 150); }
+  function note(text, ok) { message.textContent = text ? (ok ? "✅ " : "❌ ") + text : ""; message.classList.toggle("ok", !!ok); }
+  // Şarkı ekleme satırı. Alanın `name`i yok: ayar formuna karışmaz.
+  function adder(no) {
+    var row = el("div", "calar-dugme"), input = el("input"), busy = false;
+    input.type = "text"; input.maxLength = 300; input.placeholder = T("Şarkı, bağlantı ya da liste", "Song, link or playlist"); input.setAttribute("aria-label", T("Eklenecek şarkı", "Song to add"));
+    var add = button(T("Ekle", "Add"), T("Şarkı ekle", "Add song"), function () {
+      var text = input.value.trim();
+      if (!text || busy) return;
+      busy = add.disabled = true; note(""); add.textContent = T("Aranıyor…", "Searching…");
+      read({ no: no, eylem: "ekle", deger: text }).then(function (ok) {
+        busy = add.disabled = false; add.textContent = T("Ekle", "Add");
+        if (ok) input.value = "";
+      });
+    });
+    input.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); add.click(); } };
+    row.append(input, add);
+    return row;
+  }
+  function box(no) {
+    var b = { el: el("div", "calar") }, p;
+    function send(action, id, value) { note(""); read({ no: no, id: id || p.calan.id, eylem: action, deger: value }); }
+    b.name = el("b", "calar-ad"); b.info = el("span", "note");
+    b.bar = el("input"); b.bar.type = "range"; b.bar.step = 1; b.bar.setAttribute("aria-label", T("Şarkının neresinde", "Position in song"));
+    b.bar.oninput = function () { b.seeking = true; b.tick(); };
+    b.bar.onchange = function () { b.seeking = false; send("sar", null, Number(b.bar.value)); };
+    b.time = el("span", "note calar-sure");
+    b.pause = button("⏸", "", function () { send(p.durdu ? "devam" : "duraklat"); });
+    b.volume = el("input"); b.volume.type = "range"; b.volume.max = 150; b.volume.step = 5;
+    b.volume.setAttribute("aria-label", T("Ses seviyesi", "Volume"));
+    b.level = el("span", "note calar-sure");
+    b.volume.oninput = function () { b.dragging = true; b.level.textContent = "%" + b.volume.value; };
+    b.volume.onchange = function () { b.dragging = false; send("ses", null, Number(b.volume.value)); };
+    b.list = el("ol", "calar-sira"); b.count = el("h4");
+    b.loop = button("🔁", T("Şarkıyı tekrarla", "Repeat song"), function () { send("dongu", null, !p.dongu); });
+    b.mix = button("🔀", T("Sırayı karıştır", "Shuffle queue"), function () { send("karistir"); });
+    var stop = button("⏹", T("Durdur ve kanaldan ayrıl", "Stop and leave"), function () {
+      if (confirm(T("Müzik durdurulsun ve sıra silinsin mi?", "Stop the music and clear the queue?"))) send("durdur");
+    });
+    var row = el("div", "calar-dugme"), line = el("div", "calar-dugme"), sound = el("div", "calar-dugme calar-ses");
+    sound.append("🔊", b.volume, b.level);
+    row.append(b.pause, button("⏭", T("Geç", "Skip"), function () { send("gec"); }), stop, b.loop, b.mix, sound);
+    line.append(b.bar, b.time);
+    b.el.append(b.name, b.info, line, row, adder(no), b.count, b.list);
+    b.tick = function () {
+      var pos = p.konum + (p.durdu ? 0 : (Date.now() - b.at) / 1000 * p.hiz), total = p.calan.sure;
+      if (total) pos = Math.min(pos, total);
+      b.bar.hidden = !total; b.bar.max = Math.max(1, (total || 1) - 1);
+      if (b.seeking) pos = Number(b.bar.value); else b.bar.value = pos;
+      b.bar.setAttribute("aria-valuetext", clock(pos));
+      b.time.textContent = clock(pos) + (total ? " / " + clock(total) : "");
+    };
+    b.update = function (next) {
+      p = next; b.at = Date.now();
+      title(b.name, p.calan);
+      b.info.textContent = [no ? T("Yardımcı bot", "Helper bot") : "", p.kanal && "🔈 " + p.kanal, p.calan.isteyen && T("isteyen: ", "requested by ") + p.calan.isteyen, p.durdu && T("duraklatıldı", "paused")].filter(Boolean).join(" · ");
+      b.pause.textContent = p.durdu ? "▶" : "⏸";
+      b.pause.title = p.durdu ? T("Devam et", "Resume") : T("Duraklat", "Pause");
+      b.pause.setAttribute("aria-label", b.pause.title);
+      b.loop.setAttribute("aria-pressed", String(p.dongu)); b.mix.disabled = p.toplam < 2;
+      if (!b.dragging) { b.volume.value = p.ses; b.level.textContent = "%" + p.ses; }
+      var key = JSON.stringify(p.sira);
+      if (key !== b.key) {
+        b.key = key;
+        b.list.replaceChildren.apply(b.list, p.sira.map(function (t) {
+          var li = el("li"), name = el("span", "calar-ad");
+          title(name, t);
+          li.append(name, el("span", "note", [t.sure && clock(t.sure), t.isteyen].filter(Boolean).join(" · ")),
+            button("▶", T("Şimdi çal: ", "Play now: ") + t.ad, function () { send("cal", t.id); }),
+            button("✕", T("Sıradan çıkar: ", "Remove: ") + t.ad, function () { send("cikar", t.id); }));
+          return li;
+        }));
+      }
+      b.count.textContent = p.toplam ? T("Sırada ", "Up next: ") + p.toplam + T(" şarkı", "") + (p.toplam > p.sira.length ? T(" (ilk ", " (first ") + p.sira.length + ")" : "") : T("Sırada şarkı yok", "Queue is empty");
+      b.tick();
+    };
+    return b;
+  }
+  function draw(players) {
+    var keep = players.map(function (p) {
+      var b = boxes[p.no] || box(p.no);
+      b.update(p);
+      return [p.no, b];
+    });
+    boxes = {};
+    keep.forEach(function (k) { boxes[k[0]] = k[1]; });
+    // Yerleşim yalnız çalar gelince/gidince yeniden kurulur (odak kaybolmasın).
+    if (shown !== Object.keys(boxes).join()) {
+      shown = Object.keys(boxes).join();
+      root.replaceChildren.apply(root, keep.map(function (k) { return k[1].el; }).concat(keep.length ? [] : [empty, starter], [message]));
+    }
+  }
+  var message = el("p", "calar-hata"), empty = el("p", "note", T("Şu an müzik çalmıyor. Discord'da bir ses kanalına gir, sonra buradan şarkı ekle ya da /çal yaz.", "No music is playing. Join a voice channel in Discord, then add a song here or use /çal.")), starter = adder(0);
+  message.setAttribute("role", "status");
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type === "baglandi" || (ev.type === "music_change" && ev.data.guild_id === guild)) soon();
+  });
+  setInterval(function () { if (!document.hidden) Object.keys(boxes).forEach(function (no) { boxes[no].tick(); }); }, 1000);
+  root.replaceChildren(message);
+  read();
+})();
+
+// ---- Kenar çubuğundaki "Gelen kutusu" rozeti: kayıt gelince ya da kapanınca sayı yeniden okunur (bkz. inbox.rs).
+(function () {
+  var badge = document.getElementById("bekleyen"), timer = 0;
+  if (!badge) return;
+  var guild = badge.getAttribute("data-guild");
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type !== "baglandi" && !(ev.type === "inbox" && ev.data.guild_id === guild)) return;
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      fetch("/panel/sunucu/" + guild + "/gelen-kutusu/sayi", { credentials: "same-origin", cache: "no-store" })
+        .then(function (r) { return r.ok ? r.text() : "?"; })
+        .then(function (text) { if (/^(\d+\+?)?$/.test(text)) badge.textContent = text; })
+        .catch(function () {});
+    }, 400);
+  });
+})();
+
+// ---- Yetkili gelen kutusu: karar sayfa yenilenmeden gönderilir, yeni kayıt gelince liste yeniden okunur (bkz. inbox.rs).
+(function () {
+  var root = document.getElementById("gelen"), result = document.getElementById("gelen-sonuc");
+  if (!root) return;
+  var en = document.documentElement.lang === "en", timer = 0, reading = 0;
+  function say(text) {
+    var box = document.createElement("div");
+    box.className = "flash err"; box.textContent = "❌ " + text;
+    result.replaceChildren(box);
+  }
+  // `form.id` olmaz: formun "id" adlı gizli alanı onu gölgeler.
+  function key(input) { return input.form.getAttribute("id"); }
+  // Listeyi değiştirir; yazılmakta olan sebepler ve imleç yerinde kalır.
+  function swap(next) {
+    var typed = {}, active = document.activeElement, focus = root.contains(active) && active.name === "sebep" ? key(active) : "", caret = focus && active.selectionStart;
+    root.querySelectorAll("input[name=sebep]").forEach(function (i) { typed[key(i)] = i.value; });
+    root.replaceChildren.apply(root, Array.from(next.childNodes));
+    root.querySelectorAll("input[name=sebep]").forEach(function (i) {
+      if (typed[key(i)]) i.value = typed[key(i)];
+      if (focus && key(i) === focus) { i.focus({ preventScroll: true }); i.setSelectionRange(caret, caret); }
+    });
+  }
+  function load(body) {
+    var no = ++reading;
+    return fetch(location.pathname, body ? { method: "POST", body: body, credentials: "same-origin" } : { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw r.status; return r.text(); })
+      .then(function (html) {
+        var page = new DOMParser().parseFromString(html, "text/html"), next = page.getElementById("gelen");
+        if (!next) throw 401;
+        if (no === reading) swap(next);
+        if (body) result.replaceChildren.apply(result, Array.from(page.getElementById("gelen-sonuc").childNodes));
+      });
+  }
+  function soon() {
+    clearTimeout(timer);
+    timer = setTimeout(function () { load().catch(function () {}); }, 400);
+  }
+  root.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var form = e.target, body = new URLSearchParams(new FormData(form));
+    if (e.submitter) body.set(e.submitter.name, e.submitter.value);
+    // Karar DM gönderilene kadar sürebilir; bu sırada öbür kartlar kullanılabilir.
+    form.inert = true; form.setAttribute("aria-busy", "true");
+    load(body).catch(function (status) {
+      form.inert = false; form.removeAttribute("aria-busy");
+      say(status === 401 ? (en ? "You are signed out. Type /panel in Discord to sign in again." : "Oturumun kapanmış. Discord'da /panel yazıp yeniden giriş yap.")
+        : (en ? "Could not reach the bot; reload the page and check before trying again." : "Bota ulaşılamadı; tekrar denemeden önce sayfayı yenileyip kontrol et."));
+    });
+  });
+  document.addEventListener("ax:canli", function (e) {
+    var ev = e.detail;
+    if (ev.type === "baglandi" || (ev.type === "inbox" && ev.data.guild_id === root.getAttribute("data-guild"))) soon();
+  });
 })();

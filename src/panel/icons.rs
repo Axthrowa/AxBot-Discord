@@ -1,20 +1,11 @@
 //! Panel ikonları: tek SVG sprite (`icons.svg`, Lucide), `<use>` ile çağrılır.
 //! Discord tarafı emoji kullanmaya devam eder; burası yalnızca panelin görünümü.
 
-use axum::{
-    http::header,
-    response::{IntoResponse, Response},
-};
-
-const SPRITE: &str = include_str!("icons.svg");
-
-pub async fn sprite() -> Response {
-    ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], SPRITE).into_response()
-}
+pub const SPRITE: &str = include_str!("icons.svg");
 
 /// Satır içi ikon; yanındaki yazı adı taşır, ekran okuyucu ikonu atlar.
 pub fn icon(name: &str) -> String {
-    format!("<svg class=\"i\" aria-hidden=\"true\"><use href=\"/panel/icons.svg#{name}\"/></svg>")
+    format!("<svg class=\"i\" aria-hidden=\"true\"><use href=\"{}#{name}\"/></svg>", super::assets::url("/panel/icons.svg"))
 }
 
 /// Modülün panel ikonu.

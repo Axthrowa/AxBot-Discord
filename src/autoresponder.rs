@@ -10,6 +10,7 @@ use dashmap::DashMap;
 use poise::serenity_prelude::{ChannelId, GuildId, UserId};
 use sqlx::PgPool;
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 use crate::games::hangman::tr_lower;
 
@@ -86,27 +87,25 @@ impl Rule {
 
 #[derive(Default)]
 pub struct AutoResponder {
-    rules: DashMap<GuildId, Arc<Vec<Rule>>>,
+    rules: GuildCache<Arc<Vec<Rule>>>,
     last_fired: DashMap<(i64, ChannelId), Instant>,
 }
 
 impl AutoResponder {
     pub async fn rules(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<Vec<Rule>>> {
-        if let Some(rules) = self.rules.get(&guild_id) {
-            return Ok(Arc::clone(rules.value()));
-        }
-        let rows: Vec<(i64, String, String, String)> =
-            sqlx::query_as("SELECT id, trigger, response, match_mode FROM autoresponses WHERE guild_id = $1 ORDER BY length(trigger) DESC")
-                .bind(snowflake(guild_id.get())?)
-                .fetch_all(db)
-                .await?;
-        let rules = Arc::new(
-            rows.into_iter()
-                .map(|(id, trigger, response, mode)| Rule { id, trigger, response, mode: MatchMode::from_db(&mode) })
-                .collect::<Vec<_>>(),
-        );
-        self.rules.insert(guild_id, Arc::clone(&rules));
-        Ok(rules)
+        let load = async {
+            let rows: Vec<(i64, String, String, String)> =
+                sqlx::query_as("SELECT id, trigger, response, match_mode FROM autoresponses WHERE guild_id = $1 ORDER BY length(trigger) DESC")
+                    .bind(snowflake(guild_id.get())?)
+                    .fetch_all(db)
+                    .await?;
+            Ok(Arc::new(
+                rows.into_iter()
+                    .map(|(id, trigger, response, mode)| Rule { id, trigger, response, mode: MatchMode::from_db(&mode) })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        self.rules.get_or_load(guild_id, load).await
     }
 
     /// Mesaja uyan ilk kuralın cevap şablonu (script motoruyla çalıştırılır). Bekleme süresindeyse `None`.
@@ -142,7 +141,7 @@ impl AutoResponder {
         .bind(snowflake(author.get())?)
         .fetch_one(db)
         .await?;
-        self.rules.remove(&guild_id);
+        self.rules.forget(guild_id);
         Ok(inserted)
     }
 
@@ -152,7 +151,7 @@ impl AutoResponder {
             .bind(trigger)
             .execute(db)
             .await?;
-        self.rules.remove(&guild_id);
+        self.rules.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 }

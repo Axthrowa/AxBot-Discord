@@ -193,7 +193,11 @@ pub async fn grant(cache: &serenity::Cache, http: &serenity::Http, guild_id: Gui
         }
         Err(e) => {
             warn!(guild = %guild_id, error = %e, "Doğrulama rolü verilemedi");
-            "❌ Rol verilemedi; botun rolü doğrulama rolünün üstünde olmalı.".to_owned()
+            if crate::net::refused(&e) {
+                "❌ Rol verilemedi; botun rolü doğrulama rolünün üstünde olmalı.".to_owned()
+            } else {
+                "❌ Discord'a şu an ulaşılamıyor; birazdan **Doğrula** butonuna tekrar bas.".to_owned()
+            }
         }
     }
 }

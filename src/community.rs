@@ -49,9 +49,7 @@ pub async fn on_boost(ctx: &serenity::Context, data: &Data, guild_id: GuildId, u
         let safe = ctx.cache.guild(guild_id).and_then(|g| g.roles.get(&role).cloned());
         match safe.map(|r| crate::reaction_roles::check_role(ctx, guild_id, &r)) {
             Some(Ok(())) => {
-                if let Err(e) = ctx.http.add_member_role(guild_id, user.id, role, Some("Sunucu takviyesi")).await {
-                    warn!(guild = %guild_id, error = %e, "Takviye rolü verilemedi");
-                }
+                crate::members::reward_role(&ctx.http, &data.db, guild_id, user.id, role, "Sunucu takviyesi").await;
             }
             Some(Err(reason)) => warn!(guild = %guild_id, reason, "Takviye rolü verilmedi"),
             None => {}
@@ -171,7 +169,12 @@ async fn load_afk(redis: &ConnectionManager, guild_id: GuildId) {
         return;
     }
     let mut conn = redis.clone();
-    let saved: Vec<(u64, String)> = redis::cmd("HGETALL").arg(afk_key(guild_id)).query_async(&mut conn).await.unwrap_or_default();
+    let saved: redis::RedisResult<Vec<(u64, String)>> = redis::cmd("HGETALL").arg(afk_key(guild_id)).query_async(&mut conn).await;
+    let Ok(saved) = saved else {
+        // Sonraki mesajda yeniden okunur; yoksa kayıtlar bot yeniden başlayana dek görünmezdi.
+        AFK_LOADED.remove(&guild_id);
+        return;
+    };
     for (user, value) in saved {
         let Some((since, reason)) = value.split_once('|') else { continue };
         if let (Ok(since), true) = (since.parse(), user != 0) {
@@ -238,7 +241,6 @@ async fn handle_afk(ctx: &serenity::Context, data: &Data, guild_id: GuildId, msg
 struct StickyState {
     count: u32,
     last_post: Option<Instant>,
-    message: Option<MessageId>,
     /// Gönderim sürerken ikinci bir gönderim başlamasın.
     busy: bool,
 }
@@ -250,30 +252,56 @@ fn sticky_due(count: u32, since_last: Option<Duration>) -> bool {
     count >= STICKY_EVERY && since_last.is_none_or(|d| d >= STICKY_COOLDOWN)
 }
 
-async fn handle_sticky(ctx: &serenity::Context, settings: &CommunitySettings, msg: &Message) {
+async fn handle_sticky(ctx: &serenity::Context, redis: &ConnectionManager, guild_id: GuildId, settings: &CommunitySettings, msg: &Message) {
     let Some(sticky) = settings.sticky.iter().find(|s| s.channel == msg.channel_id.get()) else {
         return;
     };
     // Kilit `await`'ten önce bırakılır.
-    let previous = {
-        let mut state = STICKY.entry(msg.channel_id).or_insert(StickyState { count: STICKY_EVERY, last_post: None, message: None, busy: false });
+    {
+        let mut state = STICKY.entry(msg.channel_id).or_insert(StickyState { count: STICKY_EVERY, last_post: None, busy: false });
         state.count = state.count.saturating_add(1);
         if state.busy || !sticky_due(state.count, state.last_post.map(|at| at.elapsed())) {
             return;
         }
         state.busy = true;
         state.count = 0;
-        state.message.take()
-    };
-    if let Some(old) = previous {
-        let _ = msg.channel_id.delete_message(&ctx.http, old).await;
     }
-    let embed = CreateEmbed::new().description(&sticky.text).colour(serenity::Colour::from_rgb(250, 166, 26)).footer(serenity::CreateEmbedFooter::new("📌 Sabit mesaj"));
-    let sent = msg.channel_id.send_message(&ctx.http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await;
+    repost_sticky(&ctx.http, redis, guild_id, msg.channel_id, &sticky.text).await;
     if let Some(mut state) = STICKY.get_mut(&msg.channel_id) {
         state.busy = false;
         state.last_post = Some(Instant::now());
-        state.message = sent.ok().map(|m| m.id);
+    }
+}
+
+/// Kanal → son sabit mesaj. Redis'te durur: bot yeniden başlayınca eskisi silinmeden ikincisi gönderilmesin.
+fn sticky_key(guild_id: GuildId) -> String {
+    format!("sabit:{guild_id}")
+}
+
+/// Eski sabit mesajı silip yenisini gönderir. Gönderilemezse eskinin kimliği durur.
+async fn repost_sticky(http: &serenity::Http, redis: &ConnectionManager, guild_id: GuildId, channel: ChannelId, text: &str) {
+    let mut conn = redis.clone();
+    let old: redis::RedisResult<Option<u64>> = redis::cmd("HGET").arg(sticky_key(guild_id)).arg(channel.get()).query_async(&mut conn).await;
+    // Eskisi bilinmiyorsa silinemez; ikinci kopya bırakmaktansa bu tur atlanır.
+    let Ok(old) = old else { return };
+    if let Some(old) = old.filter(|id| *id != 0).map(MessageId::new) {
+        match crate::net::twice(|| channel.delete_message(http, old)).await {
+            Err(e) if !crate::net::missing(&e) => {
+                debug!(channel = %channel, error = %e, "Eski sabit mesaj silinemedi");
+                return;
+            }
+            _ => {}
+        }
+    }
+    let embed = CreateEmbed::new().description(text).colour(serenity::Colour::from_rgb(250, 166, 26)).footer(serenity::CreateEmbedFooter::new("📌 Sabit mesaj"));
+    match channel.send_message(http, CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new())).await {
+        Ok(sent) => {
+            let saved: redis::RedisResult<()> = redis::cmd("HSET").arg(sticky_key(guild_id)).arg(channel.get()).arg(sent.id.get()).query_async(&mut conn).await;
+            if let Err(e) = saved {
+                warn!(channel = %channel, error = %e, "Sabit mesajın kimliği kaydedilemedi; eskisi silinemeyecek");
+            }
+        }
+        Err(e) => debug!(channel = %channel, error = %e, "Sabit mesaj gönderilemedi"),
     }
 }
 
@@ -407,7 +435,10 @@ async fn handle_word_chain(ctx: &serenity::Context, data: &Data, guild_id: Guild
     let Ok((last, last_user, count)) = state else {
         return;
     };
-    let used: bool = redis::cmd("SISMEMBER").arg(&used_key).arg(&word).query_async(&mut conn).await.unwrap_or(false);
+    let used: redis::RedisResult<bool> = redis::cmd("SISMEMBER").arg(&used_key).arg(&word).query_async(&mut conn).await;
+    let Ok(used) = used else {
+        return;
+    };
     let result = judge_word(last.as_deref(), last_user, msg.author.id.get(), &word, used);
     let react = |emoji: &'static str| msg.react(&ctx.http, ReactionType::Unicode(emoji.to_owned()));
     match result {
@@ -479,7 +510,7 @@ async fn record_activity(redis: &ConnectionManager, guild_id: GuildId, channel: 
 
 /// Türkiye saatiyle (UTC+3) haftanın günü (0 = Pazartesi) ve saat: "gün:saat".
 pub fn hour_slot(unix: i64) -> String {
-    let local = unix + 3 * 3600;
+    let local = unix + crate::tz::TURKEY_OFFSET_SECS;
     // 1970-01-01 Perşembe'ydi (Pazartesi'den 3 gün sonra).
     let weekday = (local.div_euclid(86_400) + 3).rem_euclid(7);
     let hour = local.rem_euclid(86_400) / 3600;
@@ -587,7 +618,7 @@ pub async fn on_message(ctx: &serenity::Context, data: &Data, guild_id: GuildId,
     let settings = data.settings.get::<CommunitySettings>(&data.db, guild_id).await.ok();
     let sticky = async {
         if let Some(settings) = settings.as_deref() {
-            handle_sticky(ctx, settings, msg).await;
+            handle_sticky(ctx, &data.redis, guild_id, settings, msg).await;
         }
     };
     let counting = async {
@@ -642,10 +673,8 @@ pub async fn on_join(ctx: &serenity::Context, data: &Data, member: &Member) {
     if allowed.is_empty() {
         return;
     }
-    match member.add_roles(&ctx.http, &allowed).await {
-        Ok(_) => tracing::info!(guild = %guild_id, user = %member.user.id, count = allowed.len(), "Kalıcı roller geri verildi"),
-        Err(e) => warn!(guild = %guild_id, user = %member.user.id, error = %e, "Kalıcı roller verilemedi"),
-    }
+    crate::members::give_or_retry(&ctx.http, &data.scheduler, guild_id, member.user.id, &allowed).await;
+    tracing::info!(guild = %guild_id, user = %member.user.id, count = allowed.len(), "Kalıcı roller geri veriliyor");
 }
 
 #[cfg(test)]
@@ -729,6 +758,64 @@ pub fn period_start(period: crate::leveling::Period, now: i64) -> i64 {
     start_day * 86_400 - 3 * 3600
 }
 
+/// Biten dönemin ilk üçünü duyurur. Ödüller duyuru gidince kesinleşir: ağ hatasında ödenmez, iş baştan denenir.
+#[allow(clippy::too_many_arguments)]
+async fn announce_season(
+    ctx: &serenity::Context,
+    db: &sqlx::PgPool,
+    redis: &ConnectionManager,
+    guild_id: GuildId,
+    channel: ChannelId,
+    settings: &CommunitySettings,
+    period: crate::leveling::Period,
+    label: &str,
+    finished: &str,
+) -> anyhow::Result<()> {
+    let winners: Vec<(u64, f64)> = redis::cmd("ZREVRANGE").arg(finished).arg(0).arg(2).arg("WITHSCORES").query_async(&mut redis.clone()).await?;
+    if winners.is_empty() {
+        return Ok(());
+    }
+    let mut role_line = None;
+    if period == crate::leveling::Period::Week {
+        if let (Some(role), Some((user, _))) = (settings.weekly_role.filter(|r| *r != 0), winners.first().filter(|(u, _)| *u != 0)) {
+            if crate::engage::move_weekly_role(ctx, redis, guild_id, serenity::RoleId::new(role), UserId::new(*user)).await {
+                role_line = Some(format!("\n🎖️ <@{user}> bu hafta <@&{role}> rolünü taşıyor."));
+            }
+        }
+    }
+    let mut tx = db.begin().await?;
+    let mut lines = Vec::new();
+    for (place, (user, xp)) in winners.iter().enumerate() {
+        let prize = i64::from(settings.season_reward.min(MAX_SEASON_REWARD)) >> place;
+        let mut line = format!("{} <@{user}> — **{:.0}** XP", ["🥇", "🥈", "🥉"].get(place).copied().unwrap_or("•"), xp);
+        if prize > 0 && *user != 0 {
+            crate::economy::add(&mut *tx, guild_id, UserId::new(*user), prize).await?;
+            line.push_str(&format!(" · ödül {}", crate::economy::cash(guild_id, prize)));
+        }
+        lines.push(line);
+    }
+    lines.extend(role_line);
+    let embed = CreateEmbed::new()
+        .title(format!("🏆 {label} en aktifleri"))
+        .description(format!("{}\n\nYeni dönem başladı; sıralama için `/seviye sıralama dönem:`", lines.join("\n")))
+        .colour(serenity::Colour::GOLD);
+    let users: Vec<UserId> = winners.iter().filter(|(u, _)| *u != 0).map(|(u, _)| UserId::new(*u)).collect();
+    let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().users(users));
+    let sent = channel.send_message(&ctx.http, message).await;
+    if let Err(e) = &sent {
+        if !crate::net::refused(e) {
+            tx.rollback().await?;
+            sent?;
+            return Ok(());
+        }
+    }
+    // Kanala yazılamıyor olsa da (yetki, silinmiş kanal) ödül verilir.
+    tx.commit().await?;
+    sent?;
+    tracing::info!(guild = %guild_id, period = ?period, "Sezon kazananları duyuruldu");
+    Ok(())
+}
+
 /// Biten haftanın / ayın kazananlarını duyurur ve ödüllerini verir (sunucu başına dönem başına bir kez).
 pub fn spawn_seasons(ctx: serenity::Context, db: sqlx::PgPool, redis: ConnectionManager, settings: crate::settings::PluginSettings, leveling: Arc<crate::leveling::Leveling>) {
     use crate::leveling::Period;
@@ -747,40 +834,14 @@ pub fn spawn_seasons(ctx: serenity::Context, db: sqlx::PgPool, redis: Connection
                             continue;
                         }
                         let finished = crate::leveling::period_key(guild_id, period, previous_period_instant(period, now));
-                        // NX: aynı dönem iki kez duyurulmaz.
-                        let mut conn = redis.clone();
-                        let first: Option<String> = redis::cmd("SET").arg(format!("sezon:{finished}")).arg(1).arg("EX").arg(40 * 86_400).arg("NX").query_async(&mut conn).await.unwrap_or(None);
-                        if first.is_none() {
+                        // Aynı dönem iki kez duyurulmaz.
+                        let mark = format!("sezon:{finished}");
+                        if !crate::cache::first_time(&redis, &mark, 40 * 86_400).await {
                             continue;
                         }
-                        let winners: Vec<(u64, f64)> = redis::cmd("ZREVRANGE").arg(&finished).arg(0).arg(2).arg("WITHSCORES").query_async(&mut conn).await.unwrap_or_default();
-                        if winners.is_empty() {
-                            continue;
-                        }
-                        let mut lines = Vec::new();
-                        for (place, (user, xp)) in winners.iter().enumerate() {
-                            let prize = i64::from(current.season_reward.min(MAX_SEASON_REWARD)) >> place;
-                            let mut line = format!("{} <@{user}> — **{:.0}** XP", ["🥇", "🥈", "🥉"].get(place).copied().unwrap_or("•"), xp);
-                            if prize > 0 && *user != 0 && crate::economy::add(&db, guild_id, UserId::new(*user), prize).await.is_ok() {
-                                line.push_str(&format!(" · ödül {}", crate::economy::cash(guild_id, prize)));
-                            }
-                            lines.push(line);
-                        }
-                        let embed = CreateEmbed::new()
-                            .title(format!("🏆 {label} en aktifleri"))
-                            .description(format!("{}\n\nYeni dönem başladı; sıralama için `/seviye sıralama dönem:`", lines.join("\n")))
-                            .colour(serenity::Colour::GOLD);
-                        if period == Period::Week {
-                            if let (Some(role), Some((user, _))) = (current.weekly_role.filter(|r| *r != 0), winners.first().filter(|(u, _)| *u != 0)) {
-                                crate::engage::move_weekly_role(&ctx, &redis, guild_id, serenity::RoleId::new(role), UserId::new(*user)).await;
-                                lines.push(format!("\n🎖️ <@{user}> bu hafta <@&{role}> rolünü taşıyor."));
-                            }
-                        }
-                        let users: Vec<UserId> = winners.iter().filter(|(u, _)| *u != 0).map(|(u, _)| UserId::new(*u)).collect();
-                        let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new().users(users));
-                        match channel.send_message(&ctx.http, message).await {
-                            Ok(_) => tracing::info!(guild = %guild_id, period = ?period, "Sezon kazananları duyuruldu"),
-                            Err(e) => warn!(guild = %guild_id, error = %e, "Sezon duyurusu gönderilemedi"),
+                        if let Err(e) = announce_season(&ctx, &db, &redis, guild_id, channel, &current, period, label, &finished).await {
+                            warn!(guild = %guild_id, error = ?e, "Sezon duyurusu gönderilemedi");
+                            crate::engage::retry_unless_refused(&redis, &mark, &e).await;
                         }
                     }
                 }
@@ -801,6 +862,24 @@ pub async fn next_confession(redis: &ConnectionManager, guild_id: GuildId) -> re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Yeni sabit mesaj gönderilemezse eskinin kimliği unutulmaz; yoksa kanalda iki sabit mesaj kalırdı.
+    #[tokio::test]
+    #[ignore = "gerçek Redis gerektirir (docker compose up)"]
+    async fn live_sticky_is_remembered() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, channel) = (GuildId::new(1), ChannelId::new(2));
+        let mut conn = redis.clone();
+        let _: () = redis::cmd("HSET").arg(sticky_key(guild)).arg(2).arg(77).query_async(&mut conn).await?;
+        for status in [None, Some("403 Forbidden"), Some("404 Not Found")] {
+            repost_sticky(&crate::net::tests::fake_discord(status).await?, &redis, guild, channel, "metin").await;
+            let kept: Option<u64> = redis::cmd("HGET").arg(sticky_key(guild)).arg(2).query_async(&mut conn).await?;
+            assert_eq!(kept, Some(77), "{status:?}");
+        }
+        crate::cache::forget(&redis, &sticky_key(guild)).await;
+        Ok(())
+    }
 
     #[test]
     fn counting_rules() {

@@ -41,8 +41,7 @@ return val
 
 /// Türkiye saatiyle (UTC+3) bugünün tarihi.
 pub fn today() -> NaiveDate {
-    let local = chrono::Utc::now() + chrono::Duration::hours(3);
-    local.date_naive()
+    crate::tz::turkey_now().date_naive()
 }
 
 pub fn server_key(guild_id: GuildId, date: NaiveDate) -> String {
@@ -153,68 +152,99 @@ pub async fn record_voice_minute(
 
 /// Tüm kirli analitik sayaçlarını PostgreSQL'e toplu olarak aktarır.
 pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usize> {
-    let script = redis::Script::new(POP_HASH_SCRIPT);
-    let mut written = 0;
-
-    written += flush_servers(db, redis, &script).await?;
-    written += flush_channels(db, redis, &script).await?;
-    written += flush_members(db, redis, &script).await?;
-    written += flush_member_voice(db, redis, &script).await?;
-
+    let mut written = flush_servers(db, redis).await?;
+    written += flush_channels(db, redis).await?;
+    written += flush_members(db, redis).await?;
+    written += flush_member_voice(db, redis).await?;
     Ok(written)
 }
 
-async fn flush_servers(
-    db: &PgPool,
-    redis: &ConnectionManager,
-    script: &redis::Script,
-) -> anyhow::Result<usize> {
+/// Redis'ten çekilmiş bir sayaç.
+struct Popped<T> {
+    /// Kirli listesindeki adı.
+    dirty: String,
+    key: String,
+    id: T,
+    hash: HashMap<String, i64>,
+}
+
+/// Redis'ten çekilmiş, henüz PostgreSQL'e yazılmamış sayaçlar.
+struct Batch<T> {
+    dirty_set: &'static str,
+    items: Vec<Popped<T>>,
+    /// Okunamayanlar: listeye geri konur, sonraki turda denenir.
+    unread: Vec<String>,
+    error: Option<redis::RedisError>,
+}
+
+/// Sıradaki sayaçları Redis'ten çeker; liste boşsa `None`. `parse`: liste adı → (kimlik, sayaç anahtarı).
+async fn pop<T>(redis: &ConnectionManager, dirty_set: &'static str, parse: fn(&str) -> Option<(T, String)>) -> anyhow::Result<Option<Batch<T>>> {
     let mut conn = redis.clone();
+    let script = redis::Script::new(POP_HASH_SCRIPT);
+    let members: Vec<String> = redis::cmd("SPOP").arg(dirty_set).arg(FLUSH_BATCH).query_async(&mut conn).await?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let mut batch = Batch { dirty_set, items: Vec::with_capacity(members.len()), unread: Vec::new(), error: None };
+    for dirty in members {
+        let Some((id, key)) = parse(&dirty) else { continue };
+        match script.key(&key).invoke_async::<HashMap<String, i64>>(&mut conn).await {
+            Ok(hash) if hash.is_empty() => {}
+            Ok(hash) => batch.items.push(Popped { dirty, key, id, hash }),
+            Err(e) => {
+                batch.unread.push(dirty);
+                batch.error = Some(e);
+            }
+        }
+    }
+    Ok(Some(batch))
+}
+
+impl<T> Batch<T> {
+    fn ids(&self, id: impl Fn(&T) -> u64) -> anyhow::Result<Vec<i64>> {
+        self.items.iter().map(|i| snowflake(id(&i.id))).collect()
+    }
+
+    fn sums(&self, field: &str) -> Vec<i64> {
+        self.items.iter().map(|i| i.hash.get(field).copied().unwrap_or(0)).collect()
+    }
+
+    fn sums32(&self, field: &str) -> Vec<i32> {
+        self.sums(field).into_iter().map(|n| i32::try_from(n).unwrap_or(0)).collect()
+    }
+
+    /// Yazılan kayıt sayısı. Yazılamayan sayaçları ve okunamayanların adını Redis'e geri koyar, hatayı döner.
+    async fn finish(self, redis: &ConnectionManager, written: sqlx::Result<sqlx::postgres::PgQueryResult>) -> anyhow::Result<usize> {
+        let count = self.items.len();
+        let mut pipe = redis::pipe();
+        if written.is_err() {
+            for item in &self.items {
+                for (field, n) in &item.hash {
+                    pipe.cmd("HINCRBY").arg(&item.key).arg(field).arg(*n).ignore();
+                }
+                pipe.cmd("SADD").arg(self.dirty_set).arg(&item.dirty).ignore();
+            }
+        }
+        for dirty in &self.unread {
+            pipe.cmd("SADD").arg(self.dirty_set).arg(dirty).ignore();
+        }
+        if written.is_err() || !self.unread.is_empty() {
+            let restored: redis::RedisResult<()> = pipe.query_async(&mut redis.clone()).await;
+            if let Err(e) = restored {
+                warn!(error = %e, set = self.dirty_set, "Analitik sayaçları Redis'e geri konamadı");
+            }
+        }
+        written?;
+        match self.error {
+            Some(e) => Err(e).context("Redis sayaçları okunamadı"),
+            None => Ok(count),
+        }
+    }
+}
+
+async fn flush_servers(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usize> {
     let mut written = 0;
-
-    loop {
-        let members: Vec<String> = redis::cmd("SPOP")
-            .arg(DIRTY_SERVERS)
-            .arg(FLUSH_BATCH)
-            .query_async(&mut conn)
-            .await?;
-        if members.is_empty() {
-            break;
-        }
-
-        let mut items = Vec::with_capacity(members.len());
-        for m in &members {
-            let Some((guild, date)) = parse_dirty_server(m) else { continue };
-            let key = server_key(GuildId::new(guild), date);
-            let raw: HashMap<String, i64> = script.key(&key).invoke_async(&mut conn).await.unwrap_or_default();
-            if !raw.is_empty() {
-                items.push((m.clone(), guild, date, raw));
-            }
-        }
-
-        if items.is_empty() {
-            if members.len() < FLUSH_BATCH {
-                break;
-            }
-            continue;
-        }
-
-        let mut guilds = Vec::with_capacity(items.len());
-        let mut dates = Vec::with_capacity(items.len());
-        let mut messages = Vec::with_capacity(items.len());
-        let mut voice_secs = Vec::with_capacity(items.len());
-        let mut joined = Vec::with_capacity(items.len());
-        let mut left = Vec::with_capacity(items.len());
-
-        for (_, g, d, hash) in &items {
-            guilds.push(snowflake(*g)?);
-            dates.push(*d);
-            messages.push(hash.get("messages").copied().unwrap_or(0));
-            voice_secs.push(hash.get("voice_secs").copied().unwrap_or(0));
-            joined.push(i32::try_from(hash.get("joined").copied().unwrap_or(0)).unwrap_or(0));
-            left.push(i32::try_from(hash.get("left").copied().unwrap_or(0)).unwrap_or(0));
-        }
-
+    while let Some(batch) = pop(redis, DIRTY_SERVERS, |m| parse_dirty_server(m).map(|id| (id, server_key(GuildId::new(id.0), id.1)))).await? {
         let result = sqlx::query(
             "INSERT INTO server_daily_stats (guild_id, stat_date, messages_count, voice_seconds, members_joined, members_left)
              SELECT * FROM UNNEST($1::BIGINT[], $2::DATE[], $3::BIGINT[], $4::BIGINT[], $5::INT[], $6::INT[])
@@ -224,89 +254,22 @@ async fn flush_servers(
                  members_joined = server_daily_stats.members_joined + EXCLUDED.members_joined,
                  members_left = server_daily_stats.members_left + EXCLUDED.members_left",
         )
-        .bind(&guilds)
-        .bind(&dates)
-        .bind(&messages)
-        .bind(&voice_secs)
-        .bind(&joined)
-        .bind(&left)
+        .bind(batch.ids(|id| id.0)?)
+        .bind(batch.items.iter().map(|i| i.id.1).collect::<Vec<_>>())
+        .bind(batch.sums("messages"))
+        .bind(batch.sums("voice_secs"))
+        .bind(batch.sums32("joined"))
+        .bind(batch.sums32("left"))
         .execute(db)
         .await;
-
-        if let Err(e) = result {
-            // Hata durumunda deltalari geri koy
-            for (m, g, d, hash) in &items {
-                let key = server_key(GuildId::new(*g), *d);
-                let mut pipe = redis::pipe();
-                for (k, v) in hash {
-                    pipe.cmd("HINCRBY").arg(&key).arg(k).arg(*v).ignore();
-                }
-                pipe.cmd("SADD").arg(DIRTY_SERVERS).arg(m).ignore();
-                let _: redis::RedisResult<()> = pipe.query_async(&mut conn).await;
-            }
-            return Err(e).context("server_daily_stats PostgreSQL'e yazılamadı");
-        }
-
-        written += items.len();
-        if members.len() < FLUSH_BATCH {
-            break;
-        }
+        written += batch.finish(redis, result).await.context("server_daily_stats PostgreSQL'e yazılamadı")?;
     }
-
     Ok(written)
 }
 
-async fn flush_channels(
-    db: &PgPool,
-    redis: &ConnectionManager,
-    script: &redis::Script,
-) -> anyhow::Result<usize> {
-    let mut conn = redis.clone();
+async fn flush_channels(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usize> {
     let mut written = 0;
-
-    loop {
-        let members: Vec<String> = redis::cmd("SPOP")
-            .arg(DIRTY_CHANNELS)
-            .arg(FLUSH_BATCH)
-            .query_async(&mut conn)
-            .await?;
-        if members.is_empty() {
-            break;
-        }
-
-        let mut items = Vec::with_capacity(members.len());
-        for m in &members {
-            let Some((guild, channel, date)) = parse_dirty_channel(m) else { continue };
-            let key = channel_key(GuildId::new(guild), ChannelId::new(channel), date);
-            let raw: HashMap<String, i64> = script.key(&key).invoke_async(&mut conn).await.unwrap_or_default();
-            if !raw.is_empty() {
-                items.push((m.clone(), guild, channel, date, raw));
-            }
-        }
-
-        if items.is_empty() {
-            if members.len() < FLUSH_BATCH {
-                break;
-            }
-            continue;
-        }
-
-        let mut guilds = Vec::with_capacity(items.len());
-        let mut channels = Vec::with_capacity(items.len());
-        let mut dates = Vec::with_capacity(items.len());
-        let mut is_voice = Vec::with_capacity(items.len());
-        let mut messages = Vec::with_capacity(items.len());
-        let mut voice_secs = Vec::with_capacity(items.len());
-
-        for (_, g, c, d, hash) in &items {
-            guilds.push(snowflake(*g)?);
-            channels.push(snowflake(*c)?);
-            dates.push(*d);
-            is_voice.push(hash.get("is_voice").copied().unwrap_or(0) > 0);
-            messages.push(hash.get("messages").copied().unwrap_or(0));
-            voice_secs.push(hash.get("voice_secs").copied().unwrap_or(0));
-        }
-
+    while let Some(batch) = pop(redis, DIRTY_CHANNELS, |m| parse_dirty_channel(m).map(|id| (id, channel_key(GuildId::new(id.0), ChannelId::new(id.1), id.2)))).await? {
         let result = sqlx::query(
             "INSERT INTO channel_daily_stats (guild_id, channel_id, stat_date, is_voice, messages_count, voice_seconds)
              SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::DATE[], $4::BOOLEAN[], $5::BIGINT[], $6::BIGINT[])
@@ -315,88 +278,22 @@ async fn flush_channels(
                  messages_count = channel_daily_stats.messages_count + EXCLUDED.messages_count,
                  voice_seconds = channel_daily_stats.voice_seconds + EXCLUDED.voice_seconds",
         )
-        .bind(&guilds)
-        .bind(&channels)
-        .bind(&dates)
-        .bind(&is_voice)
-        .bind(&messages)
-        .bind(&voice_secs)
+        .bind(batch.ids(|id| id.0)?)
+        .bind(batch.ids(|id| id.1)?)
+        .bind(batch.items.iter().map(|i| i.id.2).collect::<Vec<_>>())
+        .bind(batch.sums("is_voice").iter().map(|n| *n > 0).collect::<Vec<_>>())
+        .bind(batch.sums("messages"))
+        .bind(batch.sums("voice_secs"))
         .execute(db)
         .await;
-
-        if let Err(e) = result {
-            for (m, g, c, d, hash) in &items {
-                let key = channel_key(GuildId::new(*g), ChannelId::new(*c), *d);
-                let mut pipe = redis::pipe();
-                for (k, v) in hash {
-                    pipe.cmd("HINCRBY").arg(&key).arg(k).arg(*v).ignore();
-                }
-                pipe.cmd("SADD").arg(DIRTY_CHANNELS).arg(m).ignore();
-                let _: redis::RedisResult<()> = pipe.query_async(&mut conn).await;
-            }
-            return Err(e).context("channel_daily_stats PostgreSQL'e yazılamadı");
-        }
-
-        written += items.len();
-        if members.len() < FLUSH_BATCH {
-            break;
-        }
+        written += batch.finish(redis, result).await.context("channel_daily_stats PostgreSQL'e yazılamadı")?;
     }
-
     Ok(written)
 }
 
-async fn flush_members(
-    db: &PgPool,
-    redis: &ConnectionManager,
-    script: &redis::Script,
-) -> anyhow::Result<usize> {
-    let mut conn = redis.clone();
+async fn flush_members(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usize> {
     let mut written = 0;
-
-    loop {
-        let members: Vec<String> = redis::cmd("SPOP")
-            .arg(DIRTY_MEMBERS)
-            .arg(FLUSH_BATCH)
-            .query_async(&mut conn)
-            .await?;
-        if members.is_empty() {
-            break;
-        }
-
-        let mut items = Vec::with_capacity(members.len());
-        for m in &members {
-            let Some((guild, user, date)) = parse_dirty_member(m) else { continue };
-            let key = member_key(GuildId::new(guild), UserId::new(user), date);
-            let raw: HashMap<String, i64> = script.key(&key).invoke_async(&mut conn).await.unwrap_or_default();
-            if !raw.is_empty() {
-                items.push((m.clone(), guild, user, date, raw));
-            }
-        }
-
-        if items.is_empty() {
-            if members.len() < FLUSH_BATCH {
-                break;
-            }
-            continue;
-        }
-
-        let mut guilds = Vec::with_capacity(items.len());
-        let mut users = Vec::with_capacity(items.len());
-        let mut dates = Vec::with_capacity(items.len());
-        let mut messages = Vec::with_capacity(items.len());
-        let mut voice_secs = Vec::with_capacity(items.len());
-        let mut voice_xp = Vec::with_capacity(items.len());
-
-        for (_, g, u, d, hash) in &items {
-            guilds.push(snowflake(*g)?);
-            users.push(snowflake(*u)?);
-            dates.push(*d);
-            messages.push(i32::try_from(hash.get("messages").copied().unwrap_or(0)).unwrap_or(0));
-            voice_secs.push(i32::try_from(hash.get("voice_secs").copied().unwrap_or(0)).unwrap_or(0));
-            voice_xp.push(hash.get("voice_xp").copied().unwrap_or(0));
-        }
-
+    while let Some(batch) = pop(redis, DIRTY_MEMBERS, |m| parse_dirty_member(m).map(|id| (id, member_key(GuildId::new(id.0), UserId::new(id.1), id.2)))).await? {
         let result = sqlx::query(
             "INSERT INTO member_daily_stats (guild_id, user_id, stat_date, messages_count, voice_seconds, voice_xp_earned)
              SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::DATE[], $4::INT[], $5::INT[], $6::BIGINT[])
@@ -405,84 +302,22 @@ async fn flush_members(
                  voice_seconds = member_daily_stats.voice_seconds + EXCLUDED.voice_seconds,
                  voice_xp_earned = member_daily_stats.voice_xp_earned + EXCLUDED.voice_xp_earned",
         )
-        .bind(&guilds)
-        .bind(&users)
-        .bind(&dates)
-        .bind(&messages)
-        .bind(&voice_secs)
-        .bind(&voice_xp)
+        .bind(batch.ids(|id| id.0)?)
+        .bind(batch.ids(|id| id.1)?)
+        .bind(batch.items.iter().map(|i| i.id.2).collect::<Vec<_>>())
+        .bind(batch.sums32("messages"))
+        .bind(batch.sums32("voice_secs"))
+        .bind(batch.sums("voice_xp"))
         .execute(db)
         .await;
-
-        if let Err(e) = result {
-            for (m, g, u, d, hash) in &items {
-                let key = member_key(GuildId::new(*g), UserId::new(*u), *d);
-                let mut pipe = redis::pipe();
-                for (k, v) in hash {
-                    pipe.cmd("HINCRBY").arg(&key).arg(k).arg(*v).ignore();
-                }
-                pipe.cmd("SADD").arg(DIRTY_MEMBERS).arg(m).ignore();
-                let _: redis::RedisResult<()> = pipe.query_async(&mut conn).await;
-            }
-            return Err(e).context("member_daily_stats PostgreSQL'e yazılamadı");
-        }
-
-        written += items.len();
-        if members.len() < FLUSH_BATCH {
-            break;
-        }
+        written += batch.finish(redis, result).await.context("member_daily_stats PostgreSQL'e yazılamadı")?;
     }
-
     Ok(written)
 }
 
-async fn flush_member_voice(
-    db: &PgPool,
-    redis: &ConnectionManager,
-    script: &redis::Script,
-) -> anyhow::Result<usize> {
-    let mut conn = redis.clone();
+async fn flush_member_voice(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usize> {
     let mut written = 0;
-
-    loop {
-        let members: Vec<String> = redis::cmd("SPOP")
-            .arg(DIRTY_VOICE)
-            .arg(FLUSH_BATCH)
-            .query_async(&mut conn)
-            .await?;
-        if members.is_empty() {
-            break;
-        }
-
-        let mut items = Vec::with_capacity(members.len());
-        for m in &members {
-            let Some((guild, user)) = parse_dirty_voice(m) else { continue };
-            let key = voice_key(GuildId::new(guild), UserId::new(user));
-            let raw: HashMap<String, i64> = script.key(&key).invoke_async(&mut conn).await.unwrap_or_default();
-            if !raw.is_empty() {
-                items.push((m.clone(), guild, user, raw));
-            }
-        }
-
-        if items.is_empty() {
-            if members.len() < FLUSH_BATCH {
-                break;
-            }
-            continue;
-        }
-
-        let mut guilds = Vec::with_capacity(items.len());
-        let mut users = Vec::with_capacity(items.len());
-        let mut voice_secs = Vec::with_capacity(items.len());
-        let mut voice_xp = Vec::with_capacity(items.len());
-
-        for (_, g, u, hash) in &items {
-            guilds.push(snowflake(*g)?);
-            users.push(snowflake(*u)?);
-            voice_secs.push(hash.get("voice_secs").copied().unwrap_or(0));
-            voice_xp.push(hash.get("voice_xp").copied().unwrap_or(0));
-        }
-
+    while let Some(batch) = pop(redis, DIRTY_VOICE, |m| parse_dirty_voice(m).map(|id| (id, voice_key(GuildId::new(id.0), UserId::new(id.1))))).await? {
         let result = sqlx::query(
             "INSERT INTO member_voice_stats (guild_id, user_id, total_voice_seconds, total_voice_xp)
              SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BIGINT[])
@@ -491,32 +326,14 @@ async fn flush_member_voice(
                  total_voice_xp = member_voice_stats.total_voice_xp + EXCLUDED.total_voice_xp,
                  updated_at = now()",
         )
-        .bind(&guilds)
-        .bind(&users)
-        .bind(&voice_secs)
-        .bind(&voice_xp)
+        .bind(batch.ids(|id| id.0)?)
+        .bind(batch.ids(|id| id.1)?)
+        .bind(batch.sums("voice_secs"))
+        .bind(batch.sums("voice_xp"))
         .execute(db)
         .await;
-
-        if let Err(e) = result {
-            for (m, g, u, hash) in &items {
-                let key = voice_key(GuildId::new(*g), UserId::new(*u));
-                let mut pipe = redis::pipe();
-                for (k, v) in hash {
-                    pipe.cmd("HINCRBY").arg(&key).arg(k).arg(*v).ignore();
-                }
-                pipe.cmd("SADD").arg(DIRTY_VOICE).arg(m).ignore();
-                let _: redis::RedisResult<()> = pipe.query_async(&mut conn).await;
-            }
-            return Err(e).context("member_voice_stats PostgreSQL'e yazılamadı");
-        }
-
-        written += items.len();
-        if members.len() < FLUSH_BATCH {
-            break;
-        }
+        written += batch.finish(redis, result).await.context("member_voice_stats PostgreSQL'e yazılamadı")?;
     }
-
     Ok(written)
 }
 
@@ -594,6 +411,42 @@ pub fn parse_dirty_voice(raw: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test live_unread_counters_stay_queued -- --ignored` (sahte sunucu 9403).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_unread_counters_stay_queued() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let mut conn = redis.clone();
+        const SET: &str = "stat:dirty:deneme";
+        let parse = |m: &str| parse_dirty_voice(m).map(|id| (id, format!("stat:deneme:{}:{}", id.0, id.1)));
+        // Biri okunur; öbürünün anahtarı hash değil, okuma hata verir.
+        let _: () = redis::pipe()
+            .cmd("DEL").arg(SET).arg("stat:deneme:9403:1").arg("stat:deneme:9403:2").ignore()
+            .cmd("HSET").arg("stat:deneme:9403:1").arg("voice_secs").arg(60).ignore()
+            .cmd("SET").arg("stat:deneme:9403:2").arg("x").ignore()
+            .cmd("SADD").arg(SET).arg("9403:1").arg("9403:2").ignore()
+            .query_async(&mut conn).await?;
+        let Some(batch) = pop(&redis, SET, parse).await? else { anyhow::bail!("liste boş") };
+        assert_eq!(batch.sums("voice_secs"), [60]);
+        assert!(batch.finish(&redis, sqlx::query("SELECT 1").execute(&db).await).await.is_err());
+        let left: Vec<String> = redis::cmd("SMEMBERS").arg(SET).query_async(&mut conn).await?;
+        assert_eq!(left, ["9403:2"], "okunamayan sayaç listede kalır");
+
+        // PostgreSQL yazamazsa sayaç da adı da geri konur.
+        let _: () = redis::pipe()
+            .cmd("DEL").arg(SET).arg("stat:deneme:9403:2").ignore()
+            .cmd("HSET").arg("stat:deneme:9403:1").arg("voice_secs").arg(60).ignore()
+            .cmd("SADD").arg(SET).arg("9403:1").ignore()
+            .query_async(&mut conn).await?;
+        let Some(batch) = pop(&redis, SET, parse).await? else { anyhow::bail!("liste boş") };
+        assert!(batch.finish(&redis, Err(sqlx::Error::PoolClosed)).await.is_err());
+        let Some(batch) = pop(&redis, SET, parse).await? else { anyhow::bail!("sayaç geri konmadı") };
+        assert_eq!(batch.sums("voice_secs"), [60]);
+        Ok(())
+    }
 
     #[test]
     fn parses_dirty_keys_correctly() {

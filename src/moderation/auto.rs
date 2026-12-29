@@ -4,13 +4,13 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
-use poise::serenity_prelude::{self as serenity, CreateEmbed, CreateMessage, EditMember, GuildId, User};
-use tracing::debug;
+use poise::serenity_prelude::{self as serenity, CreateEmbed, CreateMessage, EditMember, GuildId, User, UserId};
+use sqlx::PgPool;
+use tracing::{debug, warn};
 
-use super::{duration, record_case, ModAction, Punishment, PunishmentRule};
+use super::{case_label, duration, notify_then, record_applied, record_case, ModAction, NewCase, Punishment, PunishmentRule};
 use crate::data::Data;
 use crate::modlog::CaseLog;
-use crate::scheduler::Task;
 
 /// Süresi verilmemiş otomatik susturmanın uzunluğu.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -29,15 +29,18 @@ pub fn due_rule(rules: Vec<PunishmentRule>, warnings: &[(i64, i32)], now: i64, l
         .max_by_key(|(rule, _)| rule.warn_count)
 }
 
-/// Üyenin aktif uyarılarına göre şu an uygulanması gereken otomatik ceza.
-pub async fn due_punishment(data: &Data, guild_id: GuildId, user: &User) -> anyhow::Result<Option<(PunishmentRule, i32)>> {
-    let rules = super::punishments(&data.db, guild_id).await?;
+/// `case` numaralı uyarının tetiklediği otomatik ceza. Yalnız o uyarıya kadarkiler sayılır: iki uyarı aynı anda gelirse
+/// ikisi de öbürünü görür, ceza iki kez uygulanır ya da hiç uygulanmazdı.
+pub async fn due_punishment(db: &PgPool, guild_id: GuildId, user: UserId, case: i32) -> anyhow::Result<Option<(PunishmentRule, i32)>> {
+    let rules = super::punishments(db, guild_id).await?;
     if rules.is_empty() {
         return Ok(None);
     }
-    // En yeni uyarı (listenin başı) az önce verilendir; eşiği onun geçirip geçirmediğine bakılır.
-    let warnings = super::active_warnings(&data.db, guild_id, user.id).await?;
-    let latest = warnings.first().map_or(0, |w| w.points);
+    let mut warnings = super::active_warnings(db, guild_id, user).await?;
+    warnings.retain(|w| w.case_number <= case);
+    let Some(latest) = warnings.iter().find(|w| w.case_number == case).map(|w| w.points) else {
+        return Ok(None);
+    };
     let rows: Vec<(i64, i32)> = warnings.iter().map(|w| (w.created_unix, w.points)).collect();
     Ok(due_rule(rules, &rows, serenity::Timestamp::now().unix_timestamp(), latest))
 }
@@ -55,6 +58,7 @@ pub async fn apply_punishment(
     user: &User,
     rule: &PunishmentRule,
     count: i32,
+    notice: impl std::future::Future<Output = Option<serenity::Message>>,
 ) -> anyhow::Result<Result<String, String>> {
     let reason = punishment_reason(count);
     let action = rule.punishment.action();
@@ -66,39 +70,41 @@ pub async fn apply_punishment(
             )
             .map_err(|e| anyhow!("geçersiz zaman: {e}"))?;
             let edit = EditMember::new().disable_communication_until_datetime(until).audit_log_reason(&reason);
-            guild_id.edit_member(ctx, user.id, edit).await.map(|_| ())
+            let mute = async { crate::net::twice(|| guild_id.edit_member(ctx, user.id, edit.clone())).await.map(|_| ()) };
+            notify_then(&ctx.http, notice, mute).await
         }
-        Punishment::Kick => guild_id.kick_with_reason(&ctx.http, user.id, &reason).await,
-        Punishment::Ban => guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason).await,
+        Punishment::Kick => notify_then(&ctx.http, notice, crate::net::twice(|| guild_id.kick_with_reason(&ctx.http, user.id, &reason))).await,
+        Punishment::Ban => {
+            let until = rule.duration.map(|d| i64::try_from(d.as_secs()).map(|secs| serenity::Timestamp::now().unix_timestamp() + secs)).transpose()?;
+            let ban = crate::net::twice(|| guild_id.ban_with_reason(&ctx.http, user.id, 0, &reason));
+            data.scheduler.ban_until(guild_id, user.id, until, notify_then(&ctx.http, notice, ban)).await?
+        }
     };
     if let Err(e) = result {
+        warn!(guild = %guild_id, user = %user.id, error = %e, "Otomatik ceza uygulanamadı");
         return Ok(Err(format!("⚠️ Otomatik ceza uygulanamadı: {e}")));
     }
-    if let (Punishment::Ban, Some(length)) = (rule.punishment, rule.duration) {
-        let at = serenity::Timestamp::now().unix_timestamp() + i64::try_from(length.as_secs())?;
-        data.scheduler.schedule(at, &Task::Unban { guild_id: guild_id.get(), user_id: user.id.get() }).await?;
-    }
-
     let bot_id = ctx.cache.current_user().id;
-    let case = record_case(&data.db, guild_id, action, user.id, bot_id, Some(&reason), rule.duration).await?;
+    let new = NewCase { action, target: user.id, moderator: bot_id, reason: Some(&reason), duration: rule.duration, points: 1 };
+    let case_number = record_applied(&data.db, guild_id, new).await;
     data.modlog
         .case(
             &ctx.http,
             &data.db,
             guild_id,
-            CaseLog { action, case_number: case.number, target: user, moderator: bot_id, reason: Some(&reason), duration: rule.duration },
+            CaseLog { action, case_number, target: user, moderator: bot_id, reason: Some(&reason), duration: rule.duration },
         )
         .await;
 
-    let mut text = format!("⚖️ **{}** {} ({reason}) | Vaka #{}", user.tag(), action.past_tense(), case.number);
+    let mut text = format!("⚖️ **{}** {} ({reason}) | {}", user.tag(), action.past_tense(), case_label(case_number));
     if let Some(d) = rule.duration {
         text.push_str(&format!(" | {}", duration::format(d)));
     }
     Ok(Ok(text))
 }
 
-/// Hedefe özelden kısa bilgi verir; DM'leri kapalıysa sessizce geçilir.
-async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: ModAction, reason: &str, length: Option<Duration>) {
+/// Hedefe özelden kısa bilgi verir ve gönderilen mesajı döner; DM'leri kapalıysa sessizce geçilir.
+async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: ModAction, reason: &str, length: Option<Duration>) -> Option<serenity::Message> {
     let guild_name = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_else(|| "sunucu".to_owned());
     let mut embed = CreateEmbed::new()
         .title(format!("{} — {guild_name}", action.title()))
@@ -107,31 +113,35 @@ async fn dm(ctx: &serenity::Context, guild_id: GuildId, user: &User, action: Mod
     if let Some(d) = length {
         embed = embed.field("Süre", duration::format(d), true);
     }
-    if let Err(e) = user.direct_message(ctx, CreateMessage::new().embed(embed)).await {
-        debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi");
-    }
+    user.direct_message(ctx, CreateMessage::new().embed(embed))
+        .await
+        .inspect_err(|e| debug!(user = %user.id, error = %e, "Moderasyon DM'i gönderilemedi"))
+        .ok()
 }
 
 /// Otomatik moderasyon adına uyarı verir: vaka kaydı, log, DM ve gerekiyorsa otomatik ceza.
-/// Verilen ceza varsa özet metnini döner.
+/// Ceza gerekiyorsa sonucunu (uygulanamadıysa nedenini) döner; eşik bir kez tetiklendiği için sessiz kalınmaz.
 pub async fn warn_by_bot(ctx: &serenity::Context, data: &Data, guild_id: GuildId, user: &User, reason: &str) -> anyhow::Result<Option<String>> {
     let bot_id = ctx.cache.current_user().id;
-    let case = record_case(&data.db, guild_id, ModAction::Warn, user.id, bot_id, Some(reason), None).await?;
+    let new = NewCase { action: ModAction::Warn, target: user.id, moderator: bot_id, reason: Some(reason), duration: None, points: 1 };
+    let case = record_case(&data.db, guild_id, new).await?;
     data.modlog
         .case(
             &ctx.http,
             &data.db,
             guild_id,
-            CaseLog { action: ModAction::Warn, case_number: case.number, target: user, moderator: bot_id, reason: Some(reason), duration: None },
+            CaseLog { action: ModAction::Warn, case_number: Some(case), target: user, moderator: bot_id, reason: Some(reason), duration: None },
         )
         .await;
     dm(ctx, guild_id, user, ModAction::Warn, reason, None).await;
 
-    let Some((rule, count)) = due_punishment(data, guild_id, user).await? else {
+    let Some((rule, count)) = due_punishment(&data.db, guild_id, user.id, case).await? else {
         return Ok(None);
     };
-    dm(ctx, guild_id, user, rule.punishment.action(), &punishment_reason(count), rule.duration).await;
-    Ok(apply_punishment(ctx, data, guild_id, user, &rule, count).await?.ok())
+    let why = punishment_reason(count);
+    let notice = dm(ctx, guild_id, user, rule.punishment.action(), &why, rule.duration);
+    let (Ok(text) | Err(text)) = apply_punishment(ctx, data, guild_id, user, &rule, count, notice).await?;
+    Ok(Some(text))
 }
 
 #[cfg(test)]
@@ -179,5 +189,34 @@ mod tests {
         // Sonraki 1 puanlık uyarı (toplam 6) geçilmiş eşikleri yeniden tetiklemez.
         let later = [(9_995, 1), (9_990, 3), (9_000, 1), (8_000, 1)];
         assert!(due_rule(rules(), &later, now, 1).is_none());
+    }
+
+    /// `cargo test live_simultaneous_warnings -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_simultaneous_warnings_punish_once() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 4 }).await?;
+        let (guild, moderator) = (GuildId::new(9501), UserId::new(1));
+        let clean = || async {
+            for sql in ["DELETE FROM mod_cases WHERE guild_id = 9501", "DELETE FROM warn_punishments WHERE guild_id = 9501", "DELETE FROM guild_settings WHERE guild_id = 9501"] {
+                sqlx::query(sql).execute(&db).await?;
+            }
+            anyhow::Ok(())
+        };
+        clean().await?;
+        super::super::set_punishment(&db, guild, &rule(3, Punishment::Timeout, None)).await?;
+        // Hepsi kaydedildikten sonra bakılıyor: her uyarı öbürlerini de görür. Eşiği geçiren uyarı cezayı bir kez tetikler.
+        for (user, points) in [(71, vec![3, 1]), (72, vec![1, 1, 1, 1]), (73, vec![1, 1])] {
+            let user = UserId::new(user);
+            let expected = usize::from(points.iter().sum::<i32>() >= 3);
+            let new = |points| NewCase { action: ModAction::Warn, target: user, moderator, reason: Some("deneme"), duration: None, points };
+            let cases = futures_util::future::try_join_all(points.into_iter().map(|p| record_case(&db, guild, new(p)))).await?;
+            let mut fired = 0;
+            for case in cases {
+                fired += usize::from(due_punishment(&db, guild, user, case).await?.is_some());
+            }
+            assert_eq!(fired, expected, "{user}");
+        }
+        clean().await
     }
 }

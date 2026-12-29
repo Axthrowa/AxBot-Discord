@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Form, Json};
 use poise::serenity_prelude::{GuildId, UserId};
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::auth::{self, CsrfForm, Session};
+use super::assets::url as asset;
 use super::can_manage;
 use crate::logbuffer;
 use crate::setup_report::{self, State as FeatureState, Target};
@@ -39,14 +40,19 @@ pub enum Nav {
     Look,
 }
 
-const CSS: &str = concat!(include_str!("tokens.css"), include_str!("panel.css"));
-
 fn document(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
-         <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"/panel/pico.css\"><style>{CSS}</style><script src=\"/panel/theme.js\"></script><script src=\"/panel/shell.js\" defer></script></head><body>{body}</body></html>",
-        escape(title)
+         <meta name=\"theme-color\" content=\"#24262F\"><link rel=\"icon\" href=\"{app}\"><link rel=\"apple-touch-icon\" href=\"{app}\"><link rel=\"manifest\" href=\"{manifest}\">\
+         <title>{} · AxBot Panel</title><link rel=\"stylesheet\" href=\"{pico}\"><link rel=\"stylesheet\" href=\"{css}\"><script src=\"{theme}\"></script><script src=\"{shell}\" defer></script></head><body>{body}</body></html>",
+        escape(title),
+        app = asset("/panel/app-192.png"),
+        manifest = asset("/panel/app.webmanifest"),
+        pico = asset("/panel/pico.css"),
+        css = asset("/panel/panel.css"),
+        theme = asset("/panel/theme.js"),
+        shell = asset("/panel/shell.js"),
     )
 }
 
@@ -67,10 +73,7 @@ pub fn layout_bare(page: Page<'_>) -> String {
 }
 
 pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option<GuildNav<'_>>, page: Page<'_>) -> String {
-    let (name, avatar) = match state.http.get_user(session.user).await {
-        Ok(u) => (u.global_name.clone().unwrap_or_else(|| u.name.clone()), u.face()),
-        Err(_) => ("Kullanıcı".to_owned(), String::new()),
-    };
+    let (name, avatar) = super::name_and_avatar(state, session.user).await;
     let owner = state.panel.is_owner(session.user);
     let l = session.lang;
     let t_overview = crate::i18n::t(l, "panel.overview", &[]);
@@ -83,6 +86,8 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
     let t_recordings = crate::i18n::t(l, "panel.recordings", &[]);
     let t_templates = crate::i18n::t(l, "panel.templates", &[]);
     let t_health = crate::i18n::t(l, "panel.health", &[]);
+    let t_history = crate::i18n::t(l, "panel.history", &[]);
+    let t_inbox = crate::i18n::t(l, "panel.inbox", &[]);
     let t_logout = crate::i18n::t(l, "panel.logout", &[]);
     let tr = |key: &str| crate::i18n::t(l, key, &[]);
     let t_general = tr("panel.general");
@@ -107,9 +112,11 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
         list.push_str(&row("/panel".to_owned(), &format!("{}{}", ic("house"), escape(&t_overview)), nav == Nav::Home, false, ""));
     }
     if let Some(guild) = &guild {
-        let modules = crate::commands::modules_of(&state.db, &state.settings, guild.id).await;
+        let (modules, waiting) =
+            tokio::join!(crate::commands::modules_of(&state.db, &state.settings, guild.id), super::inbox::badge(&state.db, guild.id));
         let general = [
             ("", "blocks", t_plugins.as_str()),
+            ("gelen-kutusu", "mail", t_inbox.as_str()),
             ("kurulum", "wand-sparkles", t_wizard.as_str()),
             ("siralama", "trophy", t_board.as_str()),
             ("istatistik", "chart-column", t_stats.as_str()),
@@ -117,11 +124,17 @@ pub async fn layout(state: &WebState, session: &Session, nav: Nav, guild: Option
             ("ses-kayitlari", "mic", t_recordings.as_str()),
             ("sablonlar", "layout-template", t_templates.as_str()),
             ("saglik", "heart-pulse", t_health.as_str()),
+            ("gecmis", "scroll-text", t_history.as_str()),
         ];
         let _ = write!(list, "<div class=\"sgrp-flat\" aria-label=\"{}\">", escape(&t_general));
         for (path, icon, label) in general {
             let href = if path.is_empty() { format!("/panel/sunucu/{}", guild.id) } else { format!("/panel/sunucu/{}/{path}", guild.id) };
-            list.push_str(&row(href, &format!("{}{}", ic(icon), escape(label)), guild.active == path, false, ""));
+            let badge = if path == "gelen-kutusu" {
+                format!("<span class=\"linum\" id=\"bekleyen\" data-guild=\"{}\" title=\"Karar bekleyen\">{waiting}</span>", guild.id)
+            } else {
+                String::new()
+            };
+            list.push_str(&row(href, &format!("{}{}{badge}", ic(icon), escape(label)), guild.active == path, false, ""));
         }
         list.push_str("</div>");
         // Alanlar katlanır başlıklar; açık/kapalı durumu tarayıcıda saklanır (`shell.js`), JS yokken hepsi açık.
@@ -247,7 +260,7 @@ pub fn forbidden() -> Response {
         .into_response()
 }
 
-fn human_duration(d: Duration) -> String {
+pub fn human_duration(d: Duration) -> String {
     let s = d.as_secs();
     let (days, hours, mins) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
     match (days, hours) {
@@ -270,7 +283,7 @@ pub fn build_time() -> String {
     turkish_time(env!("AXBOT_BUILD_UNIX").parse().unwrap_or(0))
 }
 
-fn card(key: &str, value: &str) -> String {
+pub fn card(key: &str, value: &str) -> String {
     format!("<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{value}</div></div>", escape(key))
 }
 
@@ -413,7 +426,7 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
             .map(|f| {
                 let state_html = match &f.state {
                     FeatureState::On(Target::Channel(c)) => {
-                        let name = g.as_ref().and_then(|g| g.channels.get(c).map(|c| c.name.clone())).unwrap_or_default();
+                        let name = g.as_ref().and_then(|g| g.channels.get(c).map(crate::backup::shown_name)).unwrap_or_default();
                         format!("<span class=\"badge b-ok\">AÇIK</span> #{}", escape(&name))
                     }
                     FeatureState::On(Target::Role(r)) => {
@@ -457,12 +470,14 @@ pub async fn guild(State(state): State<WebState>, headers: HeaderMap, Path(guild
         "<p><a href=\"/panel\">← Sunucular</a></p>\
          <div class=\"ghead\">{icon}<div><h1>{name}</h1>\
          <div class=\"sub\" style=\"margin:0\">{members} üye · <a href=\"https://discord.com/channels/{id}\" target=\"_blank\" rel=\"noopener\">Discord'da aç</a></div></div></div>\
+         <h2>Canlı akış</h2><ul id=\"canli-akis\" class=\"feed\" data-guild=\"{id}\" aria-live=\"polite\"><li class=\"note\">Bu sayfa açıkken sunucuda olanlar burada görünür.</li></ul>\
          <h2 class=\"phead\">Modüller</h2><div class=\"ptools\">{tabs}\
          <input type=\"search\" id=\"pfilter\" class=\"psearch\" placeholder=\"🔎 Eklenti ara…\" autocomplete=\"off\"></div>\
-         {plugins}<script src=\"/panel/panel.js\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
+         {plugins}<script src=\"{panel_js}\"></script><h2>Bot izinleri</h2>{perms}<div style=\"height:10px\"></div>{role}\
          <h2>Tüm özelliklerin durumu</h2><table><tr><th>Özellik</th><th>Durum</th><th>Discord'dan açmak / değiştirmek için</th></tr>{rows}</table>",
         icon = guild_icon(&report.guild_name, report.icon_url.as_deref()),
         tabs = super::plugins::category_tabs(),
+        panel_js = asset("/panel/panel.js"),
         name = escape(&report.guild_name),
         members = report.member_count,
         id = guild_id,
@@ -478,11 +493,13 @@ pub async fn logs(State(state): State<WebState>, headers: HeaderMap) -> Response
     if !state.panel.is_owner(session.user) {
         return forbidden();
     }
-    let body = "<h1>Loglar</h1><p class=\"sub\">Canlı: yeni satırlar 2 saniyede bir eklenir (bot açıldığından beri son 1000 satır).</p>\
+    let body = format!(
+        "<h1>Loglar</h1><p class=\"sub\">Canlı: yeni satırlar 2 saniyede bir eklenir (bot açıldığından beri son 1000 satır).</p>\
                 <div class=\"toolbar\"><label><input type=\"checkbox\" id=\"onlywarn\"> Sadece uyarı ve hatalar</label>\
                 <label><input type=\"checkbox\" id=\"follow\" checked> Otomatik kaydır</label></div>\
-                <pre id=\"log\"></pre><script src=\"/panel/panel.js\"></script>"
-        .to_owned();
+                <pre id=\"log\"></pre><script src=\"{}\"></script>",
+        asset("/panel/panel.js")
+    );
     Html(layout(&state, &session, Nav::Logs, None, Page { title: "Loglar", body }).await).into_response()
 }
 
@@ -514,6 +531,7 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
     if !state.panel.is_owner(session.user) {
         return forbidden();
     }
+    let timings = timings_tables(&state.redis).await;
     let url = state.panel.public_url.get().unwrap_or_else(|| "—".to_owned());
     let invite = crate::commands::invite_url(state.cache.current_user().id);
     let restart = if state.panel.restartable {
@@ -535,11 +553,12 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
          <tr><th>Derleme</th><td>{build}</td></tr>\
          <tr><th>Çalıştığı yer</th><td>{place}</td></tr>\
          <tr><th>Panel adresi</th><td><code>{url}</code></td></tr>\
+         <tr><th>Herkese açık durum sayfası</th><td><a href=\"/durum\">/durum</a></td></tr>\
          <tr><th>Yapay zekâ</th><td>{ai}</td></tr>\
          <tr><th>Üye olayları (intent)</th><td>{intent}</td></tr>\
          <tr><th>Discord ile giriş</th><td>{oauth}</td></tr>\
          <tr><th>Botu sunucuya ekle</th><td><a href=\"{invite}\" target=\"_blank\" rel=\"noopener\">Davet bağlantısı</a></td></tr></table>\
-         <h2>Komut süreleri</h2><div class=\"box\">{timings}</div>\
+         <h2>Süreler</h2><div class=\"box\">{timings}</div>\
          <h2>Bot durumu</h2><div class=\"box\">{presence}</div>\
          <h2>Yeniden başlat</h2><div class=\"box\">{restart}</div>\
          <h2>Güncelleme</h2><div class=\"box\">1. Bilgisayarında <code>Sunucu Güncellemesi Hazırla.cmd</code>'ye çift tıkla → \
@@ -558,34 +577,63 @@ pub async fn system(State(state): State<WebState>, headers: HeaderMap, Query(que
             escape(&auth::oauth_redirect_uri(&state))
         ),
         invite = escape(&invite),
-        timings = timings_table(),
     );
     Html(layout(&state, &session, Nav::System, None, Page { title: "Sistem", body }).await).into_response()
 }
 
-/// Bot açıldığından beri komut başına süreler (kullanıcının gördüğü süreye Discord gidiş-dönüşü eklenir).
-fn timings_table() -> String {
-    let rows = crate::timings::summaries();
-    if rows.is_empty() {
-        return "<p class=\"note\">Bot açıldığından beri komut kullanılmadı.</p>".to_owned();
-    }
-    let mut out = String::from("<table><tr><th>Komut</th><th>Kullanım</th><th>Tipik</th><th>En yavaş %5</th><th>En uzun</th></tr>");
-    for row in rows {
+/// Son 7 günün süreleri: ilk cevaplar, komutların tamamı, `/çal` adımları ve panel sayfaları.
+async fn timings_tables(redis: &redis::aio::ConnectionManager) -> String {
+    use crate::timings::Kind;
+    let week = match crate::timings::Week::load(redis).await {
+        Ok(week) => week,
+        Err(e) => {
+            tracing::warn!(error = %e, "Süre ölçümleri okunamadı");
+            return "<p class=\"note\">Süreler şu an okunamadı.</p>".to_owned();
+        }
+    };
+    let mut out = String::new();
+    for (kind, title) in [
+        (Kind::FirstReply, "İlk cevap (komut ve düğmeler)"),
+        (Kind::Discord, "İlk cevabın Discord'da geçen kısmı"),
+        (Kind::Play, "Şarkı çalma adımları"),
+        (Kind::Command, "Komutun tamamı"),
+        (Kind::Web, "Panel sayfaları"),
+    ] {
+        let rows = week.rows(kind);
+        if rows.is_empty() {
+            continue;
+        }
         let _ = write!(
             out,
-            "<tr><td><code>/{}</code></td><td>{}</td><td>{} ms</td><td>{} ms</td><td>{} ms</td></tr>",
-            escape(&row.command),
-            row.count,
-            row.p50,
-            row.p95,
-            row.max
+            "<h3>{title}</h3><div class=\"overflow-auto\"><table><tr><th>Ad</th><th>Kullanım</th><th>Tipik</th><th>En yavaş %5</th><th>Hedef</th></tr>"
         );
+        for row in rows {
+            let target = kind.target(&row.name);
+            let _ = write!(
+                out,
+                "<tr{}><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                if target.is_some_and(|t| row.over(t)) { " class=\"over\"" } else { "" },
+                escape(&row.name),
+                row.count,
+                upper_ms(row.p50),
+                upper_ms(row.p95),
+                target.map_or_else(|| "—".to_owned(), |t| format!("{t} ms")),
+            );
+        }
+        out.push_str("</table></div>");
+    }
+    if out.is_empty() {
+        return "<p class=\"note\">Son 7 günde ölçüm yok.</p>".to_owned();
     }
     out.push_str(
-        "</table><p class=\"note\">Bot açıldığından beri, komut başına son 500 kullanım. Hedef: tipik süre 300 ms altı. \
-         Oyunlar ve anketler oyuncu beklediği için sayılmaz.</p>",
+        "<p class=\"note\">Son 7 gün. Süreler üst sınırdır: ≤ 300 ms, ölçümün 250 ile 300 ms arasında olduğunu gösterir. \
+         Hedefi aşan satırlar kırmızıdır. Oyunlar ve anketler oyuncu beklediği için komutun tamamında sayılmaz.</p>",
     );
     out
+}
+
+pub fn upper_ms(bound: Option<u32>) -> String {
+    bound.map_or_else(|| "&gt; 10 sn".to_owned(), |ms| format!("≤ {ms} ms"))
 }
 
 pub async fn restart(State(state): State<WebState>, headers: HeaderMap, Form(form): Form<CsrfForm>) -> Response {
@@ -614,7 +662,7 @@ pub async fn restart(State(state): State<WebState>, headers: HeaderMap, Form(for
     .into_response()
 }
 
-const SCRIPT: &str = r#"(() => {
+pub const SCRIPT: &str = r#"(() => {
   const filter = document.getElementById('pfilter');
   if (!filter) return;
   window.addEventListener('keydown', (e) => {
@@ -694,57 +742,7 @@ const SCRIPT: &str = r#"(() => {
   }
   onlyWarn.addEventListener('change', () => { box.textContent = ''; after = 0; tick(); });
   tick(); setInterval(tick, 2000);
-})();
-(() => {
-  if (!location.pathname.startsWith('/panel')) return;
-  let ws, timer;
-  function connect() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/panel/ws');
-    ws.onopen = () => {
-      const badge = document.getElementById('ws-live-badge');
-      if (badge) { badge.textContent = '● Canlı'; badge.style.color = '#57f287'; }
-    };
-    ws.onmessage = (e) => {
-      try {
-        const ev = JSON.parse(e.data);
-        if (window.onRealtimeEvent) window.onRealtimeEvent(ev);
-        if (ev.type === 'track_change' && ev.data) {
-          const trackEl = document.getElementById('now-track-title');
-          if (trackEl) trackEl.textContent = ev.data.title;
-        }
-      } catch (err) {}
-    };
-    ws.onclose = () => {
-      const badge = document.getElementById('ws-live-badge');
-      if (badge) { badge.textContent = '○ Bağlanıyor'; badge.style.color = '#faa81a'; }
-      clearTimeout(timer);
-      timer = setTimeout(connect, 3000);
-    };
-  }
-  connect();
 })();"#;
-
-pub async fn shell_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], concat!(include_str!("discord.js"), "\n", include_str!("shell.js"))).into_response()
-}
-
-/// Pico CSS (v2.0.6, MIT): panelin temel öğe stilleri. Renkleri `tokens.css` panel temalarına bağlar.
-pub async fn pico_css() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=86400")],
-        include_str!("pico.min.css"),
-    )
-        .into_response()
-}
-
-pub async fn theme_script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("theme.js")).into_response()
-}
-
-pub async fn script() -> Response {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], SCRIPT).into_response()
-}
 
 #[cfg(test)]
 mod shell_tests {

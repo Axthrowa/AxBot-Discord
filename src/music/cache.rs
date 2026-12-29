@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashSet;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 use tracing::{debug, info};
+
+use super::fallback;
 
 /// Parçanın önbelleğe alınması için izin verilen en uzun süre (30 dakika).
 pub const MAX_CACHEABLE_SECS: u64 = 30 * 60;
@@ -208,16 +210,6 @@ pub fn cleanup_legacy_disk_cache() {
     }
 }
 
-/// Geriye dönük uyumluluk: disk temizlik işlevini RAM temizliği ve kalıntı silmeyle bağlar.
-pub fn clear_orphaned_cache() {
-    cleanup_legacy_disk_cache();
-}
-
-/// Geriye dönük uyumluluk için prune_cache (RAM önbelleği otomatik tahliye yapar).
-pub fn prune_cache() -> std::io::Result<usize> {
-    Ok(0)
-}
-
 /// URL'nin HLS akışı (parçalı / manifest) olup olmadığını denetler.
 pub fn is_hls_stream(url: &str) -> bool {
     url.contains(".m3u8") || url.contains("/manifest/") || url.starts_with("hls")
@@ -280,17 +272,19 @@ async fn try_direct_http_ram_download(
     Ok(Bytes::from(buf))
 }
 
-/// yt-dlp ile stdout (`-o -`) üzerinden ses akışını doğrudan RAM'e okur (sıfır disk).
-async fn try_ytdlp_ram_download(
-    ytdlp: &str,
-    user_args: &[String],
-    target: &str,
-) -> Result<Bytes, String> {
+/// yt-dlp parçalı akışı (HLS: SoundCloud) çıktısı stdout'ken bile bulunduğu klasöre `--Frag1.part` gibi, her şarkıda AYNI adla
+/// yazar. Yarıda kesilen indirmenin artığı sonraki şarkıya eklenir ve o silinene kadar hiçbir SoundCloud şarkısı çözülmezdi.
+pub const NO_LEFTOVERS: &str = "--no-continue";
+/// Aynı adlı parçalar yüzünden parçalı olabilen (YouTube dışı) indirmeler birbirini bekler.
+static FRAGMENTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn ytdlp_command(ytdlp: &str, user_args: &[String]) -> Command {
     let mut cmd = Command::new(ytdlp);
     cmd.args([
         "-q",
         "--no-warnings",
         "--no-playlist",
+        NO_LEFTOVERS,
         "--buffer-size",
         "1024k",
         "-f",
@@ -299,12 +293,80 @@ async fn try_ytdlp_ram_download(
         "-",
     ]);
     cmd.args(user_args);
-    cmd.arg(target);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
+    // Yalnız hata satırı yazar (`-q --no-warnings`): YouTube engeli buradan anlaşılır.
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
+    cmd
+}
 
-    let mut child = cmd.spawn().map_err(|e| format!("yt-dlp çalıştırılamadı: {e}"))?;
+/// Açılmış, bağlantısını stdin'den bekleyen yt-dlp: açılışı (~0,5 sn) arama sürerken geçer.
+struct Warm {
+    child: Child,
+    args: Vec<String>,
+    since: Instant,
+}
+
+/// Kullanılmayan hazır yt-dlp (~50 MB bellek) bu süre sonunda kapatılır.
+const WARM_FOR: Duration = Duration::from_secs(60);
+static WARM: Mutex<Option<Warm>> = Mutex::new(None);
+
+/// Şarkı aranırken bir yt-dlp'yi önceden açar; aynı anda en çok bir tane bekler.
+pub fn warm_ytdlp(ytdlp: &'static str, user_args: &[String]) {
+    let Some(args) = fast_client_args(user_args, "https://www.youtube.com/") else { return };
+    if configured_ram_cache_limit() == 0 {
+        return;
+    }
+    // Süreç açmak iş parçacığını tutar; aramayı geciktirmesin.
+    tokio::task::spawn_blocking(move || {
+        // Kilit doluysa başka bir arama zaten açıyordur.
+        let Ok(mut slot) = WARM.try_lock() else { return };
+        if slot.as_mut().is_some_and(|w| w.args == args && w.since.elapsed() < WARM_FOR / 2 && matches!(w.child.try_wait(), Ok(None))) {
+            return;
+        }
+        let mut cmd = ytdlp_command(ytdlp, &args);
+        cmd.args(["-a", "-"]).stdin(std::process::Stdio::piped());
+        *slot = cmd.spawn().ok().map(|child| Warm { child, args, since: Instant::now() });
+        drop(slot);
+        tokio::spawn(async {
+            tokio::time::sleep(WARM_FOR).await;
+            if let Ok(mut slot) = WARM.lock() {
+                if slot.as_ref().is_some_and(|w| w.since.elapsed() >= WARM_FOR) {
+                    *slot = None;
+                }
+            }
+        });
+    });
+}
+
+/// Hazır bekleyen yt-dlp'ye bağlantıyı verir; yoksa ya da ayarları farklıysa `None`.
+async fn take_warm(user_args: &[String], target: &str) -> Option<Child> {
+    // Bağlantı satır olarak okunur; içinde boşluk varsa normal yoldan gider.
+    if !target.starts_with("https://") || target.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut child = WARM.try_lock().ok()?.take_if(|w| w.args == user_args)?.child;
+    let mut stdin = child.stdin.take()?;
+    stdin.write_all(format!("{target}\n").as_bytes()).await.ok()?;
+    matches!(child.try_wait(), Ok(None)).then_some(child)
+}
+
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hızlı istemci ilk veriyi çoğunlukla 1,5-3 sn'de verir; takılırsa bundan sonra varsayılan istemci denenir.
+const QUICK_FIRST_BYTE: Duration = Duration::from_secs(6);
+
+/// yt-dlp ile stdout (`-o -`) üzerinden ses akışını doğrudan RAM'e okur (sıfır disk).
+async fn try_ytdlp_ram_download(
+    ytdlp: &str,
+    user_args: &[String],
+    target: &str,
+    first_byte: Duration,
+) -> Result<Bytes, String> {
+    let mut child = match take_warm(user_args, target).await {
+        Some(child) => child,
+        None => ytdlp_command(ytdlp, user_args).arg(target).spawn().map_err(|e| format!("yt-dlp çalıştırılamadı: {e}"))?,
+    };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         return Err("yt-dlp stdout alınamadı".to_owned());
@@ -320,7 +382,7 @@ async fn try_ytdlp_ram_download(
             return Err("yt-dlp indirme zaman aşımına uğradı (60 sn)".to_owned());
         }
         let read_fut = stdout.read(&mut temp);
-        let n = match tokio::time::timeout(Duration::from_secs(15), read_fut).await {
+        let n = match tokio::time::timeout(if buf.is_empty() { first_byte } else { READ_TIMEOUT }, read_fut).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
@@ -328,7 +390,7 @@ async fn try_ytdlp_ram_download(
             }
             Err(_) => {
                 let _ = child.kill().await;
-                return Err("yt-dlp veri okuma zaman aşımı (15 sn)".to_owned());
+                return Err("yt-dlp veri okuma zaman aşımı".to_owned());
             }
         };
 
@@ -343,13 +405,34 @@ async fn try_ytdlp_ram_download(
         buf.extend_from_slice(&temp[..n]);
     }
 
-    let _ = child.wait().await;
-
     if buf.len() < 1024 {
+        let mut reason = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), stderr.take(4096).read_to_end(&mut reason)).await;
+        }
+        let reason = String::from_utf8_lossy(&reason);
+        if !reason.trim().is_empty() {
+            return Err(reason.trim().to_owned());
+        }
         return Err("İndirilen ses akışı çok küçük veya boş (< 1 KB)".to_owned());
     }
 
+    let _ = child.wait().await;
     Ok(Bytes::from(buf))
+}
+
+/// YouTube'da önce denenen istemci: yt-dlp'nin varsayılanı imza için deno çalıştırıyor ve reklam süresi kadar (3-5 sn)
+/// bekliyor, bu ikisi de olmadan aynı sesi veriyor. Bazı videoları (ör. yaş sınırlı) açamaz; o zaman varsayılana dönülür.
+/// İstemci ayarla ya da bot engeli yüzünden zaten seçilmişse ona dokunulmaz.
+/// `skip`: ses düz dosya olarak indiği için HLS/DASH listeleri sorulmaz (~0,3 sn).
+fn fast_client_args(user_args: &[String], target: &str) -> Option<Vec<String>> {
+    let youtube = target.contains("youtube.com/") || target.contains("youtu.be/");
+    if !youtube || user_args.iter().any(|a| a.contains("player_client=")) {
+        return None;
+    }
+    let mut args = user_args.to_vec();
+    args.extend(["--extractor-args".to_owned(), "youtube:player_client=visionos;skip=hls,dash".to_owned()]);
+    Some(args)
 }
 
 /// Aynı anda aynı parçanın çift indirilmesini önleyen küme.
@@ -368,6 +451,10 @@ pub async fn download_to_ram_cache(
     if configured_ram_cache_limit() == 0 {
         return Err("RAM önbelleği kapalı (MUSIC_RAM_CACHE_MB=0).".to_owned());
     }
+    // yt-dlp bunu parça parça diske yazıp ~18 sn'de indirir; ffmpeg ise doğrudan akıştan ~1 sn'de çalar (`prefetch`).
+    if target.contains("soundcloud.com/") {
+        return Err("SoundCloud şarkısı indirilmeden akıştan çalınır".to_owned());
+    }
     if let Some(dur) = duration {
         if dur.as_secs() > MAX_CACHEABLE_SECS {
             return Err(format!(
@@ -380,6 +467,10 @@ pub async fn download_to_ram_cache(
     let key = track_cache_key(target);
     if let Some(cached) = get_cached_audio(target) {
         return Ok(cached);
+    }
+    let youtube = fallback::is_youtube(target);
+    if youtube && fallback::PLAYBACK.active() {
+        return Err(fallback::BLOCKED.to_owned());
     }
 
     // Eşzamanlı aynı anahtar indirme kilidi (in-flight deduplication)
@@ -396,6 +487,10 @@ pub async fn download_to_ram_cache(
         }
         if let Some(cached) = get_cached_audio(target) {
             return Ok(cached);
+        }
+        // Beklenen indirme az önce engellendi.
+        if youtube && fallback::PLAYBACK.active() {
+            return Err(fallback::BLOCKED.to_owned());
         }
         DOWNLOADING.insert(key.clone());
     }
@@ -426,8 +521,20 @@ pub async fn download_to_ram_cache(
     }
 
     // 2. Yol: yt-dlp stdout indirmesi
+    let _alone = if super::extra::youtube_video_id(target).is_none() { Some(FRAGMENTS.lock().await) } else { None };
     debug!(target, "yt-dlp stdout ile RAM önbelleğe indirme başlatılıyor");
-    let bytes = try_ytdlp_ram_download(ytdlp, user_args, target).await?;
+    let quick = match fast_client_args(user_args, target) {
+        Some(args) => try_ytdlp_ram_download(ytdlp, &args, target, QUICK_FIRST_BYTE).await.map_err(|e| debug!(target, error = %e, "Hızlı YouTube istemcisi olmadı, varsayılanla deneniyor")).ok(),
+        None => None,
+    };
+    let bytes = match quick {
+        Some(bytes) => bytes,
+        None => try_ytdlp_ram_download(ytdlp, user_args, target, READ_TIMEOUT).await.inspect_err(|e| {
+            if youtube && fallback::is_block(e) {
+                fallback::PLAYBACK.note();
+            }
+        })?,
+    };
     info!(target, bytes = bytes.len(), "Şarkı yt-dlp stdout ile RAM önbelleğine alındı");
     put_cached_audio(target, bytes.clone());
     Ok(bytes)
@@ -601,6 +708,29 @@ mod tests {
     }
 
     #[test]
+    fn fast_client_only_for_youtube_without_a_chosen_client() {
+        let base = vec!["--js-runtimes".to_owned()];
+        let args = fast_client_args(&base, "https://www.youtube.com/watch?v=x").unwrap_or_default();
+        assert_eq!(args.first(), base.first());
+        assert!(args.iter().any(|a| a.starts_with("youtube:player_client=visionos")));
+        assert!(fast_client_args(&base, "https://soundcloud.com/a/b").is_none());
+        let chosen = vec!["--extractor-args".to_owned(), "youtube:player_client=mweb".to_owned()];
+        assert!(fast_client_args(&chosen, "https://youtu.be/x").is_none());
+    }
+
+    /// Engel metni indirme hatasında görünür (yedek kaynağa geçiş buna bakar).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn block_reason_is_reported() -> anyhow::Result<()> {
+        let script = std::env::temp_dir().join(format!("axbot-engel-{}.cmd", std::process::id()));
+        std::fs::write(&script, "@echo ERROR: [youtube] x: Sign in to confirm you are not a bot 1>&2\r\n@exit /b 1\r\n")?;
+        let result = try_ytdlp_ram_download(&script.to_string_lossy(), &[], "https://youtu.be/x", READ_TIMEOUT).await;
+        let _ = std::fs::remove_file(&script);
+        anyhow::ensure!(result.as_ref().is_err_and(|e| fallback::is_block(e)), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
     fn hls_streams_skip_direct_download() {
         let hls1 = "https://example.com/stream/playlist.m3u8";
         let hls2 = "https://example.com/manifest/hls/audio";
@@ -653,5 +783,37 @@ mod tests {
         let source = MemoryMediaSource::new(b.clone());
         let inner_bytes = source.into_inner();
         assert_eq!(inner_bytes, b);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Açılmış yt-dlp'ye verilen şarkı, sıfırdan açılanla aynı sesi daha çabuk verir.
+    #[tokio::test]
+    #[ignore = "gerçek YouTube'a bağlanır, tools/yt-dlp.exe ister"]
+    async fn live_warm_download() -> anyhow::Result<()> {
+        let ytdlp = "tools/yt-dlp.exe";
+        let args = fast_client_args(&[], "https://www.youtube.com/").unwrap_or_default();
+        for id in ["JWLWczFtCag", "0rW7Fbm4S7g", "fiBLgEx6svA", "kXKhNI4DLHM"] {
+            let target = format!("https://www.youtube.com/watch?v={id}");
+            let started = Instant::now();
+            let cold = try_ytdlp_ram_download(ytdlp, &args, &target, QUICK_FIRST_BYTE).await;
+            let cold_ms = started.elapsed().as_millis();
+            warm_ytdlp(ytdlp, &[]);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(WARM.lock().is_ok_and(|w| w.is_some()), "yt-dlp önceden açılmadı");
+            let started = Instant::now();
+            let warm = try_ytdlp_ram_download(ytdlp, &args, &target, QUICK_FIRST_BYTE).await;
+            println!("{id}: soğuk {cold_ms} ms, hazır {} ms", started.elapsed().as_millis());
+            assert!(WARM.lock().is_ok_and(|w| w.is_none()), "hazır yt-dlp kullanılmadı");
+            // YouTube denemelerin bir kısmını 403 ile geri çevirir; botta o zaman varsayılan istemciye dönülür.
+            match (cold, warm) {
+                (Ok(cold), Ok(warm)) => assert_eq!(cold.len(), warm.len()),
+                (cold, warm) => println!("  geri çevrildi: soğuk {:?}, hazır {:?}", cold.err(), warm.err()),
+            }
+        }
+        Ok(())
     }
 }

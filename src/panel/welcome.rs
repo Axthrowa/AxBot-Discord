@@ -101,6 +101,9 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
     tabs.add("Kart", &section(
         "Karşılama kartı",
         checkbox("card", settings.card, "Karşılama mesajına resimli kart ekle (temalı GIF'in yerine geçer)")
+            + &format!(
+                "<img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme\" data-canli=\"{CARD_FIELDS}\" alt=\"Kart önizlemesi\" loading=\"lazy\">"
+            )
             + &field("Başlık", &text_input("card_title", settings.card_title.as_deref(), DEFAULT_TITLE, CARD_TEXT_MAX), "")
             + &field(
                 "Alt yazı",
@@ -129,10 +132,6 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
                 "Kaplama opaklığı (%)",
                 &format!("<input type=\"number\" name=\"overlay\" value=\"{}\" min=\"0\" max=\"100\">", settings.overlay),
                 "Arka plan resminin üstüne arka plan rengi bu oranda bindirilir; yazı okunaklı kalsın diye.",
-            )
-            + &format!(
-                "<p class=\"note\">Önizleme (kayıtlı ayarlarla, senin profilinle):</p>\
-                 <img class=\"preview\" src=\"/panel/sunucu/{guild_id}/kart-onizleme\" alt=\"Kart önizlemesi\" loading=\"lazy\">"
             ),
     ));
 
@@ -147,7 +146,7 @@ pub async fn fields(state: &WebState, guild_id: GuildId, options: &Options) -> a
             + &field(
                 "Rolleri kaç dakika sonra ver",
                 &format!("<input type=\"number\" name=\"role_delay\" value=\"{}\" min=\"0\" max=\"{}\">", settings.role_delay_mins, crate::members::MAX_ROLE_DELAY_MINS),
-                "0 = katılır katılmaz. Gecikme, hemen yazıp çıkan hesaplara karşı işe yarar; bot bu sürede yeniden başlarsa bekleyen roller verilmez.",
+                "0 = katılır katılmaz. Gecikme, hemen yazıp çıkan hesaplara karşı işe yarar.",
             ),
     ));
 
@@ -168,6 +167,25 @@ fn colour(input: &Input<'_>, key: &str) -> Result<String, &'static str> {
     Ok(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
+/// Kart önizlemesini etkileyen form alanları (`shell.js` bunları önizleme adresine ekler).
+const CARD_FIELDS: &str = "card_title card_subtitle font text_color bg_color background_url overlay";
+
+/// Kart alanları; kaydetme ve kaydetmeden önizleme aynı kuralları kullanır.
+fn card_fields(input: &Input<'_>, settings: &mut WelcomeSettings) -> Result<(), &'static str> {
+    settings.card_title = short_text(input, "card_title", CARD_TEXT_MAX)?;
+    settings.card_subtitle = short_text(input, "card_subtitle", CARD_TEXT_MAX)?;
+    settings.text_color = colour(input, "text_color")?;
+    settings.bg_color = colour(input, "bg_color")?;
+    settings.overlay = u8::try_from(input.number("overlay", 0, 100)?).map_err(|_| "sayi")?;
+    settings.font = match input.raw("font") {
+        "" => "noto".to_owned(),
+        key if cards::FONTS.iter().any(|(known, _)| *known == key) => key.to_owned(),
+        _ => return Err("hata"),
+    };
+    settings.background_url = short_text(input, "background_url", URL_MAX)?;
+    Ok(())
+}
+
 pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Result<(), &'static str> {
     let failed = |e: anyhow::Error| {
         warn!(guild = %guild_id, error = ?e, "Panel: karşılama ayarı kaydedilemedi");
@@ -178,27 +196,8 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
     let goodbye = Setting::Goodbye(input.channel("goodbye_channel")?, input.text("goodbye_message")?);
     let autorole = Setting::Autorole(input.role("autorole")?);
 
-    let background_url = short_text(input, "background_url", URL_MAX)?;
-    if let Some(url) = &background_url {
-        // Bot bu adresten dosya indirecek: yalnızca https ve herkese açık adresler kabul edilir.
-        if !url.starts_with("https://") || !crate::music::extra::is_public_url(url).await {
-            return Err("adres");
-        }
-    }
-    let current = state.settings.get::<WelcomeSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let settings = WelcomeSettings {
+    let mut settings = WelcomeSettings {
         card: input.checked("card"),
-        card_title: short_text(input, "card_title", CARD_TEXT_MAX)?,
-        card_subtitle: short_text(input, "card_subtitle", CARD_TEXT_MAX)?,
-        text_color: colour(input, "text_color")?,
-        bg_color: colour(input, "bg_color")?,
-        overlay: u8::try_from(input.number("overlay", 0, 100)?).map_err(|_| "sayi")?,
-        font: match input.raw("font") {
-            "" => "noto".to_owned(),
-            key if cards::FONTS.iter().any(|(known, _)| *known == key) => key.to_owned(),
-            _ => return Err("hata"),
-        },
-        background_url,
         dm: input.checked("dm"),
         dm_message: input.text("dm_message")?,
         extra_roles: input.ids("extra_role", &input.options.roles, "rol")?,
@@ -210,16 +209,23 @@ pub async fn save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Res
             }
             picked
         },
-        // Captcha ayarı Doğrulama sayfasındadır.
-        captcha: current.captcha,
-        web_verify: current.web_verify,
+        ..WelcomeSettings::default()
     };
+    card_fields(input, &mut settings)?;
+    if let Some(url) = &settings.background_url {
+        // Bot bu adresten dosya indirecek: yalnızca https ve herkese açık adresler kabul edilir.
+        if !url.starts_with("https://") || !crate::music::extra::is_public_url(url).await {
+            return Err(input.at("background_url", "adres"));
+        }
+    }
 
     // 2) Kaydet.
     for setting in [welcome, goodbye, autorole] {
         state.configs.set(&state.db, guild_id, setting).await.map_err(failed)?;
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
+    // Captcha ve web doğrulama ayarı Doğrulama sayfasındadır.
+    let save = |s: &mut WelcomeSettings| *s = WelcomeSettings { captcha: s.captcha, web_verify: s.web_verify, ..settings };
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)?;
     Ok(())
 }
 
@@ -249,24 +255,15 @@ pub async fn verify_save(state: &WebState, guild_id: GuildId, input: &Input<'_>)
         "hata"
     };
     let role = input.role("verify_role")?;
-    let current = state.settings.get::<WelcomeSettings>(&state.db, guild_id).await.map_err(failed)?;
-    let mut settings = (*current).clone();
-    settings.captcha = input.checked("captcha");
-    settings.web_verify = input.checked("web_verify");
     state.configs.set(&state.db, guild_id, Setting::Verify(role, input.checked("math"))).await.map_err(failed)?;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(failed)?;
-    Ok(())
+    let save = |s: &mut WelcomeSettings| (s.captcha, s.web_verify) = (input.checked("captcha"), input.checked("web_verify"));
+    state.settings.update(&state.db, guild_id, save).await.map_err(failed)
 }
 
-/// Kayıtlı ayarlarla, panele giren kişinin profiliyle çizilmiş karşılama kartı (JPEG).
-#[derive(serde::Deserialize)]
-pub struct CardKind {
-    tur: Option<String>,
-}
-
-/// Kayıtlı ayarlarla, panele giren kişinin profiliyle çizilmiş kart (JPEG): karşılama (varsayılan), `tur=rutbe`
-/// (sunucunun varsayılan rütbe kartı) ya da `tur=seviye-atladi`.
-pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>, Query(kind): Query<CardKind>) -> Response {
+/// Panele giren kişinin profiliyle çizilmiş kart (JPEG): karşılama (varsayılan), `tur=rutbe` (sunucunun varsayılan
+/// rütbe kartı), `tur=seviye-atladi`; ya da `tur=rozet&anahtar=…&k=…` (PNG). Formdaki kaydedilmemiş değerler sorguda
+/// gelir; yoksa ya da geçersizse kayıtlı ayarlar çizilir. Hiçbir şey kaydedilmez.
+pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Path(guild): Path<u64>, Query(form): Query<Vec<(String, String)>>) -> Response {
     let Some(session) = auth::session(&state, &headers).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -279,35 +276,66 @@ pub async fn card_preview(State(state): State<WebState>, headers: HeaderMap, Pat
     let Some((name, members)) = state.cache.guild(guild_id).map(|g| (g.name.clone(), g.member_count)) else {
         return forbidden();
     };
-    if let Some(kind) = kind.tur.as_deref().filter(|k| *k == "rutbe" || *k == "seviye-atladi") {
-        let Ok(user) = state.http.get_user(session.user).await else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        return match rank_preview(&state, guild_id, &user, kind == "rutbe").await {
-            Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
-            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let Some(options) = Options::load(&state, guild_id) else {
+        return forbidden();
+    };
+    let input = Input::new(&form, &options);
+    let kind = input.raw("tur");
+    if kind == "rozet" {
+        return match badge_preview(&state, guild_id, &input).await {
+            Some(bytes) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let (Ok(settings), Ok(user)) = (
-        state.settings.get::<WelcomeSettings>(&state.db, guild_id).await,
-        state.http.get_user(session.user).await,
-    ) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    // Yazarken art arda istenir: profil önce bellekten.
+    let cached = state.cache.user(session.user).map(|u| u.clone());
+    let user = match cached {
+        Some(user) => user,
+        None => match state.http.get_user(session.user).await {
+            Ok(user) => user,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
     };
-    match crate::members::welcome_card(&settings, &user, &name, members).await {
+    let drawn = if kind == "rutbe" || kind == "seviye-atladi" {
+        rank_preview(&state, guild_id, &user, kind == "rutbe", &input).await
+    } else {
+        match state.settings.get::<WelcomeSettings>(&state.db, guild_id).await {
+            Ok(saved) => crate::members::welcome_card(&welcome_draft(&saved, &input), &user, &name, members).await,
+            Err(_) => None,
+        }
+    };
+    match drawn {
         Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], bytes).into_response(),
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
+/// Kayıtlı ayarların üstüne formdaki kart alanları; alanlardan biri geçersizse kayıtlı ayarlar.
+fn welcome_draft(saved: &WelcomeSettings, input: &Input<'_>) -> WelcomeSettings {
+    let mut draft = saved.clone();
+    if card_fields(input, &mut draft).is_ok() { draft } else { saved.clone() }
+}
+
+async fn badge_preview(state: &WebState, guild_id: GuildId, input: &Input<'_>) -> Option<Vec<u8>> {
+    let mut settings = (*state.settings.get::<crate::achievements::AchievementSettings>(&state.db, guild_id).await.ok()?).clone();
+    // Geçersiz değerde ayarlar değişmeden kalır.
+    let _ = super::automation::apply_badges(input, &mut settings);
+    super::achievements_page::draw_badge(&settings, input.raw("anahtar"), input.raw("k").parse().unwrap_or(0)).await
+}
+
 /// Sunucunun varsayılan kart görünümüyle (üyenin kendi ayarı yok sayılır) örnek rütbe / seviye atlama kartı.
-async fn rank_preview(state: &WebState, guild_id: GuildId, user: &poise::serenity_prelude::User, rank: bool) -> Option<Vec<u8>> {
-    let server = state.settings.get::<crate::leveling::settings::LevelSettings>(&state.db, guild_id).await.ok()?;
+async fn rank_preview(state: &WebState, guild_id: GuildId, user: &poise::serenity_prelude::User, rank: bool, input: &Input<'_>) -> Option<Vec<u8>> {
+    let saved = state.settings.get::<crate::leveling::settings::LevelSettings>(&state.db, guild_id).await.ok()?;
+    let mut server = (*saved).clone();
+    // Alanların boş olması geçerlidir (varsayılan görünüm); hiç gönderilmediyse kayıtlı ayarlar çizilir.
+    if !input.raw("card_font").is_empty() && super::levels::card_fields(input, &mut server).is_err() {
+        server = (*saved).clone();
+    }
     let style = crate::rankcard::style(&crate::rankcard::Personal::default(), &server);
     let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
     let backdrop = async {
         match style.background.as_deref() {
-            Some(url) => crate::cards::fetch_image(url).await,
+            Some(url) => crate::cards::fetch_backdrop(url).await,
             None => None,
         }
     };
@@ -332,13 +360,29 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_card_fields_are_previewed() {
+        let options = options();
+        let saved = WelcomeSettings { card_title: Some("Eski".to_owned()), ..WelcomeSettings::default() };
+        let draft = |pairs: &[(&str, &str)]| {
+            let form: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            welcome_draft(&saved, &Input::new(&form, &options))
+        };
+        let fields = [("card_title", "Yeni"), ("text_color", "#112233"), ("bg_color", "#445566"), ("overlay", "70")];
+        let shown = draft(&fields);
+        assert_eq!((shown.card_title.as_deref(), shown.text_color.as_str(), shown.overlay), (Some("Yeni"), "#112233", 70));
+        // Alan yoksa ya da geçersizse kayıtlı kart.
+        assert_eq!(draft(&[]), saved);
+        assert_eq!(draft(&[fields[0], fields[1], fields[2], ("overlay", "900")]), saved);
+    }
+
+    #[test]
     fn colours_and_short_texts_are_validated() {
         let options = options();
         let form: Vec<(String, String)> = [("text_color", "#12abEF"), ("bg_color", "kırmızı"), ("card_title", "  Merhaba  ")]
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        let input = Input { form: &form, options: &options };
+        let input = Input::new(&form, &options);
         assert_eq!(colour(&input, "text_color"), Ok("#12ABEF".to_owned()));
         assert_eq!(colour(&input, "bg_color"), Err("renk"));
         assert_eq!(short_text(&input, "card_title", 100), Ok(Some("Merhaba".to_owned())));

@@ -20,6 +20,8 @@ use crate::guild_config::to_id;
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_PER_GUILD: i64 = 25;
+/// Son duyurulan video akışta yoksa (silinmiş) en yenisi yalnız bu kadar yeniyse duyurulur.
+const FRESH_SECS: i64 = 3600;
 /// Bir kontrolde kanal başına en fazla bu kadar yeni video duyurulur.
 const MAX_NEW_PER_POLL: usize = 3;
 /// AB çerez onayı sayfasına yönlenmemek için.
@@ -29,6 +31,8 @@ const CONSENT_COOKIE: &str = "SOCS=CAI; CONSENT=YES+1";
 pub struct Video {
     pub id: String,
     pub title: String,
+    /// Yayınlandığı an (unix).
+    pub published: Option<i64>,
 }
 
 pub struct Feed {
@@ -100,6 +104,7 @@ fn parse_feed(xml: &str) -> anyhow::Result<Feed> {
     let entry_re = Regex::new(r"(?s)<entry>(.*?)</entry>")?;
     let id_re = Regex::new(r"<yt:videoId>([^<]+)</yt:videoId>")?;
     let title_re = Regex::new(r"(?s)<title>(.*?)</title>")?;
+    let published_re = Regex::new(r"<published>([^<]+)</published>")?;
 
     let head = xml.split("<entry>").next().unwrap_or_default();
     let channel_name = title_re
@@ -114,7 +119,8 @@ fn parse_feed(xml: &str) -> anyhow::Result<Feed> {
             let body = entry.get(1)?.as_str();
             let id = id_re.captures(body)?.get(1)?.as_str().to_owned();
             let title = title_re.captures(body).and_then(|c| c.get(1)).map_or_else(String::new, |m| unescape(m.as_str()));
-            Some(Video { id, title })
+            let published = published_re.captures(body).and_then(|c| chrono::DateTime::parse_from_rfc3339(c.get(1)?.as_str().trim()).ok()).map(|at| at.timestamp());
+            Some(Video { id, title, published })
         })
         .collect();
     Ok(Feed { channel_name, videos })
@@ -130,13 +136,13 @@ fn unescape(text: &str) -> String {
 }
 
 /// `last` görülen son video; ondan yeni videolar eskiden yeniye (en fazla birkaç tane).
-fn new_videos<'a>(feed: &'a [Video], last: Option<&str>) -> Vec<&'a Video> {
+fn new_videos<'a>(feed: &'a [Video], last: Option<&str>, now: i64) -> Vec<&'a Video> {
     let Some(last) = last else {
         return Vec::new();
     };
     let Some(position) = feed.iter().position(|v| v.id == last) else {
-        // Son video akışta yoksa (silinmiş olabilir) sadece en yenisi duyurulur.
-        return feed.first().into_iter().collect();
+        // Son video silindiyse en üstteki çoğunlukla önceden duyurulmuş eski videodur; silinip yeniden yüklenen kaçmasın.
+        return feed.first().filter(|v| v.published.is_none_or(|at| now - at < FRESH_SECS)).into_iter().collect();
     };
     feed.iter().take(position).take(MAX_NEW_PER_POLL).rev().collect()
 }
@@ -231,6 +237,16 @@ struct Row {
     last_video_id: Option<String>,
 }
 
+async fn remember(db: &PgPool, row: &Row, video: Option<&str>) -> anyhow::Result<()> {
+    sqlx::query("UPDATE youtube_subscriptions SET last_video_id = $3 WHERE guild_id = $1 AND yt_channel_id = $2")
+        .bind(row.guild_id)
+        .bind(&row.yt_channel_id)
+        .bind(video)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 async fn poll_once(http: &Http, db: &PgPool, client: &reqwest::Client) -> anyhow::Result<()> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT guild_id, yt_channel_id, name, channel_id, role_id, last_video_id FROM youtube_subscriptions",
@@ -266,13 +282,9 @@ async fn poll_once(http: &Http, db: &PgPool, client: &reqwest::Client) -> anyhow
         if row.last_video_id.as_deref() == Some(latest.id.as_str()) {
             continue;
         }
-        let fresh = new_videos(&feed.videos, row.last_video_id.as_deref());
-        sqlx::query("UPDATE youtube_subscriptions SET last_video_id = $3 WHERE guild_id = $1 AND yt_channel_id = $2")
-            .bind(row.guild_id)
-            .bind(&row.yt_channel_id)
-            .bind(&latest.id)
-            .execute(db)
-            .await?;
+        let fresh = new_videos(&feed.videos, row.last_video_id.as_deref(), chrono::Utc::now().timestamp());
+        remember(db, &row, Some(&latest.id)).await?;
+        let mut announced = row.last_video_id.as_deref();
 
         let Some(channel) = to_id(Some(row.channel_id)).map(ChannelId::new) else {
             continue;
@@ -290,9 +302,15 @@ async fn poll_once(http: &Http, db: &PgPool, client: &reqwest::Client) -> anyhow
             let mentions = CreateAllowedMentions::new().roles(role.into_iter().collect::<Vec<_>>());
             if let Err(e) = channel.send_message(http, CreateMessage::new().content(text).allowed_mentions(mentions)).await {
                 warn!(channel = %channel, error = %e, "YouTube duyurusu gönderilemedi");
+                if !crate::net::refused(&e) {
+                    // Geçici hata: sonraki kontrol kaldığı yerden sürer.
+                    remember(db, &row, announced).await?;
+                    break;
+                }
             } else {
                 info!(guild = row.guild_id, youtube = %row.name, video = %video.id, "YouTube videosu duyuruldu");
             }
+            announced = Some(&video.id);
         }
     }
     Ok(())
@@ -303,7 +321,7 @@ mod tests {
     use super::*;
 
     const FEED: &str = r#"<?xml version="1.0"?><feed><title>Kanal &amp; Ad</title>
-<entry><yt:videoId>v3</yt:videoId><title>Üçüncü &quot;video&quot;</title></entry>
+<entry><yt:videoId>v3</yt:videoId><title>Üçüncü &quot;video&quot;</title><published>2026-01-01T00:00:00+00:00</published></entry>
 <entry><yt:videoId>v2</yt:videoId><title>İkinci</title></entry>
 <entry><yt:videoId>v1</yt:videoId><title>Birinci</title></entry></feed>"#;
 
@@ -343,10 +361,12 @@ mod tests {
     fn finds_new_videos_oldest_first() -> anyhow::Result<()> {
         let feed = parse_feed(FEED)?;
         let ids = |v: Vec<&Video>| v.into_iter().map(|v| v.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(new_videos(&feed.videos, Some("v1"))), ["v2", "v3"]);
-        assert!(new_videos(&feed.videos, Some("v3")).is_empty());
-        assert!(new_videos(&feed.videos, None).is_empty());
-        assert_eq!(ids(new_videos(&feed.videos, Some("silinmiş"))), ["v3"]);
+        let now = feed.videos.first().and_then(|v| v.published).unwrap_or_default() + 60;
+        assert_eq!(ids(new_videos(&feed.videos, Some("v1"), now)), ["v2", "v3"]);
+        assert!(new_videos(&feed.videos, Some("v3"), now).is_empty());
+        assert!(new_videos(&feed.videos, None, now).is_empty());
+        assert_eq!(ids(new_videos(&feed.videos, Some("silinmiş"), now)), ["v3"]);
+        assert!(new_videos(&feed.videos, Some("silinmiş"), now + 86_400).is_empty(), "eski video yeniden duyurulmaz");
         Ok(())
     }
 }

@@ -66,9 +66,12 @@ mod newsprefs;
 mod nativeautomod;
 mod nickguard;
 mod panel;
+mod polls;
 mod presence;
 mod quarantine;
 mod profile;
+#[cfg(windows)]
+mod program_pages;
 mod rand_util;
 mod rankcard;
 mod reaction_roles;
@@ -136,6 +139,9 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    #[cfg(windows)]
+    program_pages::keep_in_memory();
 
     match dotenv_result {
         Ok(path) => info!(path = %path.display(), ".env yüklendi"),
@@ -205,6 +211,10 @@ async fn run() -> anyhow::Result<()> {
     let redis_for_shutdown = redis.clone();
     leveling::spawn_flusher(db.clone(), redis.clone());
     analytics::spawn_flusher(db.clone(), redis.clone());
+    timings::spawn_flusher(redis.clone());
+    supervise::spawn_stall_watch();
+    // Kullanıcının beklediği süre: komut / düğme anından Discord'un ilk cevabı kabul etmesine kadar.
+    let _ = serenity::http::INTERACTION_RESPONSE_HOOK.set(timings::first_reply);
     let automod = Arc::new(AutoMod::new()?);
 
     // Discord, yapay zekâ ve yayın API'leri aynı HTTP istemcisini (DNS önbelleği + bağlantı havuzu) paylaşır.
@@ -222,6 +232,7 @@ async fn run() -> anyhow::Result<()> {
     let helper_token = config.music_helper_token.clone();
     let helper_songbird = helper_token.as_ref().map(|_| songbird::Songbird::serenity_from_config(recording::voice_config()));
     let music_helper = helper_songbird.as_ref().map(|sb| music.helper(Arc::clone(sb)));
+    let (resume_main, resume_helper) = (music.clone(), music_helper.clone());
     music.load_settings(&db).await?;
     match music.ytdlp_version().await {
         Some(version) => info!(yt_dlp = %version, "Müzik etkin"),
@@ -314,15 +325,6 @@ async fn run() -> anyhow::Result<()> {
                 .collect(),
             command_check: Some(|ctx| Box::pin(perms::check(ctx))),
             on_error: |err| Box::pin(error::on_error(err)),
-            // Kullanıcının beklediği süre: komut başından ilk cevaba kadar.
-            reply_callback: Some(|ctx, reply| {
-                let deferred = match ctx {
-                    poise::Context::Application(app) => app.has_sent_initial_response.load(std::sync::atomic::Ordering::Relaxed),
-                    poise::Context::Prefix(_) => false,
-                };
-                timings::first_reply(ctx.id(), &ctx.command().qualified_name, deferred);
-                reply
-            }),
             pre_command: |ctx| {
                 Box::pin(async move {
                     debug!(
@@ -347,14 +349,22 @@ async fn run() -> anyhow::Result<()> {
             post_command: |ctx| {
                 Box::pin(async move {
                     timings::finish(ctx.id());
+                    // Panelde açık müzik sayfası komutla yapılan değişikliği hemen görsün.
+                    let command = ctx.command();
+                    if ctx.parent_commands().iter().copied().chain([command]).any(|c| c.category.as_deref() == Some("Müzik")) {
+                        if let Some(guild_id) = ctx.guild_id() {
+                            music::announce_change(guild_id);
+                        }
+                    }
                     let Some(started) = ctx.invocation_data::<std::time::Instant>().await.map(|s| *s) else {
                         return;
                     };
-                    let ms = started.elapsed().as_millis();
+                    let elapsed = started.elapsed();
+                    let ms = elapsed.as_millis();
                     let name = ctx.command().qualified_name.as_str();
                     let interactive = timings::is_interactive(name);
                     if !interactive {
-                        timings::record(name, u32::try_from(ms).unwrap_or(u32::MAX));
+                        timings::record(timings::Kind::Command, name, elapsed);
                     }
                     if ms >= SLOW_COMMAND_MS && !interactive {
                         warn!(command = %ctx.command().qualified_name, ms, "Yavaş komut");
@@ -393,18 +403,17 @@ async fn run() -> anyhow::Result<()> {
                 if let Some(saved) = presence::load(&redis).await {
                     ctx.set_presence(saved.activity_data(), saved.online_status());
                 }
-                let (event_bus, _) = tokio::sync::broadcast::channel(256);
+                let event_bus = crate::panel::ws::event_bus();
                 // Açılışta PgPool ve ağ yükünü dağıtmak için arka plan görevleri kademeli (staggered: 5-65 sn) başlar.
                 tokio::spawn({
                     let ctx = ctx.clone();
                     let db = db.clone();
                     let streams = Arc::clone(&streams);
                     let settings = plugin_settings.clone();
-                    let http_client = http_client.clone();
                     let event_bus = event_bus.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(5)).await;
-                        streams::spawn_poller(ctx, db, streams, settings, http_client, event_bus, stream_poll);
+                        streams::spawn_poller(ctx, db, streams, settings, event_bus, stream_poll);
                     }
                 });
                 tokio::spawn({
@@ -438,10 +447,9 @@ async fn run() -> anyhow::Result<()> {
                     let db = db.clone();
                     let redis = redis.clone();
                     let settings = plugin_settings.clone();
-                    let http_client = http_client.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(22)).await;
-                        automations::spawn_scheduler(ctx, db, redis, settings, http_client);
+                        automations::spawn_scheduler(ctx, db, redis, settings);
                     }
                 });
                 tokio::spawn({
@@ -579,6 +587,7 @@ async fn run() -> anyhow::Result<()> {
                         tags: Arc::clone(&tags),
                         scheduler: Arc::clone(&scheduler),
                         music: music.clone(),
+                        music_helper: music_helper.clone(),
                         event_bus: event_bus.clone(),
                         trusted_proxy: web_config.trusted_proxy,
                     },
@@ -599,7 +608,17 @@ async fn run() -> anyhow::Result<()> {
                     let redis = redis.clone();
                     tokio::spawn(async move { music::restore_leftovers(&http, &redis).await });
                 }
+                {
+                    let redis = redis.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = economy::items::load_potions(&redis).await {
+                            tracing::warn!(error = %e, "Etkin XP iksirleri okunamadı");
+                        }
+                    });
+                }
                 scheduler.spawn(Executor {
+                    ctx: ctx.clone(),
+                    settings: plugin_settings.clone(),
                     http: Arc::clone(&ctx.http),
                     modlog: Arc::clone(&modlog),
                     bot_id: ready.user.id,
@@ -641,6 +660,8 @@ async fn run() -> anyhow::Result<()> {
         .framework(framework)
         .await
         .context("Discord istemcisi oluşturulamadı")?;
+    // Yeniden başlamadan önce çalan müzik, kanalda hâlâ dinleyen varsa kaldığı yerden sürer.
+    music::resume::spawn(resume_main, "ana", Arc::clone(&client.http), Arc::clone(&client.cache), Arc::clone(&client.cache));
 
     // Ctrl+C (SIGINT) veya `docker stop` (SIGTERM) gelince shard'ları kapat; ardından aşağıda
     // bekleyen XP yazılır ve veritabanı havuzu kapatılır.
@@ -660,6 +681,9 @@ async fn run() -> anyhow::Result<()> {
             .register_songbird_with(songbird)
             .await
             .context("Yardımcı müzik botu oluşturulamadı")?;
+        if let Some(music) = resume_helper {
+            music::resume::spawn(music, "yardimci", Arc::clone(&helper.http), Arc::clone(&helper.cache), Arc::clone(&client.cache));
+        }
         tokio::spawn(async move {
             if let Err(e) = helper.start().await {
                 error!(error = %e, "Yardımcı müzik botunun bağlantısı kapandı");
@@ -687,6 +711,10 @@ async fn run() -> anyhow::Result<()> {
     match analytics::flush(&db_for_shutdown, &redis_for_shutdown).await {
         Ok(n) => info!(records = n, "Bekleyen analitik verileri kaydedildi"),
         Err(e) => error!(error = ?e, "Kapanışta analitik verileri kaydedilemedi (Redis'te duruyor, sonraki açılışta yazılır)"),
+    }
+
+    if let Err(e) = timings::flush(&redis_for_shutdown).await {
+        warn!(error = %e, "Kapanışta süre ölçümleri kaydedilemedi");
     }
 
     // Hata olsa bile açık PostgreSQL bağlantılarını düzgünce kapat.

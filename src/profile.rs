@@ -37,13 +37,13 @@ pub async fn give_rep(db: &PgPool, redis: &ConnectionManager, guild_id: GuildId,
         let left: i64 = redis::cmd("TTL").arg(&key).query_async(&mut conn).await.unwrap_or(0);
         return Ok(RepOutcome::Wait(u64::try_from(left).unwrap_or(0)));
     }
-    let rep: i64 = sqlx::query_scalar(
+    let given = sqlx::query_scalar(
         "INSERT INTO member_profiles (guild_id, user_id, rep) VALUES ($1, $2, 1)
          ON CONFLICT (guild_id, user_id) DO UPDATE SET rep = member_profiles.rep + 1 RETURNING rep",
     )
     .bind(snowflake(guild_id.get())?)
     .bind(snowflake(to.get())?)
     .fetch_one(db)
-    .await?;
-    Ok(RepOutcome::Given(rep))
+    .await;
+    Ok(RepOutcome::Given(crate::cache::or_forget(redis, &key, given).await?))
 }

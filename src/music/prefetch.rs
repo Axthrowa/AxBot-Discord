@@ -16,8 +16,12 @@ use songbird::input::metadata::YoutubeDlOutput;
 use songbird::input::{AudioStream, AudioStreamError, AuxMetadata, Compose, Input, YoutubeDl};
 use symphonia::core::io::MediaSource;
 
+use super::fallback;
+
 /// Saklanan akış adresinin güvenle kullanılabileceği süre (YouTube adresleri ~6 saat geçerli).
 const FRESH_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+/// YouTube dışında (SoundCloud) adresler ~2 saat geçerli; şarkı çalarken bitmesin diye pay bırakılır.
+const FRESH_ELSEWHERE: Duration = Duration::from_secs(30 * 60);
 /// yt-dlp takılırsa komut sonsuza kadar beklemesin.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -102,6 +106,17 @@ impl Prefetched {
         let target = result.webpage_url.as_deref().unwrap_or(&result.url).to_owned();
         let args = self.args.clone();
         let seek = self.seek_to;
+        // HLS'i ffmpeg adresinden okur: hemen başlar ve diske yazmaz (yt-dlp önce bütün parçaları dosyaya indirir).
+        if super::cache::is_hls_stream(&result.url) {
+            let (url, headers) = (result.url.clone(), result.http_headers.clone().unwrap_or_default());
+            match tokio::task::spawn_blocking(move || super::filters::open_url_with_seek(&url, &headers, seek.unwrap_or_default()))
+                .await
+                .map_err(|e| AudioStreamError::Fail(e.into()))?
+            {
+                Ok(stream) => return Ok(stream),
+                Err(e) => tracing::debug!(error = %e, "HLS akışı açılamadı, yt-dlp deneniyor"),
+            }
+        }
         match tokio::task::spawn_blocking(move || super::filters::open_ytdlp_pipeline(&target, &args, seek))
             .await
             .map_err(|e| AudioStreamError::Fail(e.into()))?
@@ -133,6 +148,42 @@ impl Compose for Prefetched {
     }
 
     async fn create_async(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+        let started = Instant::now();
+        // RAM'de hazır şarkı engelden etkilenmez.
+        let youtube = fallback::is_youtube(&self.target) && !super::cache::has_cached_audio(&self.target);
+        if youtube && fallback::PLAYBACK.active() {
+            return Err(AudioStreamError::Fail(fallback::BLOCKED.into()));
+        }
+        let stream = self.open_source().await;
+        match &stream {
+            Ok(_) if youtube => fallback::PLAYBACK.clear(),
+            Err(e) if youtube && fallback::is_block(&e.to_string()) => fallback::PLAYBACK.note(),
+            _ => {}
+        }
+        if stream.is_ok() {
+            crate::timings::record(crate::timings::Kind::Play, crate::timings::STEP_AUDIO, started.elapsed());
+        }
+        stream
+    }
+
+    fn should_create_async(&self) -> bool {
+        true
+    }
+
+    async fn aux_metadata(&mut self) -> Result<AuxMetadata, AudioStreamError> {
+        if let Some((result, _)) = &self.result {
+            return Ok(result.as_aux_metadata());
+        }
+        if let Some(ref mut inner) = self.inner {
+            inner.aux_metadata().await
+        } else {
+            Ok(AuxMetadata::default())
+        }
+    }
+}
+
+impl Prefetched {
+    async fn open_source(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         // 1. RAM önbelleğinde hazır veri var mı kontrol et. Varsa sıfır disk ve sıfır gecikmeyle aç.
         if !self.target.is_empty() {
             if let Some(bytes) = super::cache::get_cached_audio(&self.target) {
@@ -148,8 +199,17 @@ impl Compose for Prefetched {
             }
         }
 
+        // YouTube dışı bağlantı: akış adresi önce öğrenilir; HLS ise (SoundCloud) indirilmeden çalınır.
+        let elsewhere = !fallback::is_youtube(&self.target);
+        if elsewhere && self.result.as_ref().is_none_or(|(_, at)| at.elapsed() >= FRESH_ELSEWHERE) {
+            if let Some(inner) = &mut self.inner {
+                self.result = query(inner).await.ok().map(|found| (found, Instant::now()));
+            }
+        }
+        let streams = self.result.as_ref().is_some_and(|(found, _)| super::cache::is_hls_stream(&found.url));
+
         // 2. RAM önbelleğinde yoksa ve arama/sarma yoksa doğrudan RAM önbelleğine indir.
-        if !self.target.is_empty() && self.seek_to.is_none() {
+        if !self.target.is_empty() && self.seek_to.is_none() && !streams {
             let ytdlp_bin = super::filters::ytdlp();
             let (direct_url, headers, duration) = self
                 .result
@@ -163,7 +223,7 @@ impl Compose for Prefetched {
                 })
                 .unwrap_or((None, None, None));
 
-            if let Ok(bytes) = super::cache::download_to_ram_cache(
+            match super::cache::download_to_ram_cache(
                 self.http.as_ref(),
                 ytdlp_bin,
                 &self.args,
@@ -174,10 +234,15 @@ impl Compose for Prefetched {
             )
             .await
             {
-                let source = super::cache::MemoryMediaSource::new(bytes);
-                return Ok(AudioStream {
-                    input: Box::new(source),
-                });
+                Ok(bytes) => {
+                    let source = super::cache::MemoryMediaSource::new(bytes);
+                    return Ok(AudioStream {
+                        input: Box::new(source),
+                    });
+                }
+                // Engelde öbür yollar da aynı cevabı alır; beklenmeden yedek kaynağa geçilir.
+                Err(e) if !elsewhere && fallback::is_block(&e) => return Err(AudioStreamError::Fail(e.into())),
+                Err(_) => {}
             }
         }
 
@@ -187,7 +252,11 @@ impl Compose for Prefetched {
             had_cached_result = true;
             if fetched_at.elapsed() < FRESH_FOR {
                 match self.open(&result).await {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        // Tekrarda ve sarmada yt-dlp yeniden çalıştırılmasın.
+                        self.result = Some((result, fetched_at));
+                        return Ok(stream);
+                    }
                     Err(e) => tracing::debug!(error = %e, "Saklanan akış adresi açılamadı"),
                 }
             }
@@ -213,21 +282,6 @@ impl Compose for Prefetched {
             self.open(&result).await
         } else {
             Err(AudioStreamError::Fail("Şarkı akışı başlatılamadı".into()))
-        }
-    }
-
-    fn should_create_async(&self) -> bool {
-        true
-    }
-
-    async fn aux_metadata(&mut self) -> Result<AuxMetadata, AudioStreamError> {
-        if let Some((result, _)) = &self.result {
-            return Ok(result.as_aux_metadata());
-        }
-        if let Some(ref mut inner) = self.inner {
-            inner.aux_metadata().await
-        } else {
-            Ok(AuxMetadata::default())
         }
     }
 }

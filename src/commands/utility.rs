@@ -234,7 +234,7 @@ pub async fn gizlilik(ctx: Context<'_>) -> Result<(), Error> {
     let link = ctx.data().public_url.public().map(|base| format!("\n\n📄 Tam metin: {}/gizlilik · English: {}/privacy", base.trim_end_matches('/'), base.trim_end_matches('/')));
     let text = format!(
         "**Tutulanlar:** Discord kimlikleri, XP/seviye, ekonomi, başarımlar, doğum günü (verirsen), çalma listelerin, moderasyon ve bilet kayıtları, sunucu ayarları.\n\
-         **Mesajlar saklanmaz.** İstisna: silinen mesaj kaydı açık sunucularda kopya en fazla 6 saat, yapay zekâ sohbetinde son mesajlar 1 saat tutulur. \
+         **Mesajlar saklanmaz.** İstisna: silinen mesaj kaydı ya da otomasyonu açık sunucularda kopya en fazla 6 saat, yapay zekâ sohbetinde son mesajlar 1 saat tutulur. \
          Yapay zekâya yazdığın mesaj cevap için yapay zekâ sağlayıcısına gönderilir.\n\
          **Silme:** `/bilgi verilerimi-sil` kendi verini, sunucu sahibi `/bilgi sunucu-verisini-sil` sunucunun verisini siler. \
          Bot sunucudan çıkarılıp {} gün içinde geri eklenmezse sunucu verisi kendiliğinden silinir.{}",
@@ -256,7 +256,7 @@ pub async fn verilerimi_sil(
         return reply_private(
             ctx,
             "Bu komut bütün sunuculardaki **XP ve seviyeni, ekonomi hesabını, hisselerini, başarımlarını, prestijini, itibarını, \
-             rütbe kartını, doğum gününü, çalma listelerini, haber tercihlerini ve vurgu kelimelerini** kalıcı olarak siler.\n\
+             rütbe kartını, doğum gününü, çalma listelerini, hatırlatıcılarını, haber tercihlerini ve vurgu kelimelerini** kalıcı olarak siler.\n\
              Moderasyon kayıtları, biletler, itirazlar, başvurular ve öneriler sunucuların güvenliği için silinmez.\n\n\
              Emin isen: `/bilgi verilerimi-sil onay:True`",
         )
@@ -264,6 +264,13 @@ pub async fn verilerimi_sil(
     }
     ctx.defer_ephemeral().await?;
     let guilds = ctx.cache().guilds();
+    // Bugün verilmiş doğum günü rolü önce alınır: kayıt silinince rolü geri alacak bir şey kalmaz.
+    for guild in &guilds {
+        if let Err(e) = crate::birthdays::remove(ctx.http(), &ctx.data().db, *guild, ctx.author().id).await {
+            tracing::warn!(guild = %guild, error = ?e, "Veri silme: doğum günü rolü alınamadı");
+            return reply_private(ctx, format!("❌ Verilerin henüz silinmedi. {}", crate::net::OFFLINE)).await;
+        }
+    }
     let rows = crate::privacy::delete_user(&ctx.data().db, &ctx.data().redis, &guilds, ctx.author().id).await?;
     reply_private(ctx, format!("🗑️ Verin silindi ({rows} kayıt). Botu kullanmaya devam edersen yeni kayıtlar baştan oluşur.")).await
 }

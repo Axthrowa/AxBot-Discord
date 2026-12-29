@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use poise::serenity_prelude::{ChannelId, CreateMessage, GuildId, Http};
+use songbird::tracks::PlayMode;
 use songbird::{Event, EventContext, EventHandler};
 use tracing::{debug, info, warn};
 
@@ -17,7 +18,11 @@ use super::{extra, format_duration, Shared, TrackInfo};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrackNotice {
+    /// Sesi çalınabilir oldu (`/çal` ölçümü).
+    Audible,
     Started,
+    /// Döngüdeki şarkı bitti, baştan başlıyor.
+    Looped,
     Ended,
     Failed,
 }
@@ -37,9 +42,22 @@ impl EventHandler for TrackNotifier {
         };
         let music = self.music.upgrade()?;
 
-        for (_, handle) in *tracks {
+        for (state, handle) in *tracks {
             let id = handle.uuid();
             match self.notice {
+                TrackNotice::Audible => {
+                    let guild = music.tracks.get_mut(&id).map(|mut t| {
+                        // Kart ve sarma, YouTube klibinin değil çalan kaydın süresini kullanır.
+                        if let Some(hit) = t.url.as_deref().and_then(super::fallback::playing) {
+                            t.duration = hit.duration;
+                        }
+                        t.guild_id
+                    });
+                    if let Some(guild) = guild {
+                        crate::timings::play_audible(guild);
+                        music.failures.remove(&guild);
+                    }
+                }
                 TrackNotice::Started => {
                     // Duraklatıp devam edince de Play gelir; sadece ilk başlangıçta duyur.
                     if let Some((guild, video, title)) = music
@@ -58,8 +76,10 @@ impl EventHandler for TrackNotifier {
                         crate::listens::on_track_start(Weak::clone(&self.music), id, info);
                     }
                     let guild_id = music.tracks.get(&id).map(|t| t.guild_id);
-                    if let Some((guild, title)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone())) {
+                    if let Some((guild, title, artist)) = music.tracks.get(&id).map(|t| (t.guild_id, t.title.clone(), t.artist.clone())) {
                         Shared::show_status(&music, &self.http, guild, &title);
+                        // Duraklatıp devam edince de gelir; panel aynı şarkıyı iki kez yazmaz.
+                        crate::panel::publish(crate::panel::RealtimeEvent::TrackChange { guild_id: guild.get(), title, artist });
                     }
                     let notices = guild_id.is_some_and(|g| music.settings.get(&g).is_none_or(|s| s.track_notices));
                     if let Some(info) = info.filter(|_| notices) {
@@ -84,9 +104,15 @@ impl EventHandler for TrackNotifier {
                         }
                     }
                 }
+                TrackNotice::Looped => {
+                    if let Some(guild) = music.tracks.get(&id).map(|t| t.guild_id) {
+                        music.position_offsets.entry(guild).or_default().restart(state.position);
+                        super::announce_change(guild);
+                    }
+                }
                 TrackNotice::Ended => {
-                    // Eğer parça seek_to tarafından durdurulduysa olay bastırılır (kuyruk ve autoplay bozulmaz)
-                    if music.suppressed_ends.remove(&id).is_some() {
+                    // Sarılırken düşen şarkıyı `seek_to` yeniden açar. Sarma sürerken geçilen şarkı normal biter.
+                    if matches!(state.playing, PlayMode::Errored(_)) && music.seeking.contains(&id) {
                         return None;
                     }
                     music.autoplayed.remove(&id);
@@ -94,6 +120,7 @@ impl EventHandler for TrackNotifier {
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         Shared::clear_status_if_idle(&music, info.guild_id);
                         music.position_offsets.remove(&info.guild_id);
+                        super::announce_change(info.guild_id);
                         if !forget {
                             music.remember_played(info.clone());
                         }
@@ -104,16 +131,24 @@ impl EventHandler for TrackNotifier {
                     }
                 }
                 TrackNotice::Failed => {
-                    if music.suppressed_ends.remove(&id).is_some() {
+                    if music.seeking.contains(&id) {
                         return None;
                     }
                     music.autoplayed.remove(&id);
                     music.forget_end.remove(&id);
                     if let Some((_, info)) = music.tracks.remove(&id) {
                         music.position_offsets.remove(&info.guild_id);
-                        let err_detail = handle.get_info().await.map(|st| format!("{:?}", st.playing)).unwrap_or_default();
-                        warn!(title = %info.title, error = %err_detail, "Parça çalınamadı");
-                        let text = format!("⚠️ **{}** çalınamadı, sıradakine geçiliyor.", info.title);
+                        super::announce_change(info.guild_id);
+                        warn!(title = %info.title, error = ?state.playing, "Parça çalınamadı");
+                        let failures = {
+                            let mut n = music.failures.entry(info.guild_id).or_insert(0);
+                            *n += 1;
+                            *n
+                        };
+                        let mut text = format!("⚠️ **{}** çalınamadı, sıradakine geçiliyor.", info.title);
+                        if failures == super::MAX_FAILURES && music.settings.get(&info.guild_id).is_some_and(|s| s.autoplay) {
+                            text.push_str("\nÜst üste 3 şarkı çalınamadı: otomatik çalma, bir şarkı çalana kadar yeni şarkı eklemeyecek.");
+                        }
                         self.send(&music, info.guild_id, CreateMessage::new().content(text)).await;
                     }
                 }
@@ -268,6 +303,33 @@ mod tests {
         let line = track_line(&info);
         assert!(line.contains("[Test Track](https://example.com/audio)"));
         assert!(line.contains("2:05"));
+    }
+
+    /// Sarılırken düşen şarkının bilgisi silinmez; aynı anda üye geçerse şarkı normal biter.
+    #[tokio::test]
+    async fn a_failed_seek_does_not_end_the_song() -> anyhow::Result<()> {
+        let guild = GuildId::new(8);
+        let music = crate::music::Music::test_queue(guild, &["bir"]).await?;
+        let handle = music.songbird.get(guild).ok_or_else(|| anyhow::anyhow!("ses bağlantısı yok"))?.lock().await.queue().current();
+        let handle = handle.ok_or_else(|| anyhow::anyhow!("sıra boş"))?;
+        let id = handle.uuid();
+        let fire = |notice, playing| {
+            let (music, handle) = (Arc::clone(&music.0), handle.clone());
+            async move {
+                let state = songbird::tracks::TrackState { playing, ..Default::default() };
+                let notifier = TrackNotifier { http: Arc::new(Http::new("")), music: Arc::downgrade(&music), notice };
+                notifier.act(&EventContext::Track(&[(&state, &handle)])).await;
+            }
+        };
+        let broken = || PlayMode::Errored(songbird::tracks::PlayError::Create(Arc::new(songbird::input::AudioStreamError::Unsupported)));
+
+        music.seeking.insert(id);
+        fire(TrackNotice::Failed, broken()).await;
+        fire(TrackNotice::Ended, broken()).await;
+        assert!(music.track_info(id).is_some());
+        fire(TrackNotice::Ended, PlayMode::Stop).await;
+        assert!(music.track_info(id).is_none());
+        Ok(())
     }
 
     #[test]

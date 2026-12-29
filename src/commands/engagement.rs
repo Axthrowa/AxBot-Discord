@@ -283,12 +283,13 @@ pub async fn oneri_yanitla(
     .await?;
     let text = match outcome {
         ReviewOutcome::NotFound => format!("**#{number}** numaralı bir öneri yok."),
-        ReviewOutcome::Done { notified } => {
+        ReviewOutcome::Done { notified, shown } => {
             let who = notified.map_or_else(
                 || "Öneren kişiye DM gönderilemedi (DM'leri kapalı olabilir).".to_owned(),
                 |id| format!("{} DM ile bilgilendirildi.", id.mention()),
             );
-            format!("✅ Öneri **#{number}** güncellendi. {who}")
+            let card = if shown { "" } else { "\n⚠️ Kanaldaki öneri mesajı güncellenemedi (silinmiş ya da şu an ulaşılamıyor olabilir); komutu yeniden çalıştırabilirsin." };
+            format!("✅ Öneri **#{number}** güncellendi. {who}{card}")
         }
     };
     reply_private(ctx, text).await

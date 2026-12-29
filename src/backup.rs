@@ -7,13 +7,16 @@
 //! yüklenirken webhook ile, yazanın adı ve avatarıyla gönderilir.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
+use dashmap::DashMap;
 use poise::serenity_prelude::{
     self as serenity, ChannelId, ChannelType, CreateAllowedMentions, CreateChannel, CreateWebhook, EditRole, ExecuteWebhook, GetMessages, GuildId, Permissions,
-    UserId, UserPagination,
+    RoleId, UserId, UserPagination,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::db::snowflake;
@@ -118,12 +121,12 @@ pub async fn add_bans(http: &serenity::Http, guild_id: GuildId, snapshot: &mut S
     }
 }
 
-/// Metin kanallarının son mesajlarını ekler (botun okuyamadığı kanallar atlanır).
+/// Yedekteki metin kanallarının son mesajlarını ekler (botun okuyamadığı kanallar atlanır).
 pub async fn add_messages(http: &serenity::Http, cache: &serenity::Cache, guild_id: GuildId, snapshot: &mut Snapshot) {
     let channels: Vec<(ChannelId, String)> = cache
         .guild(guild_id)
         .map(|g| {
-            let mut list: Vec<&serenity::GuildChannel> = g.channels.values().filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !is_hidden(c)).collect();
+            let mut list: Vec<&serenity::GuildChannel> = g.channels.values().filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News) && !is_hidden(c) && snapshot.channels.iter().any(|s| s.name == c.name)).collect();
             list.sort_by_key(|c| c.position);
             list.into_iter().map(|c| (c.id, c.name.clone())).collect()
         })
@@ -267,19 +270,48 @@ pub fn is_hidden(channel: &serenity::GuildChannel) -> bool {
     channel.name == "___hidden___"
 }
 
+/// Kanalın panelde görünen adı. Botun göremediği kanalın adı bilinmez, kimliğinin son hanesiyle ayırt edilir.
+pub fn shown_name(channel: &serenity::GuildChannel) -> String {
+    if is_hidden(channel) { format!("gizli-kanal-{:04}", channel.id.get() % 10_000) } else { channel.name.clone() }
+}
+
+/// Yedeklenecek yapı: geçici odalar, biletler ve sayaç kanalları alınmaz; geri kurulsalar bot onları tanımaz,
+/// ortada kalırlardı.
+pub async fn take_lasting(cache: &serenity::Cache, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Option<Snapshot>> {
+    let skip = passing_channels(db, guild_id).await?;
+    Ok(cache.guild(guild_id).map(|g| {
+        let channels = g.channels.iter().filter(|(id, _)| !skip.contains(&id.get())).map(|(id, c)| (*id, c.clone())).collect();
+        structure(guild_id, g.name.clone(), &g.roles, &channels)
+    }))
+}
+
+async fn passing_channels(db: &PgPool, guild_id: GuildId) -> anyhow::Result<HashSet<u64>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT channel_id FROM temp_voice_channels WHERE guild_id = $1
+         UNION SELECT channel_id FROM tickets WHERE guild_id = $1
+         UNION SELECT channel_id FROM stat_channels WHERE guild_id = $1",
+    )
+    .bind(snowflake(guild_id.get())?)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(i64::unsigned_abs).collect())
+}
+
 /// Sunucunun şu anki yapısı (önbellekten; ağ isteği yok). Botun göremediği kanallar alınmaz.
 pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
     let guild = cache.guild(guild_id)?;
-    let mut roles: Vec<RoleSnap> = guild
-        .roles
+    Some(structure(guild_id, guild.name.clone(), &guild.roles, &guild.channels))
+}
+
+fn structure(guild_id: GuildId, guild_name: String, all_roles: &HashMap<RoleId, serenity::Role>, all_channels: &HashMap<ChannelId, serenity::GuildChannel>) -> Snapshot {
+    let mut roles: Vec<RoleSnap> = all_roles
         .values()
         // @everyone ve botlara / entegrasyonlara ait roller elle oluşturulamaz.
         .filter(|r| r.id != guild_id.everyone_role() && !r.managed)
         .map(|r| RoleSnap { name: r.name.clone(), colour: r.colour.0, hoist: r.hoist, mentionable: r.mentionable, permissions: r.permissions.bits(), position: r.position })
         .collect();
     roles.sort_by(|a, b| b.position.cmp(&a.position).then(a.name.cmp(&b.name)));
-    let mut channels: Vec<ChannelSnap> = guild
-        .channels
+    let mut channels: Vec<ChannelSnap> = all_channels
         .values()
         .filter(|c| !is_hidden(c))
         .filter_map(|c| {
@@ -292,7 +324,7 @@ pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
                             if role_id == guild_id.everyone_role() {
                                 "@everyone".to_string()
                             } else {
-                                guild.roles.get(&role_id).map(|r| r.name.clone())?
+                                all_roles.get(&role_id).map(|r| r.name.clone())?
                             }
                         }
                         _ => return None,
@@ -311,7 +343,7 @@ pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
                 topic: c.topic.clone().filter(|t| !t.is_empty()),
                 nsfw: c.nsfw,
                 slowmode: c.rate_limit_per_user.unwrap_or(0),
-                parent: c.parent_id.and_then(|p| guild.channels.get(&p)).map(|p| p.name.clone()),
+                parent: c.parent_id.and_then(|p| all_channels.get(&p)).map(|p| p.name.clone()),
                 position: c.position,
                 user_limit: c.user_limit,
                 overwrites,
@@ -319,7 +351,7 @@ pub fn take(cache: &serenity::Cache, guild_id: GuildId) -> Option<Snapshot> {
         })
         .collect();
     channels.sort_by(|a, b| a.position.cmp(&b.position).then(a.name.cmp(&b.name)));
-    Some(Snapshot { guild_name: guild.name.clone(), roles, channels, ..Snapshot::default() })
+    Snapshot { guild_name, roles, channels, ..Snapshot::default() }
 }
 
 pub struct Stored {
@@ -380,12 +412,14 @@ pub fn spawn_auto(ctx: serenity::Context, db: PgPool, settings: crate::settings:
                     if !auto_due(&current, now) {
                         continue;
                     }
-                    let Some(mut snapshot) = take(&ctx.cache, guild_id) else { continue };
-                    // Önce zaman yazılır: hata olsa bile her saat yeniden denenip yedek yığılmaz.
-                    if let Err(e) = settings.set(&db, guild_id, BackupSettings { last_unix: now, ..(*current).clone() }).await {
-                        warn!(guild = %guild_id, error = ?e, "Otomatik yedek zamanı kaydedilemedi");
-                        continue;
-                    }
+                    let mut snapshot = match take_lasting(&ctx.cache, &db, guild_id).await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            warn!(guild = %guild_id, error = ?e, "Otomatik sunucu yedeği alınamadı");
+                            continue;
+                        }
+                    };
                     let name = format!("{AUTO_PREFIX} {}", chrono::Utc::now().format("%Y-%m-%d"));
                     add_bans(&ctx.http, guild_id, &mut snapshot).await;
                     let saved = async {
@@ -402,7 +436,13 @@ pub fn spawn_auto(ctx: serenity::Context, db: PgPool, settings: crate::settings:
                         anyhow::Ok(())
                     };
                     match saved.await {
-                        Ok(()) => tracing::info!(guild = %guild_id, "Otomatik sunucu yedeği alındı"),
+                        // Zaman ancak yedek alınınca yazılır: kesintide yedek bir ay ertelenmez, bir saat sonra yeniden denenir.
+                        Ok(()) => {
+                            tracing::info!(guild = %guild_id, "Otomatik sunucu yedeği alındı");
+                            if let Err(e) = settings.update(&db, guild_id, |s: &mut BackupSettings| s.last_unix = now).await {
+                                warn!(guild = %guild_id, error = ?e, "Otomatik yedek zamanı kaydedilemedi");
+                            }
+                        }
                         Err(e) => warn!(guild = %guild_id, error = ?e, "Otomatik sunucu yedeği alınamadı"),
                     }
                 }
@@ -471,11 +511,24 @@ pub struct Restored {
     pub failed: usize,
 }
 
+/// Aynı sunucuda geri yüklemeler sırayla çalışır: yıkımda koruma art arda tetiklenir, her şey iki kez açılmasın.
+static RESTORING: LazyLock<DashMap<GuildId, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+
 /// Eksik rolleri ve kanalları oluşturur. `bot_permissions`: bot kendinde olmayan bir izni role veremez,
 /// bu yüzden rol izinleri botun izinleriyle kesiştirilir.
-pub async fn restore(http: &serenity::Http, cache: &serenity::Cache, guild_id: GuildId, snapshot: &Snapshot, bot_permissions: Permissions) -> Option<Restored> {
-    let current = take(cache, guild_id)?;
-    let (roles, channels) = missing(snapshot, &current);
+pub async fn restore(http: &serenity::Http, guild_id: GuildId, snapshot: &Snapshot, bot_permissions: Permissions) -> Option<Restored> {
+    let lock = RESTORING.entry(guild_id).or_default().clone();
+    let _guard = lock.lock().await;
+    // Önbellek az önce açılan / silinenleri henüz görmemiş olabilir; şimdiki hâl Discord'dan okunur.
+    let (current_roles, current_channels) = match tokio::try_join!(guild_id.roles(http), guild_id.channels(http)) {
+        Ok(found) => found,
+        Err(e) => {
+            warn!(guild = %guild_id, error = %e, "Geri yükleme: sunucunun şimdiki hâli okunamadı");
+            return None;
+        }
+    };
+    let (roles, channels) = missing(snapshot, &structure(guild_id, String::new(), &current_roles, &current_channels));
+    let mut role_map: HashMap<String, RoleId> = current_roles.into_values().map(|r| (r.name, r.id)).collect();
     let mut done = Restored::default();
     let reason = "Yedekten geri yükleme";
 
@@ -484,7 +537,11 @@ pub async fn restore(http: &serenity::Http, cache: &serenity::Cache, guild_id: G
         let permissions = Permissions::from_bits_truncate(role.permissions) & bot_permissions;
         let builder = EditRole::new().name(&role.name).colour(role.colour).hoist(role.hoist).mentionable(role.mentionable).permissions(permissions).audit_log_reason(reason);
         match guild_id.create_role(http, builder).await {
-            Ok(_) => done.roles += 1,
+            Ok(created) => {
+                done.roles += 1;
+                // Kanal izinleri bu role de verilebilsin.
+                role_map.insert(role.name.clone(), created.id);
+            }
             Err(e) => {
                 warn!(guild = %guild_id, role = %role.name, error = %e, "Yedekten rol oluşturulamadı");
                 done.failed += 1;
@@ -493,14 +550,7 @@ pub async fn restore(http: &serenity::Http, cache: &serenity::Cache, guild_id: G
     }
 
     // Önce kategoriler; kanallar kategorinin adına göre bağlanır.
-    let mut categories: HashMap<String, ChannelId> = cache
-        .guild(guild_id)
-        .map(|g| g.channels.values().filter(|c| c.kind == ChannelType::Category).map(|c| (c.name.clone(), c.id)).collect())
-        .unwrap_or_default();
-    let role_map: HashMap<String, serenity::RoleId> = cache
-        .guild(guild_id)
-        .map(|g| g.roles.values().map(|r| (r.name.clone(), r.id)).collect())
-        .unwrap_or_default();
+    let mut categories: HashMap<String, ChannelId> = current_channels.into_values().filter(|c| c.kind == ChannelType::Category).map(|c| (c.name, c.id)).collect();
 
     let (cats, others): (Vec<&ChannelSnap>, Vec<&ChannelSnap>) = channels.iter().partition(|c| c.kind == "category");
     for channel in cats.into_iter().chain(others) {
@@ -570,8 +620,6 @@ pub struct ServerTemplate {
     #[serde(default = "default_template_category")]
     pub category: String,
     pub snapshot: Snapshot,
-    #[serde(default)]
-    pub settings: Option<serde_json::Value>,
 }
 
 fn default_template_category() -> String {
@@ -783,7 +831,6 @@ mod tests {
                 channels: vec![channel("genel-sohbet", "text"), channel("ses-odasi", "voice")],
                 ..Snapshot::default()
             },
-            settings: Some(serde_json::json!({"leveling": {"rate": 1.5}})),
         };
         let json = serde_json::to_string(&tmpl)?;
         let parsed: ServerTemplate = serde_json::from_str(&json)?;
@@ -791,11 +838,10 @@ mod tests {
         assert_eq!(parsed.category, "oyun");
         assert_eq!(parsed.snapshot.roles.len(), 2);
 
-        // Kategori ve ayarlar alanı olmayan minimal JSON varsayılanlarla açılır
-        let minimal_json = r#"{"id":"test1234","name":"Basit","snapshot":{"guild_name":"B","roles":[],"channels":[]}}"#;
+        // Kategorisi olmayan ve eski sürümün ayar kopyasını taşıyan kayıt da açılır
+        let minimal_json = r#"{"id":"test1234","name":"Basit","snapshot":{"guild_name":"B","roles":[],"channels":[]},"settings":{"automations":{}}}"#;
         let minimal_parsed: ServerTemplate = serde_json::from_str(minimal_json)?;
         assert_eq!(minimal_parsed.category, "genel");
-        assert_eq!(minimal_parsed.settings, None);
         Ok(())
     }
 
@@ -838,6 +884,72 @@ mod tests {
         // forget_author bu kalıpla arar.
         assert!(json.contains("\"author\":9"));
         assert_eq!(serde_json::from_str::<Snapshot>(&json)?.message_count(), 1);
+        Ok(())
+    }
+
+    /// `cargo test live_backup_skips_passing -- --ignored` (önizleme veritabanında).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı gerekir"]
+    async fn live_backup_skips_passing_channels() -> anyhow::Result<()> {
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 1 }).await?;
+        // Deneme satırları işlemle birlikte geri alınmaz: önce ve sonra yalnız kendi kanal numaraları silinir.
+        let clean = || async {
+            sqlx::query("DELETE FROM temp_voice_channels WHERE channel_id = 9101").execute(&db).await?;
+            sqlx::query("DELETE FROM stat_channels WHERE channel_id = 9102").execute(&db).await
+        };
+        clean().await?;
+        sqlx::query("INSERT INTO temp_voice_channels (channel_id, guild_id, owner_id) VALUES (9101, 1, 5)").execute(&db).await?;
+        sqlx::query("INSERT INTO stat_channels (channel_id, guild_id, kind, template) VALUES (9102, 1, 'members', 'x')").execute(&db).await?;
+        let skip = passing_channels(&db, GuildId::new(1)).await;
+        clean().await?;
+        let skip = skip?;
+        assert!(skip.contains(&9101) && skip.contains(&9102), "{skip:?}");
+        Ok(())
+    }
+
+    /// Silinen rol ve onun görebildiği özel kanal birlikte kurulunca izin yeni role verilir.
+    #[tokio::test]
+    async fn restored_channels_know_the_restored_roles() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let http = serenity::HttpBuilder::new("MQ.sahte.deneme").proxy(format!("http://{}", listener.local_addr()?)).ratelimiter_disabled(true).build();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (mut request, mut chunk) = (String::new(), [0u8; 4096]);
+                // Gövdenin sonuna kadar okunur (`Content-Length`).
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    request.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    let length = request.to_lowercase().split("content-length: ").nth(1).and_then(|t| t.lines().next()?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if n == 0 || request.split_once("\r\n\r\n").is_some_and(|(_, body)| body.len() >= length) {
+                        break;
+                    }
+                }
+                let path = request.lines().next().unwrap_or_default().to_owned();
+                let body = match (path.starts_with("POST"), path.contains("/roles")) {
+                    (true, true) => r#"{"id":"77","name":"VIP","color":0,"colors":{"primary_color":0,"secondary_color":null,"tertiary_color":null},"hoist":false,"managed":false,"mentionable":false,"permissions":"0","position":1,"flags":0}"#,
+                    (true, false) => r#"{"id":"88","type":0,"guild_id":"1","name":"ozel","position":1,"permission_overwrites":[]}"#,
+                    _ => "[]",
+                };
+                if path.starts_with("POST") {
+                    log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(request);
+                }
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut private = channel("ozel", "text");
+        private.overwrites = vec![OverwriteSnap { role_name: "VIP".to_owned(), allow: Permissions::VIEW_CHANNEL.bits(), deny: 0 }];
+        let backup = Snapshot { roles: vec![role("VIP")], channels: vec![private], ..Snapshot::default() };
+
+        let done = restore(&http, GuildId::new(1), &backup, Permissions::all()).await;
+        assert_eq!(done, Some(Restored { roles: 1, channels: 1, failed: 0 }));
+        let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        assert!(seen.last().is_some_and(|request| request.contains("\"77\"")), "{seen:?}");
+
+        let down = crate::net::tests::fake_discord(None).await?;
+        assert_eq!(restore(&down, GuildId::new(1), &backup, Permissions::all()).await, None, "sunucu okunamadıysa hiçbir şey açılmaz");
         Ok(())
     }
 

@@ -7,10 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use poise::serenity_prelude::{GuildId, UserId};
 use sqlx::PgPool;
 
+use crate::cache::GuildCache;
 use crate::db::snowflake;
 
 pub const PREFIX: char = '!';
@@ -20,21 +20,19 @@ pub const MAX_TAGS: usize = 200;
 #[derive(Default)]
 pub struct Tags {
     /// ad → içerik (alfabetik).
-    cache: DashMap<GuildId, Arc<BTreeMap<String, String>>>,
+    cache: GuildCache<Arc<BTreeMap<String, String>>>,
 }
 
 impl Tags {
     pub async fn all(&self, db: &PgPool, guild_id: GuildId) -> anyhow::Result<Arc<BTreeMap<String, String>>> {
-        if let Some(tags) = self.cache.get(&guild_id) {
-            return Ok(Arc::clone(tags.value()));
-        }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT name, content FROM tags WHERE guild_id = $1")
-            .bind(snowflake(guild_id.get())?)
-            .fetch_all(db)
-            .await?;
-        let tags = Arc::new(rows.into_iter().collect::<BTreeMap<_, _>>());
-        self.cache.insert(guild_id, Arc::clone(&tags));
-        Ok(tags)
+        let load = async {
+            let rows: Vec<(String, String)> = sqlx::query_as("SELECT name, content FROM tags WHERE guild_id = $1")
+                .bind(snowflake(guild_id.get())?)
+                .fetch_all(db)
+                .await?;
+            Ok(Arc::new(rows.into_iter().collect::<BTreeMap<_, _>>()))
+        };
+        self.cache.get_or_load(guild_id, load).await
     }
 
     /// Ekler veya günceller; yeni eklendiyse `true`.
@@ -50,7 +48,7 @@ impl Tags {
         .bind(snowflake(author.get())?)
         .fetch_one(db)
         .await?;
-        self.cache.remove(&guild_id);
+        self.cache.forget(guild_id);
         Ok(inserted)
     }
 
@@ -60,7 +58,7 @@ impl Tags {
             .bind(name)
             .execute(db)
             .await?;
-        self.cache.remove(&guild_id);
+        self.cache.forget(guild_id);
         Ok(result.rows_affected() > 0)
     }
 

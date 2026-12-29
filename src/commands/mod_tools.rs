@@ -2,8 +2,7 @@
 //! `/mod uyarı-cezası`.
 
 use poise::serenity_prelude::{
-    self as serenity, CreateEmbed, CreateEmbedFooter, EditChannel, GetMessages, Mentionable, MessageId,
-    PermissionOverwrite, PermissionOverwriteType, Permissions, User,
+    self as serenity, CreateEmbed, CreateEmbedFooter, EditChannel, GetMessages, Mentionable, MessageId, Permissions, User,
 };
 use poise::CreateReply;
 
@@ -109,8 +108,6 @@ pub async fn yavasmod(
     Ok(())
 }
 
-use crate::lockdown::send_permissions;
-
 /// Kanalı kilitler: @everyone mesaj gönderemez (diğer izinler korunur).
 #[poise::command(
     slash_command,
@@ -151,43 +148,17 @@ pub async fn kilidi_ac(
 async fn set_lock(ctx: Context<'_>, kanal: Option<serenity::GuildChannel>, lock: bool, reason: Option<String>) -> Result<(), Error> {
     let guild_id = guild_id(ctx)?;
     let channel = kanal.map_or_else(|| ctx.channel_id(), |c| c.id);
-    let everyone = guild_id.everyone_role();
-    let bot_id = ctx.serenity_context().cache.current_user().id;
-
-    // Mevcut @everyone izinlerini koru, sadece gönderme izinlerini değiştir.
-    let (allow, deny) = ctx
-        .guild()
-        .and_then(|g| {
-            g.channels.get(&channel).and_then(|c| {
-                c.permission_overwrites
-                    .iter()
-                    .find(|o| o.kind == PermissionOverwriteType::Role(everyone))
-                    .map(|o| (o.allow, o.deny))
-            })
-        })
-        .unwrap_or((Permissions::empty(), Permissions::empty()));
-
-    let (allow, deny) = if lock {
-        (allow - send_permissions(), deny | send_permissions())
+    let redis = &ctx.data().redis;
+    let changed = if lock {
+        crate::lockdown::lock_one(ctx.serenity_context(), redis, guild_id, channel).await
     } else {
-        (allow, deny - send_permissions())
+        crate::lockdown::unlock_one(ctx.serenity_context(), redis, guild_id, channel).await.map(|()| true)
     };
-    let overwrite = PermissionOverwrite {
-        allow,
-        deny,
-        kind: PermissionOverwriteType::Role(everyone),
-    };
-    if let Err(e) = channel.create_permission(ctx, overwrite).await {
-        return reply_private(ctx, format!("❌ {}", discord_error(&e))).await;
-    }
-    if lock {
-        // Bot kilitli kanalda da yazabilsin (kilit duyurusu, moderasyon).
-        let bot_overwrite = PermissionOverwrite {
-            allow: Permissions::SEND_MESSAGES | Permissions::VIEW_CHANNEL,
-            deny: Permissions::empty(),
-            kind: PermissionOverwriteType::Member(bot_id),
-        };
-        let _ = channel.create_permission(ctx, bot_overwrite).await;
+    match changed.map_err(anyhow::Error::downcast::<serenity::Error>) {
+        Ok(true) => {}
+        Ok(false) => return reply_private(ctx, format!("ℹ️ {} zaten yazmaya kapalı.", channel.mention())).await,
+        Err(Ok(e)) => return reply_private(ctx, format!("❌ {}", discord_error(&e))).await,
+        Err(Err(e)) => return reply_private(ctx, format!("❌ Kilit değiştirilemedi: {e}")).await,
     }
 
     let text = if lock {

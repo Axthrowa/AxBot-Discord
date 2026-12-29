@@ -1,7 +1,7 @@
 //! Gizlilik: herkese açık gizlilik metni (`/gizlilik`), üyenin kendi verisini silmesi, sunucu verisinin
 //! silinmesi (sahip komutu ya da bot sunucudan çıkarıldıktan `PURGE_AFTER_DAYS` gün sonra otomatik).
 //!
-//! Silinmeyenler (bilerek): moderasyon kayıtları, notlar, karantina, biletler, itirazlar, başvurular,
+//! Silinmeyenler (bilerek): moderasyon kayıtları, yetkili gelen kutusu, notlar, karantina, biletler, itirazlar, başvurular,
 //! öneriler — sunucunun güvenliği için tutulur; sunucu verisi silinince onlar da gider.
 
 use std::time::Duration;
@@ -59,6 +59,9 @@ const USER_SQL: &[&str] = &[
     "DELETE FROM verify_marks WHERE user_id = $1",
     // Şablon sunucunun yapısıdır, sunucuya kalır; yalnızca oluşturanın kimliği silinir.
     "UPDATE server_templates SET creator_id = NULL WHERE creator_id = $1",
+    "UPDATE settings_history SET user_id = NULL WHERE user_id = $1",
+    // Bekletilen otomasyon üyenin mesajını, hatırlatıcılar kendi yazdığı metni taşır.
+    "DELETE FROM scheduled_tasks WHERE payload->>'kind' IN ('automation', 'reminder', 'direct_message') AND (payload->>'user_id')::BIGINT = $1",
 ];
 
 /// Sunucunun bütün verisi. `$1` = sunucu kimliği. Sıra önemli: önce bağlı (alt) tablolar.
@@ -109,6 +112,8 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM mod_notes WHERE guild_id = $1",
     "DELETE FROM news_prefs WHERE guild_id = $1",
     "DELETE FROM plugin_settings WHERE guild_id = $1",
+    "DELETE FROM settings_history WHERE guild_id = $1",
+    "DELETE FROM inbox_items WHERE guild_id = $1",
     "DELETE FROM quarantines WHERE guild_id = $1",
     "DELETE FROM rank_cards WHERE guild_id = $1",
     "DELETE FROM starboard_extra_posts WHERE guild_id = $1",
@@ -131,6 +136,7 @@ const GUILD_SQL: &[&str] = &[
     "DELETE FROM giveaways WHERE guild_id = $1",
     "DELETE FROM suggestions WHERE guild_id = $1",
     "DELETE FROM guild_settings WHERE guild_id = $1",
+    "DELETE FROM scheduled_tasks WHERE payload->>'kind' = 'automation' AND (payload->>'guild_id')::BIGINT = $1",
 ];
 
 /// Üyenin verisini siler; silinen satır sayısını döner. `guilds`: Redis'teki sunucu başına kayıtlar için.
@@ -158,6 +164,7 @@ pub async fn delete_user(db: &PgPool, redis: &ConnectionManager, guilds: &[Guild
         pipe.cmd("ZREM").arg(format!("katilim:{guild}")).arg(u).ignore();
         pipe.cmd("ZREM").arg(format!("klip:{guild}")).arg(format!("u:{u}")).ignore();
         crate::community::forget_afk(*guild, user);
+        pipe.cmd("DEL").arg(crate::economy::items::forget_potion(*guild, user)).ignore();
     }
     let mut conn = redis.clone();
     pipe.query_async::<()>(&mut conn).await?;
@@ -176,6 +183,7 @@ pub async fn delete_guild(db: &PgPool, redis: &ConnectionManager, settings: &cra
     crate::recording::forget_guild(guild).await;
     tx.commit().await?;
     settings.forget_guild(guild);
+    crate::cache::guild_purged();
 
     // Sunucu kimliği 17-20 haneli; başka bir kimliğin parçası olarak geçme ihtimali yok sayılır.
     let mut conn = redis.clone();
@@ -235,6 +243,9 @@ pub fn spawn_purge(ctx: serenity::Context, db: PgPool, redis: ConnectionManager,
                         warn!(guild = %guild, error = ?e, "Çıkarılan sunucunun verisi silinemedi");
                     }
                 }
+                if let Err(e) = crate::panel::inbox::purge(&db).await {
+                    warn!(error = ?e, "Gelen kutusunun eski kayıtları silinemedi");
+                }
                 if let Err(e) = crate::analytics::purge_old_stats(&db).await {
                     warn!(error = ?e, "Eski analitik verileri temizlenemedi");
                 }
@@ -257,9 +268,10 @@ pub const POLICY_TR: &str = "\
 
 ## Mesaj içerikleri
 Mesajlar kalıcı olarak saklanmaz. İstisnalar:
-- Sunucuda kayıt kanalı ve \"mesaj silindi\" kaydı açıksa, silinen mesajı kayda yazabilmek için mesajların bir kopyası **en fazla 6 saat** bellekte (Redis) tutulur.
+- Sunucuda kayıt kanalı ve \"mesaj silindi\" kaydı ya da \"mesaj silindiğinde\" otomasyonu açıksa, silinen mesajı kayda yazabilmek ve otomasyonu çalıştırabilmek için mesajların bir kopyası **en fazla 6 saat** bellekte (Redis) tutulur.
 - Yapay zekâ sohbetinde kanalın son mesajları, sohbetin devamı için **1 saat** tutulur.
 - Otomatik moderasyon, spam ve tekrar tespiti için kısa süreli sayaçlar tutar (dakikalar).
+- \"Yetkiliye bildir\" ile bildirilen ve otomatik moderasyona takılan mesajların bir kopyası, yetkililer kaydı kapatana kadar paneldeki gelen kutusunda durur (bildirimler en fazla **90 gün**, otomatik moderasyon kayıtları **7 gün**).
 - Sunucu yöneticisi yedek alırken mesaj yedeğini seçerse, her metin kanalının **son 20 mesajı** (yazan, ad, avatar, içerik, ek bağlantıları) yedekte durur; yedek silinene kadar tutulur. `/bilgi verilerimi-sil` senin mesajlarını bütün yedeklerden de çıkarır.
 
 ## Web doğrulama
@@ -267,7 +279,7 @@ Sunucu web doğrulamayı açtıysa, doğrulama sayfası tarayıcına rastgele bi
 
 ## Üçüncü taraflar
 - Yapay zekâya yazdığın mesajlar cevap üretilmesi için yapay zekâ sağlayıcısına (NVIDIA NIM, yedek olarak Google Gemini) gönderilir.
-- Müzik, arama ve bildirim özellikleri YouTube, Spotify, Twitch, Kick, Reddit gibi servislerden herkese açık veri okur; bu servislere senin kişisel verin gönderilmez.
+- Müzik, arama ve bildirim özellikleri YouTube, Spotify, Twitch, Kick, Bluesky gibi servislerden herkese açık veri okur; bu servislere senin kişisel verin gönderilmez.
 - `/fm bağla` ile ListenBrainz hesabını bağlarsan, AxBot'ta dinlediğin şarkıların sanatçı ve adı ListenBrainz'e gönderilir; verdiğin token yalnızca bunun için saklanır. `/fm kopar` ile durdurursun.
 - Veriler satılmaz, reklam için kullanılmaz.
 
@@ -291,17 +303,18 @@ pub const POLICY_EN: &str = "\
 
 ## Message content
 Messages are not stored permanently. Exceptions:
-- If a server has a log channel with \"message deleted\" logging on, a copy of messages is kept in memory (Redis) for **at most 6 hours** so deleted messages can be logged.
+- If a server has a log channel with \"message deleted\" logging on or a \"message deleted\" automation, a copy of messages is kept in memory (Redis) for **at most 6 hours** so deleted messages can be logged and the automation can run.
 - If a server admin includes messages when taking a backup, the **last 20 messages** of each text channel (author, name, avatar, content, attachment links) stay in the backup until it is deleted. `/info delete-my-data` also removes your messages from every backup.
 - In AI chat, the channel's recent messages are kept for **1 hour** to continue the conversation.
 - Auto-moderation keeps short-lived counters (minutes) for spam and repetition checks.
+- A copy of messages reported to staff or caught by auto-moderation stays in the dashboard inbox until staff close the entry (reports for at most **90 days**, auto-moderation entries **7 days**).
 
 ## Web verification
 If a server turns on web verification, the verification page sets a random ID cookie in your browser. A **salted, server-specific hash** of that cookie and of your IP address (not the raw values) is kept for **30 days**; if the same browser or IP verifies another account, the server's staff get a \"possible alt account\" alert.
 
 ## Third parties
 - Messages you send to the AI are sent to the AI provider (NVIDIA NIM, Google Gemini as a fallback) to generate a reply.
-- Music, search and notification features read public data from services such as YouTube, Spotify, Twitch, Kick and Reddit; your personal data is not sent to them.
+- Music, search and notification features read public data from services such as YouTube, Spotify, Twitch, Kick and Bluesky; your personal data is not sent to them.
 - If you link ListenBrainz with `/fm bağla`, the artist and title of songs you listen to on AxBot are sent to ListenBrainz; your token is stored only for this. `/fm kopar` stops it.
 - Data is never sold or used for advertising.
 

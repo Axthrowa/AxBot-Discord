@@ -204,7 +204,7 @@ fn parse_menu(input: &Input<'_>) -> Result<Option<Menu>, &'static str> {
         pairs.push(Pair { emoji, role: role.get(), label });
     }
     if pairs.is_empty() {
-        return Err("bos");
+        return Err(input.at("pair_role_0", "bos"));
     }
     Ok(Some(Menu {
         message_id: 0,
@@ -224,21 +224,26 @@ pub async fn role_menu_save(state: &WebState, guild_id: GuildId, input: &Input<'
     let removed = ids_to_delete(input, "menu_del")?;
     let new_menu = parse_menu(input)?;
     let current = state.settings.get::<ReactionRoleSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-
-    let (gone, kept): (Vec<Menu>, Vec<Menu>) = settings.menus.into_iter().partition(|m| removed.contains(&m.message_id));
-    settings.menus = kept;
-    if new_menu.is_some() && settings.menus.len() >= reaction_roles::MAX_MENUS {
+    let left = current.menus.iter().filter(|m| !removed.contains(&m.message_id)).count();
+    if new_menu.is_some() && left >= reaction_roles::MAX_MENUS {
         return Err("limit");
     }
+    let mut published = None;
     if let Some(mut menu) = new_menu {
         reaction_roles::publish(&state.http, &mut menu).await.map_err(|e| {
             warn!(guild = %guild_id, error = ?e, "Panel: rol menüsü gönderilemedi");
             "gonder"
         })?;
-        settings.menus.push(menu);
+        published = Some(menu);
     }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
+    // Gönderim sürerken liste değişmiş olabilir: güncel hâli değiştirilir.
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut ReactionRoleSettings| {
+        let (gone, kept): (Vec<Menu>, Vec<Menu>) = std::mem::take(&mut s.menus).into_iter().partition(|m| removed.contains(&m.message_id));
+        s.menus = kept;
+        s.menus.extend(published);
+        gone
+    });
+    let gone = saved.await.map_err(&failed)?;
     for menu in gone {
         delete_message(state, menu.channel_id, menu.message_id).await;
     }
@@ -329,7 +334,7 @@ fn parse_command(input: &Input<'_>) -> Result<Option<Command>, &'static str> {
     if raw_name.is_empty() {
         // Cevap ya da regex yazılıp ad unutulduysa sessizce kaydetmemek yerine uyarılır.
         let filled = !input.raw("cmd_response").is_empty() || !input.raw("cmd_pattern").is_empty();
-        return if filled { Err("ad_bos") } else { Ok(None) };
+        return if filled { Err(input.at("cmd_name", "ad_bos")) } else { Ok(None) };
     }
     let name = crate::tags::normalize_name(raw_name.trim_start_matches(crate::tags::PREFIX)).map_err(|_| "ad")?;
     let response = short(input, "cmd_response", customcmd::MAX_RESPONSE)?.ok_or("bos")?;
@@ -355,18 +360,19 @@ pub async fn command_save(state: &WebState, guild_id: GuildId, input: &Input<'_>
     let failed = failed(guild_id, "özel komut");
     let removed = input.all("cmd_del");
     let new_command = parse_command(input)?;
-    let current = state.settings.get::<CustomCommandSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    settings.commands.retain(|c| !removed.contains(&c.name.as_str()));
-    if let Some(command) = new_command {
-        settings.commands.retain(|c| c.name != command.name);
-        if settings.commands.len() >= customcmd::MAX_COMMANDS {
-            return Err("limit");
+    let saved = state.settings.try_update(&state.db, guild_id, |settings: &mut CustomCommandSettings| {
+        settings.commands.retain(|c| !removed.contains(&c.name.as_str()));
+        if let Some(command) = new_command {
+            settings.commands.retain(|c| c.name != command.name);
+            if settings.commands.len() >= customcmd::MAX_COMMANDS {
+                return Err("limit");
+            }
+            settings.commands.push(command);
+            settings.commands.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        settings.commands.push(command);
-        settings.commands.sort_by(|a, b| a.name.cmp(&b.name));
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+        Ok(())
+    });
+    saved.await.map_err(&failed)?
 }
 
 // ---------------------------------------------------------------- Tekrarlı mesajlar
@@ -442,7 +448,7 @@ fn parse_timer(input: &Input<'_>, id: u32, now: i64) -> Result<Option<Timer>, &'
         _ => return Err("hata"),
     };
     if !(recurring::MIN_INTERVAL_MINS..=recurring::MAX_INTERVAL_MINS).contains(&interval_mins) {
-        return Err("sayi");
+        return Err(input.at("timer_every", "sayi"));
     }
     let times: Vec<String> = input.raw("timer_times").split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
     if times.len() > recurring::MAX_TIMES || times.iter().any(|t| recurring::parse_time(t).is_none()) {
@@ -457,7 +463,7 @@ fn parse_timer(input: &Input<'_>, id: u32, now: i64) -> Result<Option<Timer>, &'
         }
         let day = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "tarih")?;
         let at = if end { day.and_hms_opt(23, 59, 59) } else { day.and_hms_opt(0, 0, 0) }.ok_or("tarih")?;
-        Ok(Some(at.and_utc().timestamp() - 3 * 3600))
+        Ok(Some(at.and_utc().timestamp() - crate::tz::TURKEY_OFFSET_SECS))
     };
     let (start_unix, end_unix) = (date("timer_start", false)?, date("timer_end", true)?);
     if start_unix.zip(end_unix).is_some_and(|(s, e)| e < s) {
@@ -483,31 +489,32 @@ pub async fn timer_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     let failed = failed(guild_id, "tekrarlı mesaj");
     let removed: Vec<u32> = input.all("timer_del").into_iter().map(|raw| raw.parse().map_err(|_| "hata")).collect::<Result<_, _>>()?;
     let current = state.settings.get::<TimerSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    let new_timer = parse_timer(input, settings.next_id(), serenity::Timestamp::now().unix_timestamp())?;
-    settings.timers.retain(|t| !removed.contains(&t.id));
+    let new_timer = parse_timer(input, 0, serenity::Timestamp::now().unix_timestamp())?;
     // "Şimdi dene": seçilen zamanlayıcıların mesajı hemen gönderilir (sırası değişmez).
     let tests: Vec<u32> = input.all("timer_test").into_iter().filter_map(|raw| raw.parse().ok()).collect();
-    for timer in settings.timers.iter().filter(|t| tests.contains(&t.id) && !t.message.trim().is_empty()) {
+    for timer in current.timers.iter().filter(|t| tests.contains(&t.id) && !removed.contains(&t.id) && !t.message.trim().is_empty()) {
         if recurring::send(&state.http, guild_id, timer.id, timer.channel, timer.message.clone()).await.is_err() {
             return Err("deneme");
         }
     }
-    if let Some(timer) = new_timer {
-        if settings.timers.len() >= recurring::MAX_TIMERS {
-            return Err("limit");
+    // Zamanlayıcı bu sırada çalışmış olabilir: sıradaki gönderim zamanları eskisiyle ezilmesin.
+    let saved = state.settings.try_update(&state.db, guild_id, |s: &mut TimerSettings| {
+        let id = s.next_id();
+        s.timers.retain(|t| !removed.contains(&t.id));
+        if let Some(timer) = new_timer {
+            if s.timers.len() >= recurring::MAX_TIMERS {
+                return Err("limit");
+            }
+            s.timers.push(Timer { id, ..timer });
         }
-        settings.timers.push(timer);
+        Ok(s.timers.is_empty())
+    });
+    if saved.await.map_err(&failed)?? {
+        recurring::mark_inactive(guild_id);
+    } else {
+        recurring::mark_active(guild_id);
     }
-    let res = state.settings.set(&state.db, guild_id, settings.clone()).await.map_err(&failed);
-    if res.is_ok() {
-        if settings.timers.is_empty() {
-            recurring::mark_inactive(guild_id);
-        } else {
-            recurring::mark_active(guild_id);
-        }
-    }
-    res
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Gömülü mesajlar
@@ -649,18 +656,15 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
     };
     let channel = input.channel("embed_channel")?;
     let current = state.settings.get::<EmbedSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-
-    let (gone, kept): (Vec<SavedEmbed>, Vec<SavedEmbed>) = settings.embeds.into_iter().partition(|e| removed.contains(&e.message_id));
-    settings.embeds = kept;
+    let kept = || current.embeds.iter().filter(|e| !removed.contains(&e.message_id));
     let send_failed = |e: serenity::Error| {
         warn!(guild = %guild_id, error = %e, "Panel: gömülü mesaj gönderilemedi");
         "gonder"
     };
-    match (edit_id, content) {
+    let sent = match (edit_id, content) {
         (Some(id), Some(mut content)) => {
             // Yalnızca bu sunucunun kayıtlı mesajları düzenlenebilir.
-            let Some(saved) = settings.embeds.iter_mut().find(|e| e.message_id == id) else {
+            let Some(saved) = kept().find(|e| e.message_id == id) else {
                 return Err("hata");
             };
             content.message_id = saved.message_id;
@@ -669,24 +673,36 @@ pub async fn embed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) 
                 .edit_message(&state.http, MessageId::new(saved.message_id.max(1)), EditMessage::new().embed(content.build()))
                 .await
                 .map_err(send_failed)?;
-            *saved = content;
+            Some(content)
         }
-        (Some(_), None) => return Err("bos"),
+        (Some(_), None) => return Err(input.at("embed_title", "bos")),
         (None, Some(mut content)) => {
             let Some(channel) = channel else {
                 return Err("kanal");
             };
-            if settings.embeds.len() >= embeds::MAX_EMBEDS {
+            if kept().count() >= embeds::MAX_EMBEDS {
                 return Err("limit");
             }
             let sent = channel.send_message(&state.http, CreateMessage::new().embed(content.build())).await.map_err(send_failed)?;
             content.message_id = sent.id.get();
             content.channel_id = channel.get();
-            settings.embeds.push(content);
+            Some(content)
         }
-        (None, None) => {}
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)?;
+        (None, None) => None,
+    };
+    // Gönderim sürerken liste değişmiş olabilir: güncel hâli değiştirilir.
+    let saved = state.settings.update(&state.db, guild_id, |s: &mut EmbedSettings| {
+        let (gone, kept): (Vec<SavedEmbed>, Vec<SavedEmbed>) = std::mem::take(&mut s.embeds).into_iter().partition(|e| removed.contains(&e.message_id));
+        s.embeds = kept;
+        if let Some(sent) = sent {
+            match s.embeds.iter_mut().find(|e| e.message_id == sent.message_id) {
+                Some(old) => *old = sent,
+                None => s.embeds.push(sent),
+            }
+        }
+        gone
+    });
+    let gone = saved.await.map_err(&failed)?;
     for embed in gone {
         delete_message(state, embed.channel_id, embed.message_id).await;
     }
@@ -746,9 +762,8 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     let (channel, role) = (input.channel("channel")?, input.role("role")?);
     let anniversary_channel = input.channel("anniversary_channel")?;
     if input.checked("anniversary") && anniversary_channel.is_none() {
-        return Err("bos");
+        return Err(input.at("anniversary_channel", "bos"));
     }
-    let previous = state.settings.get::<BirthdaySettings>(&state.db, guild_id).await.map_err(&failed)?;
     let settings = BirthdaySettings {
         hour: u8::try_from(input.number("hour", 0, 23)?).map_err(|_| "sayi")?,
         message: short(input, "message", 1500)?,
@@ -758,10 +773,12 @@ pub async fn birthday_save(state: &WebState, guild_id: GuildId, input: &Input<'_
         anniversary: input.checked("anniversary"),
         anniversary_channel: anniversary_channel.map(ChannelId::get),
         anniversary_message: short(input, "anniversary_message", 1500)?,
-        anniversary_done: previous.anniversary_done.clone(),
+        ..BirthdaySettings::default()
     };
     state.configs.set(&state.db, guild_id, crate::guild_config::Setting::Birthday(channel, role)).await.map_err(&failed)?;
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+    // Bugünkü kutlamanın işareti botundur; eskisiyle ezilirse kutlama ikinci kez gider.
+    let save = |s: &mut BirthdaySettings| *s = BirthdaySettings { anniversary_done: std::mem::take(&mut s.anniversary_done), ..settings };
+    state.settings.update(&state.db, guild_id, save).await.map_err(&failed)
 }
 
 // ---------------------------------------------------------------- Biletler
@@ -1012,8 +1029,8 @@ pub async fn feed_fields(state: &WebState, guild_id: GuildId, options: &Options)
         field("Tür", &kinds, "")
             + &field(
                 "Kaynak",
-                &text_input("feed_source", "", "turkey · ad.bsky.social · https://site.com/feed.xml", 400),
-                "Reddit için subreddit adı, Bluesky için tam kullanıcı adı, Rumble için kanal adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
+                &text_input("feed_source", "", "ad.bsky.social · https://site.com/feed.xml", 400),
+                "Bluesky için tam kullanıcı adı, Rumble için kanal adı, RSS ve podcast için https akış adresi. Boş bırakırsan yeni akış eklenmez.",
             )
             + &field("Duyuru kanalı", &options.channel_select("feed_channel", None), "")
             + &field("Etiketlenecek rol", &Options::select("feed_role", &options.all_roles, "@ ", None, "— Yok —"), "")
@@ -1044,24 +1061,25 @@ pub async fn feed_save(state: &WebState, guild_id: GuildId, input: &Input<'_>) -
         let role = input.id("feed_role", &input.options.all_roles, "rol")?;
         let message = short(input, "feed_message", feeds::MAX_MESSAGE_LEN)?;
         // Biçim hataları ağa çıkmadan yakalanır.
-        feeds::resolve_source(kind, source).map_err(|e| if e == feeds::BRIDGE_MISSING { "kopru" } else { "adres" })?;
-        Some(feeds::prepare(kind, source, channel.get(), role, message, 0).await.map_err(|_| "akis")?)
+        feeds::resolve_source(kind, source).map_err(|e| if e == feeds::BRIDGE_MISSING { "kopru" } else { input.at("feed_source", "adres") })?;
+        Some(feeds::prepare(kind, source, channel.get(), role, message, 0).await.map_err(|_| input.at("feed_source", "akis"))?)
     };
 
-    let current = state.settings.get::<FeedSettings>(&state.db, guild_id).await.map_err(&failed)?;
-    let mut settings = (*current).clone();
-    settings.feeds.retain(|f| !removed.contains(&f.id));
-    if let Some(feed) = new_feed {
-        if settings.feeds.len() >= feeds::MAX_FEEDS {
+    // Bot bu sırada yeni paylaşımları "görüldü" yazmış olabilir: güncel hâli değiştirilir, yoksa aynı paylaşım yine duyurulurdu.
+    let saved = state.settings.try_update(&state.db, guild_id, |s: &mut FeedSettings| {
+        let id = s.next_id();
+        s.feeds.retain(|f| !removed.contains(&f.id));
+        let Some(feed) = new_feed else { return Ok(()) };
+        if s.feeds.len() >= feeds::MAX_FEEDS {
             return Err("limit");
         }
-        if settings.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
+        if s.feeds.iter().any(|f| f.url == feed.url && f.channel == feed.channel) {
             return Err("tekrar");
         }
-        let id = settings.next_id();
-        settings.feeds.push(feeds::Feed { id, ..feed });
-    }
-    state.settings.set(&state.db, guild_id, settings).await.map_err(&failed)
+        s.feeds.push(feeds::Feed { id, ..feed });
+        Ok(())
+    });
+    saved.await.map_err(&failed)?
 }
 
 // ---------------------------------------------------------------- Haberler
@@ -1334,7 +1352,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_menu(&Input { form: &form, options: &options }).map(|m| m.map(|m| (m.mode, m.pairs.len(), m.pairs.first().map(|p| p.label.clone()))))
+            parse_menu(&Input::new(&form, &options)).map(|m| m.map(|m| (m.mode, m.pairs.len(), m.pairs.first().map(|p| p.label.clone()))))
         };
         assert_eq!(parse(&[("title", "x")]), Ok(None));
         let base = [("channel", "10"), ("title", "Roller"), ("mode", "reactions")];
@@ -1357,7 +1375,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_command(&Input { form: &form, options: &options }).map(|c| c.map(|c| (c.name, c.cooldown_secs, c.add_roles)))
+            parse_command(&Input::new(&form, &options)).map(|c| c.map(|c| (c.name, c.cooldown_secs, c.add_roles)))
         };
         assert_eq!(parse(&[]), Ok(None));
         // Ad unutulup cevap ya da regex yazıldıysa uyarılır (eskiden sessizce kaydedilmiyordu).
@@ -1379,7 +1397,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_timer(&Input { form: &form, options: &options }, 7, 1_000).map(|t| t.map(|t| (t.id, t.interval_mins, t.next_unix)))
+            parse_timer(&Input::new(&form, &options), 7, 1_000).map(|t| t.map(|t| (t.id, t.interval_mins, t.next_unix)))
         };
         assert_eq!(parse(&[("timer_message", "x")]), Ok(None));
         let base = [("timer_channel", "10"), ("timer_message", "merhaba")];
@@ -1396,7 +1414,7 @@ f"), Err("limit"));
         let options = options();
         let parse = |pairs: &[(&str, &str)]| {
             let form = form(pairs);
-            parse_embed(&Input { form: &form, options: &options }).map(|e| e.map(|e| (e.title, e.colour, e.image)))
+            parse_embed(&Input::new(&form, &options)).map(|e| e.map(|e| (e.title, e.colour, e.image)))
         };
         assert_eq!(parse(&[("embed_colour", "#ffffff")]), Ok(None));
         assert_eq!(
