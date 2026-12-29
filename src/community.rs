@@ -510,7 +510,7 @@ async fn record_activity(redis: &ConnectionManager, guild_id: GuildId, channel: 
 
 /// Türkiye saatiyle (UTC+3) haftanın günü (0 = Pazartesi) ve saat: "gün:saat".
 pub fn hour_slot(unix: i64) -> String {
-    let local = unix + 3 * 3600;
+    let local = unix + crate::tz::TURKEY_OFFSET_SECS;
     // 1970-01-01 Perşembe'ydi (Pazartesi'den 3 gün sonra).
     let weekday = (local.div_euclid(86_400) + 3).rem_euclid(7);
     let hour = local.rem_euclid(86_400) / 3600;

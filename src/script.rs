@@ -304,7 +304,7 @@ pub async fn run(redis: &ConnectionManager, guild_id: GuildId, template: &str, v
 /// `{saat}` / `{gün}`: Türkiye saatiyle (UTC+3).
 fn clock(name: &str, unix: i64) -> Option<String> {
     use chrono::Datelike as _;
-    let local = chrono::DateTime::from_timestamp(unix + 3 * 3600, 0)?;
+    let local = chrono::DateTime::from_timestamp(unix + crate::tz::TURKEY_OFFSET_SECS, 0)?;
     match name {
         "saat" | "hour" => Some(chrono::Timelike::hour(&local).to_string()),
         "gün" | "gun" | "day" => {

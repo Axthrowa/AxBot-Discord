@@ -228,7 +228,6 @@ pub fn spawn_poller(
     db: PgPool,
     streams: Arc<Streams>,
     settings: crate::settings::PluginSettings,
-    http_client: reqwest::Client,
     event_bus: tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
     interval: Duration,
 ) {
@@ -242,7 +241,7 @@ pub fn spawn_poller(
         loop {
             ticker.tick().await;
             crate::supervise::round("yayın duyuruları", std::time::Duration::from_secs(300), async {
-                if let Err(e) = poll_once(&ctx.http, &ctx.cache, &db, &streams, &settings, &http_client, &event_bus).await {
+                if let Err(e) = poll_once(&ctx.http, &ctx.cache, &db, &streams, &settings, &event_bus).await {
                     warn!(error = ?e, "Yayın kontrolü başarısız");
                 }
             })
@@ -282,7 +281,6 @@ async fn poll_once(
     db: &PgPool,
     streams: &Streams,
     settings: &crate::settings::PluginSettings,
-    http_client: &reqwest::Client,
     event_bus: &tokio::sync::broadcast::Sender<crate::panel::RealtimeEvent>,
 ) -> anyhow::Result<()> {
     let raw: Vec<DbRow> = sqlx::query_as(
@@ -365,7 +363,6 @@ async fn poll_once(
                         cache,
                         db,
                         settings,
-                        http_client,
                         crate::automations::StreamEventContext {
                             guild_id: row.guild_id,
                             platform: platform.as_str(),
@@ -403,7 +400,6 @@ async fn poll_once(
                             cache,
                             db,
                             settings,
-                            http_client,
                             crate::automations::StreamEventContext {
                                 guild_id: row.guild_id,
                                 platform: platform.as_str(),

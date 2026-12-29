@@ -88,13 +88,7 @@ pub enum Trade {
 
 pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, stock: &Stock, count: i64, unix: i64) -> anyhow::Result<Trade> {
     let (guild, member) = (snowflake(guild_id.get())?, snowflake(user.get())?);
-    let owned: Option<i64> = sqlx::query_scalar("SELECT shares FROM stock_holdings WHERE guild_id = $1 AND user_id = $2 AND symbol = $3")
-        .bind(guild)
-        .bind(member)
-        .bind(stock.symbol)
-        .fetch_optional(db)
-        .await?;
-    if owned.unwrap_or(0) + count > MAX_SHARES {
+    if count > MAX_SHARES {
         return Ok(Trade::TooMany);
     }
     let total = price_at(stock, hour_of(unix)) * count;
@@ -114,6 +108,10 @@ pub async fn buy(db: &PgPool, guild_id: GuildId, user: UserId, stock: &Stock, co
     .bind(count)
     .fetch_one(&mut *tx)
     .await?;
+    // Sınıra yazdıktan sonra bakılır: aynı anda iki alım sınırı aşamaz. Aşan alım geri alınır.
+    if shares > MAX_SHARES {
+        return Ok(Trade::TooMany);
+    }
     tx.commit().await?;
     Ok(Trade::Done { total, wallet, shares })
 }
@@ -137,7 +135,7 @@ pub async fn sell(db: &PgPool, guild_id: GuildId, user: UserId, stock: &Stock, c
             .bind(guild)
             .bind(member)
             .bind(stock.symbol)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?;
         return Ok(Trade::NotEnoughShares(owned.unwrap_or(0)));
     };
@@ -174,6 +172,11 @@ mod tests {
         assert!(matches!(sell(&db, guild, user, stock, 3, unix).await?, Trade::NotEnoughShares(2)));
         let Trade::Done { wallet, shares, .. } = sell(&db, guild, user, stock, 2, unix).await? else { anyhow::bail!("satış olmadı") };
         assert_eq!((wallet, shares), (price * 3, 0), "alıp aynı fiyattan satınca para yerine dönmeli");
+        super::super::add(&db, guild, user, price * MAX_SHARES * 2).await?;
+        let (a, b) = tokio::join!(buy(&db, guild, user, stock, MAX_SHARES, unix), buy(&db, guild, user, stock, MAX_SHARES, unix));
+        let done = [a?, b?].iter().filter(|t| matches!(t, Trade::Done { .. })).count();
+        assert_eq!(done, 1, "aynı anda iki alım sınırı aşamaz");
+        assert_eq!(super::super::account(&db, guild, user).await?.wallet, price * (MAX_SHARES + 3), "sınırı aşan alımın parası geri gelir");
         clean().await?;
         Ok(())
     }

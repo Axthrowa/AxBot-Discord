@@ -9,11 +9,9 @@
 pub mod formula;
 pub mod settings;
 
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use dashmap::DashSet;
@@ -64,7 +62,7 @@ pub enum Period {
 
 /// Dönemin Redis anahtarı. Haftalar Pazartesi başlar; hafta ve ay Türkiye saatiyle (UTC+3) hesaplanır.
 pub fn period_key(guild_id: GuildId, period: Period, unix: i64) -> String {
-    let local = unix + 3 * 3600;
+    let local = unix + crate::tz::TURKEY_OFFSET_SECS;
     match period {
         // 1970-01-01 Perşembe'ydi: gün sayısına 3 eklenince haftalar Pazartesi'den başlar.
         Period::Week => format!("xp:hafta:{guild_id}:{}", (local.div_euclid(86_400) + 3).div_euclid(7)),
@@ -542,7 +540,13 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
         for (guild, user) in &parsed {
             pipe.cmd("ZSCORE").arg(xp_key(*guild)).arg(*user);
         }
-        let scores: Vec<Option<f64>> = pipe.query_async(&mut conn).await?;
+        let scores: Vec<Option<f64>> = match pipe.query_async(&mut conn).await {
+            Ok(scores) => scores,
+            Err(e) => {
+                put_back(&mut conn, &members).await?;
+                return Err(e).context("XP Redis'ten okunamadı");
+            }
+        };
 
         let mut guilds = Vec::with_capacity(parsed.len());
         let mut users = Vec::with_capacity(parsed.len());
@@ -566,12 +570,7 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
         .await;
 
         if let Err(e) = result {
-            // Kayıtları geri koy; bir sonraki turda tekrar denenir.
-            let _: i64 = redis::cmd("SADD")
-                .arg(DIRTY_KEY)
-                .arg(&members)
-                .query_async(&mut conn)
-                .await?;
+            put_back(&mut conn, &members).await?;
             return Err(e).context("XP PostgreSQL'e yazılamadı");
         }
 
@@ -582,6 +581,12 @@ pub async fn flush(db: &PgPool, redis: &ConnectionManager) -> anyhow::Result<usi
     }
 
     Ok(written)
+}
+
+/// Yazılamayan üyeleri "yazılacaklar" listesine geri koyar; bir sonraki turda tekrar denenir.
+async fn put_back(conn: &mut ConnectionManager, members: &[String]) -> anyhow::Result<()> {
+    let _: i64 = redis::cmd("SADD").arg(DIRTY_KEY).arg(members).query_async(conn).await.context("XP listesi Redis'e geri konamadı")?;
+    Ok(())
 }
 
 /// Uygulama kapanana kadar periyodik olarak `flush` çalıştırır.
@@ -642,10 +647,9 @@ pub(crate) fn scaled_xp(amount: u64, rate_percent: u16) -> u64 {
     (amount * u64::from(rate_percent) / 100).max(1)
 }
 
-/// Harici bağımlılık olmadan [XP_MIN, XP_MAX] aralığında rastgele değer.
+/// [XP_MIN, XP_MAX] aralığında rastgele değer.
 fn random_xp() -> u64 {
-    let random = RandomState::new().hash_one(Instant::now());
-    XP_MIN + random % (XP_MAX - XP_MIN + 1)
+    XP_MIN + crate::rand_util::below(XP_MAX - XP_MIN + 1)
 }
 
 #[cfg(test)]

@@ -188,7 +188,7 @@ YouTube veri merkezi IP'lerini sık engeller. Bot engeli görünce şarkıyı ke
 | `SEARXNG_URL`, `SEARXNG_SECRET` | | Yapay zekânın web araması (üyelik gerektirmez) |
 | `TAVILY_API_KEY` | | SearXNG yerine Tavily kullanmak için |
 | `STT_URL`, `STT_MODEL`, `STT_API_KEY` | | Sesli komut: OpenAI uyumlu konuşma→yazı servisi (sonunda `/audio/transcriptions` olmadan). Yerel Whisper için `http://127.0.0.1:8000/v1` (Botu Başlat docker-compose'daki `whisper` servisini açar; model ~500 MB ilk sesli komutta iner, o komut birkaç dakika gecikir). Model varsayılanı `Systran/faster-whisper-small`; Groq/OpenAI için adres + anahtar. Boşsa sesli komut kapalı |
-| `DATABASE_MAX_CONNECTIONS` | | Veritabanı bağlantı sınırı (varsayılan 5) |
+| `DATABASE_MAX_CONNECTIONS` | | Veritabanı bağlantı sınırı (varsayılan 10; PostgreSQL 20'ye kadar açar) |
 | `MUSIC_RAM_CACHE_MB` | | Müzik RAM önbelleği (varsayılan 32 MB, en fazla 1024; `0` kapatır) |
 | `TWITCH_CLIENT_ID/SECRET`, `KICK_CLIENT_ID/SECRET` | | Yayın duyuruları |
 | `MUSIC_HELPER_TOKEN` | | İkinci (yardımcı) müzik botunun token'ı (Developer Portal'da ayrı uygulama) |

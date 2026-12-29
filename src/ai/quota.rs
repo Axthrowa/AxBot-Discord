@@ -55,7 +55,7 @@ pub fn limit_for(settings: &AiSettings, roles: &[RoleId]) -> Option<i32> {
 }
 
 pub fn month(unix: i64) -> String {
-    chrono::DateTime::from_timestamp(unix + 3 * 3600, 0).map_or_else(String::new, |d| d.format("%Y%m").to_string())
+    chrono::DateTime::from_timestamp(unix + crate::tz::TURKEY_OFFSET_SECS, 0).map_or_else(String::new, |d| d.format("%Y%m").to_string())
 }
 
 pub enum Quota {

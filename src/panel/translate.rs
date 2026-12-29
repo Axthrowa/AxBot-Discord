@@ -1,5 +1,5 @@
 //! Sayfa gövdesini İngilizceye çevirir. Panel sayfaları Türkçe yazılmıştır; oturum dili İngilizceyse
-//! bitmiş HTML'deki metin düğümleri ve `placeholder` / `title` / `aria-label` değerleri
+//! bitmiş HTML'deki metin düğümleri ve `placeholder` / `title` / `aria-label` / `data-confirm` değerleri
 //! `locales/panel-en.json` sözlüğünden (Türkçe metin → İngilizce) değiştirilir.
 //! `{}` / `{ad}` içeren anahtarlar kalıptır: aradaki değer olduğu gibi taşınır.
 //! `<script>`, `<style>` ve `<textarea>` içine dokunulmaz (kayıtlı metin değişmesin).
@@ -123,7 +123,7 @@ fn translate_text(html: &str) -> Option<String> {
 }
 
 static ATTR: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#"\b(placeholder|title|aria-label)="([^"]*)""#)
+    Regex::new(r#"\b(placeholder|title|aria-label|data-confirm)="([^"]*)""#)
         .inspect_err(|e| tracing::error!(error = %e, "Panel öznitelik kalıbı derlenemedi; öznitelikler çevrilmez"))
         .ok()
 });

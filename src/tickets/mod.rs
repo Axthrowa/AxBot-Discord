@@ -731,7 +731,7 @@ pub async fn finish_close(
         CreateAttachment::bytes(html.clone().into_bytes(), html_filename.clone()),
     ];
     modlog
-        .ticket_closed_with_files(
+        .ticket_closed(
             &ctx.http,
             db,
             guild_id,

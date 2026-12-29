@@ -36,6 +36,12 @@
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") setSide(false); });
 
+  // ---- Geri alınamayan formlar (`data-confirm`) göndermeden önce sorar.
+  document.addEventListener("submit", function (e) {
+    var question = e.target.getAttribute("data-confirm");
+    if (question && !confirm(question)) e.preventDefault();
+  });
+
   // ---- Dil seçimi.
   document.querySelectorAll("[data-lang]").forEach(function (link) {
     link.addEventListener("click", function (e) {

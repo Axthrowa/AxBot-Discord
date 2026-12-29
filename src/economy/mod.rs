@@ -124,7 +124,7 @@ pub fn spawn_interest(ctx: poise::serenity_prelude::Context, db: PgPool, redis: 
         loop {
             ticker.tick().await;
             crate::supervise::round("banka faizi", Duration::from_secs(300), async {
-                let day = (chrono::Utc::now() + chrono::Duration::hours(3)).format("%Y-%m-%d").to_string();
+                let day = crate::tz::turkey_now().format("%Y-%m-%d").to_string();
                 for guild_id in ctx.cache.guilds() {
                     let Ok(current) = load_settings(&settings, &db, guild_id).await else { continue };
                     perks::hourly(&ctx, &db, &redis, guild_id, &current).await;
@@ -594,19 +594,19 @@ pub async fn leaderboard(db: &PgPool, guild_id: GuildId, limit: i64) -> anyhow::
         .collect())
 }
 
-/// Yöneticinin bakiyeyi sıfırlaması.
+/// Yöneticinin bir üyeyi sıfırlaması: cüzdan, banka, envanter, piyango biletleri ve hisseler (kalan hisse satılıp paraya dönerdi).
 pub async fn reset(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<()> {
     let (g, u) = ids(guild_id, user)?;
-    sqlx::query("UPDATE economy_accounts SET wallet = 0, bank = 0 WHERE guild_id = $1 AND user_id = $2")
-        .bind(g)
-        .bind(u)
-        .execute(db)
-        .await?;
-    sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1 AND user_id = $2")
-        .bind(g)
-        .bind(u)
-        .execute(db)
-        .await?;
+    let mut tx = db.begin().await?;
+    for sql in [
+        "UPDATE economy_accounts SET wallet = 0, bank = 0 WHERE guild_id = $1 AND user_id = $2",
+        "DELETE FROM economy_inventory WHERE guild_id = $1 AND user_id = $2",
+        "DELETE FROM economy_lottery WHERE guild_id = $1 AND user_id = $2",
+        "DELETE FROM stock_holdings WHERE guild_id = $1 AND user_id = $2",
+    ] {
+        sqlx::query(sql).bind(g).bind(u).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -820,12 +820,13 @@ pub async fn gift(db: &PgPool, guild_id: GuildId, from: UserId, to: UserId, item
     Ok(true)
 }
 
-/// Sunucunun bütün ekonomisini sıfırlar (cüzdan, banka, envanter). Mağaza kalır.
+/// Sunucunun bütün ekonomisini sıfırlar (cüzdan, banka, envanter, piyango, hisseler). Mağaza kalır.
 pub async fn reset_guild(db: &PgPool, guild_id: GuildId) -> anyhow::Result<u64> {
     let g = snowflake(guild_id.get())?;
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM economy_inventory WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM economy_lottery WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM stock_holdings WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
     let done = sqlx::query("DELETE FROM economy_accounts WHERE guild_id = $1").bind(g).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(done.rows_affected())
@@ -919,6 +920,28 @@ pub async fn inventory(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "gerçek PostgreSQL gerektirir (docker compose up)"]
+    async fn live_reset_leaves_nothing_to_sell() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let (guild, user, other) = (GuildId::new(9401), UserId::new(11), UserId::new(12));
+        let stock = stocks::STOCKS.first().ok_or_else(|| anyhow::anyhow!("hisse yok"))?;
+        for member in [user, other] {
+            add(&db, guild, member, 1_000_000).await?;
+            assert!(matches!(stocks::buy(&db, guild, member, stock, 2, 0).await?, stocks::Trade::Done { .. }));
+            assert!(matches!(progress::buy_tickets(&db, guild, member, 3, 10).await?, progress::Ticket::Ok));
+        }
+        reset(&db, guild, user).await?;
+        assert!(stocks::holdings(&db, guild, user).await?.is_empty());
+        assert_eq!(progress::lottery_state(&db, guild, user, 10).await?, (3, 0, 30), "öbür üyeye dokunulmaz");
+        assert_eq!(account(&db, guild, user).await?.wallet, 0);
+        reset_guild(&db, guild).await?;
+        assert!(stocks::holdings(&db, guild, other).await?.is_empty());
+        assert_eq!(progress::lottery_state(&db, guild, other, 10).await?, (0, 0, 0));
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "gerçek PostgreSQL gerektirir (docker compose up)"]

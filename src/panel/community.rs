@@ -325,7 +325,7 @@ pub async fn settings_save(state: &WebState, guild_id: GuildId, input: &Input<'_
     let import = input.raw("import_json").trim().to_owned();
     // İçe aktarma önce doğrulanır; hatalıysa bu sayfadaki diğer değişiklikler de yazılmaz.
     if !import.is_empty() {
-        super::transfer::import(state, guild_id, &import).await?;
+        super::transfer::import(state, guild_id, &import, input.bot_owner).await?;
         // Dosyadaki yönetici rolleri / yedek ayarı yazıldı; formdakiler onların üzerine yazılmasın.
         return Ok(());
     }

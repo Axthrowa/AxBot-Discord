@@ -459,7 +459,7 @@ impl Music {
         }
         ytdlp_args.extend(server_ytdlp_args());
 
-        cache::clear_orphaned_cache();
+        cache::cleanup_legacy_disk_cache();
         Self(Arc::new(Shared {
             songbird,
             http,
@@ -1883,7 +1883,6 @@ impl Music {
         self.tracks.retain(|_, t| t.guild_id != guild_id);
         self.stopped.notify_one();
         announce_change(guild_id);
-        let _ = cache::prune_cache();
     }
 
     /// Ses kanalı değişikliklerinde: bot yalnız kaldıysa (7/24 kapalıysa) veya kanaldan atıldıysa ayrılır.

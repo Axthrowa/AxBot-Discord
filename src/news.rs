@@ -1314,7 +1314,7 @@ async fn retry_untranslated(news: &NewsContext, guild_id: GuildId, settings: &Ne
 /// Türkiye saatiyle (gün 0 = Pazartesi, saat, tarih, "yıl-hafta").
 fn turkey_now() -> (u8, u8, String, String) {
     use chrono::{Datelike, Timelike};
-    let now = chrono::Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     let week = now.iso_week();
     (
         now.weekday().num_days_from_monday() as u8,

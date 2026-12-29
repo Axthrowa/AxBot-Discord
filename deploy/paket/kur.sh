@@ -108,8 +108,13 @@ cat > "$DIR/yedek-al.sh" <<'EOF'
 set -euo pipefail
 cd /opt/axbot
 f="yedekler/bot-$(date +%F).dump"
-docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$f.tmp" && mv "$f.tmp" "$f"
-find yedekler -name 'bot-*.dump' -mtime +7 -delete
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$f.tmp"
+mv "$f.tmp" "$f"
+# Redis: haftalık / aylık sıralama, görevler, yazılmamış XP. Geri yükleme: scripts/yedek-al.ps1 başındaki adımlar.
+r="${f%.dump}.rdb"
+docker compose exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --rdb /tmp/yedek.rdb >/dev/null && cat /tmp/yedek.rdb; s=$?; rm -f /tmp/yedek.rdb; exit $s' > "$r.tmp"
+mv "$r.tmp" "$r"
+find yedekler -name 'bot-*' -mtime +7 -delete
 EOF
 chmod 700 "$DIR/yedek-al.sh"
 chmod 700 "$DIR/youtube-test.sh" 2>/dev/null || true

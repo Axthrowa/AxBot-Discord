@@ -32,7 +32,7 @@ pub const MAX_CUSTOM_QUESTIONS: usize = 100;
 pub const MAX_QUESTION_LEN: usize = 300;
 /// Soru saati verilmemişse öğlen.
 pub const DEFAULT_QOTD_HOUR: u8 = 12;
-const TZ_OFFSET_SECS: i64 = 3 * 3600;
+const TZ_OFFSET_SECS: i64 = crate::tz::TURKEY_OFFSET_SECS;
 
 pub const QUESTIONS: &[&str] = &[
     "Hayatında en çok etkisini hissettiğin öğretmen kimdi ve neden?",

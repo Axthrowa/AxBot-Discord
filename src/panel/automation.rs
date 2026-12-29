@@ -265,7 +265,7 @@ pub async fn automation_fields(state: &WebState, guild_id: GuildId, options: &Op
             + &field("Webhook Hedef URL", &text_input("a_webhook_url", "https://api.ornek.com/webhook veya http://127.0.0.1:8080/hook", 300), "Tetiklendiğinde HTTP POST isteği gönderilecek hedef uç nokta.")
             + &field("Webhook Gizli Anahtarı / Token", &text_input("a_webhook_secret", "opsiyonel token veya secret", 120), "Authorization: Bearer &lt;secret&gt; ve x-webhook-secret başlıklarına eklenir.")
             + &field("Özel JSON Payload (Opsiyonel)", &textarea("a_webhook_payload", None, ""), "Boş bırakılırsa standart olay özeti JSON olarak gönderilir.")
-            + &checkbox("a_allow_localhost", false, "Yerel hedeflere (127.0.0.1 / localhost) izin ver (SSRF koruması istisnası)")
+            + &checkbox("a_allow_localhost", false, "Yerel hedeflere (127.0.0.1 / localhost) izin ver (yalnız bot sahibi)")
             + "<p class=\"note\">Örnekler: <b>Karşılayıcı</b> — \"Üye sunucuya katıldığında\" + mesaj. <b>Alt başlık</b> — \"Mesaj gönderildiğinde\" + kanal + \
                \"Alt başlık aç\". <b>Rol duyurusu</b> — \"Üyeye rol verildiğinde\" + rol + mesaj. <b>Yayın Bildirimi / Webhook</b> — \"Yayın açıldığında\" + webhook veya mesaj.</p>",
     ));
@@ -372,7 +372,8 @@ fn parse_automation(input: &Input<'_>, id: u32) -> Result<Option<Automation>, &'
         return Ok(None);
     };
     let trigger = Trigger::from_code(input.raw("a_trigger")).ok_or("hata")?;
-    let allow_localhost = input.checked("a_allow_localhost");
+    // Yerel adres botun çalıştığı makinedir: sunucu yöneticisi oradaki servislere istek attıramaz.
+    let allow_localhost = input.bot_owner && input.checked("a_allow_localhost");
     let webhook_url = short(input, "a_webhook_url", 300)?;
     if let Some(ref raw_url) = webhook_url {
         automations::validate_webhook_url(raw_url, allow_localhost).map_err(|_| "webhook_url")?;
@@ -468,7 +469,8 @@ pub async fn dry_run_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let automation = if let Some(draft) = payload.draft {
+    let automation = if let Some(mut draft) = payload.draft {
+        draft.allow_localhost &= state.panel.is_owner(session.user);
         draft
     } else if let Some(id) = payload.automation_id {
         let Ok(settings) = state.settings.get::<AutomationSettings>(&state.db, guild_id).await else {
@@ -697,7 +699,7 @@ fn parse_deadline(raw: &str) -> Result<Option<i64>, &'static str> {
     }
     let date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "sure")?;
     let end = date.and_hms_opt(23, 59, 59).ok_or("sure")?;
-    Ok(Some(end.and_utc().timestamp() - 3 * 3600))
+    Ok(Some(end.and_utc().timestamp() - crate::tz::TURKEY_OFFSET_SECS))
 }
 
 /// Boşsa 0.
@@ -871,6 +873,15 @@ mod tests {
             parse_automation(&Input::new(&form, &options), 4).map(|a| a.map(|a| (a.id, a.trigger, a.message_channel, a.add_roles)))
         };
         assert_eq!(parse(&[("a_trigger", "message")]), Ok(None));
+        // Yerel webhook'u yalnız bot sahibi açabilir.
+        let local = form(&[("a_name", "x"), ("a_trigger", "member_join"), ("a_webhook_url", "http://127.0.0.1:6379/"), ("a_allow_localhost", "1")]);
+        let local_as = |bot_owner| {
+            let mut input = Input::new(&local, &options);
+            input.bot_owner = bot_owner;
+            parse_automation(&input, 4).map(|a| a.map(|a| a.allow_localhost))
+        };
+        assert_eq!(local_as(false), Err("webhook_url"));
+        assert_eq!(local_as(true), Ok(Some(true)));
         assert_eq!(
             parse(&[("a_name", "x"), ("a_trigger", "member_join"), ("a_message", "selam"), ("a_message_channel", "10"), ("a_add_role", "20")]),
             Ok(Some((4, Trigger::MemberJoin, Some(10), vec![20])))

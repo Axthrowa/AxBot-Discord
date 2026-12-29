@@ -1021,8 +1021,6 @@ fn resolved_ok(ips: &[IpAddr], allow_localhost: bool) -> Result<(), &'static str
 }
 
 pub async fn send_webhook(
-    // Kullanılmaz: istek yönlendirme izlemeyen `net::fetch_client` ile gider (çağıranlar paylaşılan istemciyi verir).
-    _client: &reqwest::Client,
     automation: &Automation,
     default_payload: &serde_json::Value,
 ) {
@@ -1089,7 +1087,6 @@ pub async fn run_stream(
     cache: &serenity::all::Cache,
     db: &PgPool,
     settings_cache: &crate::settings::PluginSettings,
-    http_client: &reqwest::Client,
     stream_ctx: StreamEventContext<'_>,
 ) {
     let settings: Arc<AutomationSettings> = match settings_cache.get(db, stream_ctx.guild_id).await {
@@ -1151,7 +1148,7 @@ pub async fn run_stream(
                 "game": stream_ctx.game,
                 "viewers": stream_ctx.viewers,
             });
-            send_webhook(http_client, automation, &default_payload).await;
+            send_webhook(automation, &default_payload).await;
         }
     }
 }
@@ -1199,7 +1196,6 @@ pub struct Tools<'a> {
     pub db: &'a PgPool,
     pub redis: &'a redis::aio::ConnectionManager,
     pub leveling: &'a crate::leveling::Leveling,
-    pub http_client: &'a reqwest::Client,
 }
 
 /// Bekletilen otomasyon (`delay_minutes`): zamanı gelince yeniden kurulacak olay.
@@ -1317,7 +1313,7 @@ pub async fn run_with_target(ctx: &serenity::Context, data: &Data, mut event: Ev
         return;
     }
     fill_member_facts(ctx, &mut event);
-    let tools = Tools { db: &data.db, redis: &data.redis, leveling: &data.leveling, http_client: &data.http_client };
+    let tools = Tools { db: &data.db, redis: &data.redis, leveling: &data.leveling };
     for automation in settings.automations.iter().filter(|a| matches(a, &event.facts)) {
         if !claim_run(event.guild_id, event.user.id) {
             debug!(guild = %event.guild_id, user = %event.user.id, "Otomasyon sınırı aşıldı, atlandı");
@@ -1419,7 +1415,7 @@ async fn execute(
             "content": event.facts.content,
             "role_id": event.facts.role,
         });
-        send_webhook(tools.http_client, automation, &default_payload).await;
+        send_webhook(automation, &default_payload).await;
     }
     let Some(message) = event.message else { return };
     if let Some(emoji) = automation.react.as_deref().and_then(|raw| ReactionType::try_from(raw.trim()).ok()) {
@@ -1496,21 +1492,21 @@ pub async fn on_voice(ctx: &serenity::Context, data: &Data, old: Option<&serenit
 }
 
 /// Zamanlı otomasyonlar: 20 sn'de bir bakılır; aynı dakikada iki kez çalışmasın diye Redis kilidi tutulur.
-pub fn spawn_scheduler(ctx: serenity::Context, db: PgPool, redis: redis::aio::ConnectionManager, settings: crate::settings::PluginSettings, http_client: reqwest::Client) {
+pub fn spawn_scheduler(ctx: serenity::Context, db: PgPool, redis: redis::aio::ConnectionManager, settings: crate::settings::PluginSettings) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            crate::supervise::round("zamanlı otomasyonlar", Duration::from_secs(120), scheduled_round(&ctx, &db, &redis, &settings, &http_client)).await;
+            crate::supervise::round("zamanlı otomasyonlar", Duration::from_secs(120), scheduled_round(&ctx, &db, &redis, &settings)).await;
         }
     });
 }
 
-async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, settings: &crate::settings::PluginSettings, http_client: &reqwest::Client) {
+async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, settings: &crate::settings::PluginSettings) {
     use chrono::{Datelike, Timelike};
     // Türkiye saati (UTC+3, yaz saati yok).
-    let now = chrono::Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     let weekday = u8::try_from(now.weekday().number_from_monday()).unwrap_or(1);
     for guild_id in ctx.cache.guilds() {
         let Ok(rules) = settings.get::<AutomationSettings>(db, guild_id).await else { continue };
@@ -1519,7 +1515,7 @@ async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::ai
             let mut conn = redis.clone();
             let first: Option<String> = redis::cmd("SET").arg(&lock).arg(1).arg("NX").arg("EX").arg(180).query_async(&mut conn).await.unwrap_or(None);
             // Geçici hatada kilit açılır: aynı dakika içindeki sonraki tur yeniden dener.
-            if first.is_some() && !run_scheduled(ctx, redis, http_client, guild_id, automation).await {
+            if first.is_some() && !run_scheduled(ctx, redis, guild_id, automation).await {
                 crate::cache::forget(redis, &lock).await;
             }
         }
@@ -1527,7 +1523,7 @@ async fn scheduled_round(ctx: &serenity::Context, db: &PgPool, redis: &redis::ai
 }
 
 /// Zamanlı kuralda üye yoktur: yalnız kanal mesajı (düğmesiyle) ve webhook yapılır. `false`: geçici hata, yeniden denenmeli.
-async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, http_client: &reqwest::Client, guild_id: GuildId, automation: &Automation) -> bool {
+async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionManager, guild_id: GuildId, automation: &Automation) -> bool {
     let me = User::from(ctx.cache.current_user().clone());
     let guild = ctx.cache.guild(guild_id).map(|g| g.name.clone()).unwrap_or_default();
     let vars = vars(&me, &guild, automation.message_channel, None, "");
@@ -1546,7 +1542,7 @@ async fn run_scheduled(ctx: &serenity::Context, redis: &redis::aio::ConnectionMa
     }
     if automation.webhook_url.is_some() {
         let payload = serde_json::json!({ "event": automation.trigger.label(), "trigger": automation.trigger, "guild_id": guild_id.get() });
-        send_webhook(http_client, automation, &payload).await;
+        send_webhook(automation, &payload).await;
     }
     true
 }
@@ -1965,7 +1961,6 @@ mod tests {
         };
         let url = format!("http://127.0.0.1:{}/test-webhook", addr.port());
 
-        let client = reqwest::Client::new();
         let automation = Automation {
             id: 42,
             name: "Local Webhook".to_owned(),
@@ -1998,7 +1993,7 @@ mod tests {
             "live": true
         });
 
-        send_webhook(&client, &automation, &payload).await;
+        send_webhook(&automation, &payload).await;
         let received_req = server_task.await.unwrap_or_default();
         assert!(received_req.contains("POST /test-webhook"));
         assert!(received_req.to_lowercase().contains("authorization: bearer secret-token-xyz"));
@@ -2012,7 +2007,7 @@ mod tests {
             allow_localhost: true,
             ..Automation::default()
         };
-        send_webhook(&client, &closed_automation, &payload).await;
+        send_webhook(&closed_automation, &payload).await;
     }
 
     #[tokio::test]

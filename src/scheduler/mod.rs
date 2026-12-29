@@ -109,7 +109,6 @@ pub struct Scheduler {
 pub struct Executor {
     pub ctx: poise::serenity_prelude::Context,
     pub settings: crate::settings::PluginSettings,
-    pub http_client: reqwest::Client,
     pub http: Arc<Http>,
     pub modlog: Arc<ModLog>,
     pub bot_id: UserId,
@@ -345,7 +344,7 @@ impl Scheduler {
                 // Okunamayan görev (başka sürümün yazdığı) yalnız kendini etkiler, birlikte alınan öbür görevleri değil.
                 let task = serde_json::from_value::<Task>(payload);
                 let result = match &task {
-                    Ok(task) => execute(&self.db, executor, task).await,
+                    Ok(task) => execute(&self.db, executor, id, task).await,
                     Err(e) => Err(anyhow!("görev okunamadı: {e}")),
                 };
                 let retry = match result {
@@ -409,7 +408,17 @@ fn retry_in(attempts: i32, refused: bool) -> Option<i64> {
     (attempts + 1 < limit).then(|| (RETRY_AFTER_SECS << attempts.clamp(0, 3)).min(MAX_RETRY_SECS))
 }
 
-async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> {
+/// Bahsi geri öder; görev aynı işlemde silinir. Görev yoksa oyun sonuçlanmış ya da iade yapılmıştır: ödenmez.
+async fn refund_bet(db: &PgPool, id: i64, guild: GuildId, user: UserId, amount: i64) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    if sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1 {
+        crate::economy::add(&mut *tx, guild, user, amount).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn execute(db: &PgPool, ex: &Executor, id: i64, task: &Task) -> anyhow::Result<()> {
     match task {
         Task::GiveawayEnd { giveaway_id } => {
             let payout = crate::giveaway::Payout { leveling: &ex.leveling, redis: &ex.redis };
@@ -452,8 +461,7 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
         }
         Task::BumpReminder { channel_id, role_id, .. } => crate::engage::remind_bump(&ex.http, *channel_id, *role_id).await,
         Task::BetRefund { guild_id, user_id, amount } => {
-            crate::economy::add(db, GuildId::new(nonzero(*guild_id)?), UserId::new(nonzero(*user_id)?), *amount).await?;
-            Ok(())
+            refund_bet(db, id, GuildId::new(nonzero(*guild_id)?), UserId::new(nonzero(*user_id)?), *amount).await
         }
         Task::JoinRoles { guild_id, user_id, role_ids } => {
             let guild = GuildId::new(nonzero(*guild_id)?);
@@ -473,7 +481,7 @@ async fn execute(db: &PgPool, ex: &Executor, task: &Task) -> anyhow::Result<()> 
             // Ayrı görevde: yavaş bir webhook öbür görevleri (süreli yasak, çekiliş) bekletmesin.
             let (ex, db, delayed) = (ex.clone(), db.clone(), (**delayed).clone());
             tokio::spawn(async move {
-                let tools = crate::automations::Tools { db: &db, redis: &ex.redis, leveling: &ex.leveling, http_client: &ex.http_client };
+                let tools = crate::automations::Tools { db: &db, redis: &ex.redis, leveling: &ex.leveling };
                 if crate::automations::run_delayed(&ex.ctx, tools, &ex.settings, &delayed).await {
                     let at = Utc::now().timestamp() + RETRY_AFTER_SECS;
                     if let Err(e) = Scheduler::new(db.clone()).schedule(at, &Task::Automation(Box::new(delayed))).await {
@@ -656,8 +664,13 @@ mod tests {
 
         assert!(scheduler.refund_lost_games().await? >= 1);
         assert_eq!(due(lost).await?, Some(true), "yarım kalan oyunun bahsi açılışta ödenir");
-        let Json(payload): Json<serde_json::Value> = sqlx::query_scalar("DELETE FROM scheduled_tasks WHERE id = $1 RETURNING payload").bind(lost).fetch_one(&db).await?;
+        let Json(payload): Json<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM scheduled_tasks WHERE id = $1").bind(lost).fetch_one(&db).await?;
         assert!(matches!(serde_json::from_value(payload)?, Task::BetRefund { guild_id: 1, user_id: 11, amount: 250 }));
+        for _ in 0..2 {
+            refund_bet(&db, lost, guild, player, 250).await?;
+            assert_eq!(wallet().await?, start + 100, "görev iki kez çalışsa da bahis bir kez iade edilir");
+        }
+        assert!(scheduler.settle_bets(&[lost], guild, &[player], 500).await.is_err(), "iade edilmiş bahis kazanç almaz");
         Ok(())
     }
 }

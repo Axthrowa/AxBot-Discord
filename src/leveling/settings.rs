@@ -141,7 +141,7 @@ impl PluginConfig for LevelSettings {
 impl LevelSettings {
     /// Üyenin rollerine göre geçerli XP oranı: genel oran × en yüksek rol çarpanı.
     pub fn effective_rate(&self, roles: &[u64]) -> u16 {
-        let now = chrono::Utc::now() + chrono::Duration::hours(3);
+        let now = crate::tz::turkey_now();
         self.rate_at(roles, chrono::Datelike::weekday(&now).number_from_monday() >= 6)
     }
 

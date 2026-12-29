@@ -410,11 +410,10 @@ async fn run() -> anyhow::Result<()> {
                     let db = db.clone();
                     let streams = Arc::clone(&streams);
                     let settings = plugin_settings.clone();
-                    let http_client = http_client.clone();
                     let event_bus = event_bus.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(5)).await;
-                        streams::spawn_poller(ctx, db, streams, settings, http_client, event_bus, stream_poll);
+                        streams::spawn_poller(ctx, db, streams, settings, event_bus, stream_poll);
                     }
                 });
                 tokio::spawn({
@@ -448,10 +447,9 @@ async fn run() -> anyhow::Result<()> {
                     let db = db.clone();
                     let redis = redis.clone();
                     let settings = plugin_settings.clone();
-                    let http_client = http_client.clone();
                     async move {
                         tokio::time::sleep(Duration::from_secs(22)).await;
-                        automations::spawn_scheduler(ctx, db, redis, settings, http_client);
+                        automations::spawn_scheduler(ctx, db, redis, settings);
                     }
                 });
                 tokio::spawn({
@@ -621,7 +619,6 @@ async fn run() -> anyhow::Result<()> {
                 scheduler.spawn(Executor {
                     ctx: ctx.clone(),
                     settings: plugin_settings.clone(),
-                    http_client: http_client.clone(),
                     http: Arc::clone(&ctx.http),
                     modlog: Arc::clone(&modlog),
                     bot_id: ready.user.id,

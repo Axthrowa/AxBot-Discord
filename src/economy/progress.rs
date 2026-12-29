@@ -20,14 +20,16 @@ use crate::rand_util;
 
 pub const MAX_TICKETS: i32 = 1000;
 
-/// (toplam bilet, üyenin bileti)
-pub async fn lottery_state(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Result<(i64, i64)> {
+/// (toplam bilet, üyenin bileti, ikramiye). `price` yalnız ödenen tutarı yazılmamış eski biletler içindir.
+pub async fn lottery_state(db: &PgPool, guild_id: GuildId, user: UserId, price: i64) -> anyhow::Result<(i64, i64, i64)> {
     let (g, u) = ids(guild_id, user)?;
     Ok(sqlx::query_as(
-        "SELECT COALESCE(SUM(tickets), 0)::BIGINT, COALESCE(SUM(tickets) FILTER (WHERE user_id = $2), 0)::BIGINT FROM economy_lottery WHERE guild_id = $1",
+        "SELECT COALESCE(SUM(tickets), 0)::BIGINT, COALESCE(SUM(tickets) FILTER (WHERE user_id = $2), 0)::BIGINT,
+                COALESCE(SUM(COALESCE(paid, tickets * $3::BIGINT)), 0)::BIGINT FROM economy_lottery WHERE guild_id = $1",
     )
     .bind(g)
     .bind(u)
+    .bind(price)
     .fetch_one(db)
     .await?)
 }
@@ -43,27 +45,27 @@ pub async fn buy_tickets(db: &PgPool, guild_id: GuildId, user: UserId, count: i3
     let (g, u) = ids(guild_id, user)?;
     ensure(db, g, u).await?;
     let mut tx = db.begin().await?;
-    let have: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT tickets FROM economy_lottery WHERE guild_id = $1 AND user_id = $2), 0)")
-        .bind(g)
-        .bind(u)
-        .fetch_one(&mut *tx)
-        .await?;
-    if have + count > MAX_TICKETS {
-        return Ok(Ticket::Limit);
-    }
-    let Some(_) = super::spend(&mut *tx, guild_id, user, price.saturating_mul(i64::from(count))).await? else {
+    let cost = price.saturating_mul(i64::from(count));
+    let Some(_) = super::spend(&mut *tx, guild_id, user, cost).await? else {
         let wallet = sqlx::query_scalar("SELECT wallet FROM economy_accounts WHERE guild_id = $1 AND user_id = $2").bind(g).bind(u).fetch_one(&mut *tx).await?;
         return Ok(Ticket::NoMoney { wallet });
     };
-    let _: i32 = sqlx::query_scalar(
-        "INSERT INTO economy_lottery (guild_id, user_id, tickets) VALUES ($1, $2, $3)
-         ON CONFLICT (guild_id, user_id) DO UPDATE SET tickets = economy_lottery.tickets + EXCLUDED.tickets RETURNING tickets",
+    let have: i32 = sqlx::query_scalar(
+        "INSERT INTO economy_lottery (guild_id, user_id, tickets, paid) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (guild_id, user_id) DO UPDATE SET tickets = economy_lottery.tickets + EXCLUDED.tickets,
+             paid = COALESCE(economy_lottery.paid, economy_lottery.tickets * $5::BIGINT) + EXCLUDED.paid RETURNING tickets",
     )
     .bind(g)
     .bind(u)
     .bind(count)
+    .bind(cost)
+    .bind(price)
     .fetch_one(&mut *tx)
     .await?;
+    // Sınıra yazdıktan sonra bakılır: aynı anda iki alım sınırı aşamaz. Aşan alım geri alınır.
+    if have > MAX_TICKETS {
+        return Ok(Ticket::Limit);
+    }
     tx.commit().await?;
     Ok(Ticket::Ok)
 }
@@ -80,25 +82,31 @@ pub fn pick_weighted(entries: &[(i64, i64)], roll: u64) -> Option<i64> {
     None
 }
 
-/// Saatlik çekiliş: biletleri siler, ikramiyeyi (bilet × fiyat) kazanana verir, kanala duyurur.
-pub async fn draw_lottery(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, settings: &EconomySettings) -> anyhow::Result<()> {
-    let price = settings.lottery_ticket;
-    if price <= 0 {
-        return Ok(());
-    }
+/// Biletleri siler, biletlere ödenen paranın tamamını kazanana verir: (kazanan, toplam bilet, ikramiye). Bilet yoksa `None`.
+async fn pay_lottery(db: &PgPool, guild_id: GuildId, price: i64) -> anyhow::Result<Option<(UserId, i64, i64)>> {
     let mut tx = db.begin().await?;
-    let entries: Vec<(i64, i64)> = sqlx::query_as("DELETE FROM economy_lottery WHERE guild_id = $1 RETURNING user_id, tickets::BIGINT")
-        .bind(snowflake(guild_id.get())?)
-        .fetch_all(&mut *tx)
-        .await?;
+    let sold: Vec<(i64, i64, i64)> =
+        sqlx::query_as("DELETE FROM economy_lottery WHERE guild_id = $1 RETURNING user_id, tickets::BIGINT, COALESCE(paid, tickets * $2::BIGINT)")
+            .bind(snowflake(guild_id.get())?)
+            .bind(price)
+            .fetch_all(&mut *tx)
+            .await?;
+    let entries: Vec<(i64, i64)> = sold.iter().map(|(user, tickets, _)| (*user, *tickets)).collect();
     let total: i64 = entries.iter().map(|(_, t)| *t).sum();
     let Some(winner) = pick_weighted(&entries, rand_util::below(u64::try_from(total)?)).and_then(|w| to_id(Some(w))).map(UserId::new) else {
-        tx.commit().await?;
-        return Ok(());
+        return Ok(None);
     };
-    let pot = total.saturating_mul(price);
+    let pot = sold.iter().map(|(_, _, paid)| *paid).sum();
     super::add(&mut *tx, guild_id, winner, pot).await?;
     tx.commit().await?;
+    Ok(Some((winner, total, pot)))
+}
+
+/// Saatlik çekiliş: ikramiyeyi verir, kanala duyurur. Piyango kapatılmış olsa da satılmış biletler çekilir.
+pub async fn draw_lottery(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, settings: &EconomySettings) -> anyhow::Result<()> {
+    let Some((winner, total, pot)) = pay_lottery(db, guild_id, settings.lottery_ticket).await? else {
+        return Ok(());
+    };
     info!(guild = %guild_id, pot, tickets = total, "Piyango çekildi");
     if let Some(channel) = settings.lottery_channel {
         let text = format!(
@@ -259,7 +267,7 @@ impl Quest {
 }
 
 fn quest_day() -> String {
-    (Utc::now() + chrono::Duration::hours(3)).format("%Y-%m-%d").to_string()
+    crate::tz::turkey_now().format("%Y-%m-%d").to_string()
 }
 
 /// Bugünün 3 görevi: üye + gün ile belirlenir (gece yarısı Türkiye saatiyle yenilenir).
@@ -483,6 +491,30 @@ mod tests {
         let done = quest_status(&redis, guild, user).await?.into_iter().find(|(q, _)| *q == quest).map(|(_, n)| n);
         let _: () = redis::cmd("DEL").arg(format!("eko:gorev:{guild}:{user}:{}", quest_day())).query_async(&mut redis.clone()).await?;
         assert_eq!(done, Some(target - 1), "ödenmeyen görev tamamlanmış sayılmaz");
+        Ok(())
+    }
+
+    /// `cargo test live_lottery_pays_what_was_paid -- --ignored` (sahte sunucu 9402).
+    #[tokio::test]
+    #[ignore = "gerçek PostgreSQL gerektirir (docker compose up)"]
+    async fn live_lottery_pays_what_was_paid() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let (guild, user) = (GuildId::new(9402), UserId::new(11));
+        crate::economy::reset_guild(&db, guild).await?;
+        crate::economy::add(&db, guild, user, 1_000_000).await?;
+        assert!(matches!(buy_tickets(&db, guild, user, 10, 100).await?, Ticket::Ok));
+        assert!(matches!(buy_tickets(&db, guild, user, 1, 5).await?, Ticket::Ok));
+        // Fiyat sonradan 0 yapıldı: satılan biletler yine ödenen parayla çekilir.
+        assert_eq!(pay_lottery(&db, guild, 0).await?, Some((user, 11, 1_005)));
+        assert_eq!(crate::economy::account(&db, guild, user).await?.wallet, 1_000_000, "tek oyuncu parasını geri alır");
+        assert_eq!(pay_lottery(&db, guild, 100).await?, None);
+
+        let (a, b) = tokio::join!(buy_tickets(&db, guild, user, 600, 1), buy_tickets(&db, guild, user, 600, 1));
+        let bought = [a?, b?].iter().filter(|t| matches!(t, Ticket::Ok)).count();
+        assert_eq!(bought, 1, "aynı anda iki alım sınırı aşamaz");
+        assert_eq!(crate::economy::account(&db, guild, user).await?.wallet, 999_400);
+        crate::economy::reset_guild(&db, guild).await?;
         Ok(())
     }
 

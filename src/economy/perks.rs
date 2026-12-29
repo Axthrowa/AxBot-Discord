@@ -2,7 +2,7 @@
 //!
 //! Maaş ve servet rolleri faiz döngüsüyle (saatte bir) çalışır; maaş Redis `SET NX` ile haftada bir kez verilir.
 
-use chrono::{Datelike, Timelike, Utc};
+use chrono::{Datelike, Timelike};
 use poise::serenity_prelude::{self as serenity, GuildId, RoleId, UserId};
 use sqlx::PgPool;
 use tracing::{info, warn};
@@ -40,7 +40,7 @@ pub struct RoleAmount {
 
 /// Türkiye saatiyle (hafta günü 1-7, saat).
 fn local_now() -> (u8, u8) {
-    let now = Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     (u8::try_from(now.weekday().number_from_monday()).unwrap_or(1), u8::try_from(now.hour()).unwrap_or(0))
 }
 
@@ -142,7 +142,7 @@ pub async fn hourly(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::Co
 }
 
 async fn pay_salaries(ctx: &serenity::Context, db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id: GuildId, settings: &EconomySettings) -> anyhow::Result<()> {
-    let now = Utc::now() + chrono::Duration::hours(3);
+    let now = crate::tz::turkey_now();
     let week = now.iso_week();
     // Üye birden çok maaşlı role sahipse hepsi toplanır.
     let pay: Vec<(UserId, i64)> = match ctx.cache.guild(guild_id) {

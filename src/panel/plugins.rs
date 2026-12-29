@@ -893,6 +893,8 @@ pub struct Input<'a> {
     /// Sıralı alan listesi: onay kutusu listeleri aynı adı birden çok kez gönderir.
     form: &'a [(String, String)],
     pub options: &'a Options,
+    /// Formu bot sahibi mi gönderdi? Sunucu yöneticisine kapalı alanlar (yerel webhook) buna bakar.
+    pub bot_owner: bool,
     /// Son okunan alan: doğrulama hatası hemen okumadan sonra verildiği için hatalı alan budur.
     last: std::sync::Mutex<String>,
 }
@@ -905,7 +907,7 @@ const FIELD_ERRORS: [&str; 30] = [
 
 impl<'a> Input<'a> {
     pub fn new(form: &'a [(String, String)], options: &'a Options) -> Self {
-        Self { form, options, last: std::sync::Mutex::default() }
+        Self { form, options, bot_owner: false, last: std::sync::Mutex::default() }
     }
 
     /// Hata son okunan alanda değilse (birkaç alanı birlikte denetleyen kurallar) alanı belirtir; `code`u geri verir.
@@ -1018,7 +1020,7 @@ pub async fn save(
     let Some(options) = Options::load(&state, guild_id) else {
         return forbidden();
     };
-    let input = Input::new(&form, &options);
+    let input = Input { bot_owner: state.panel.is_owner(session.user), ..Input::new(&form, &options) };
     let refused = |code: &str| input.culprit(code).map_or_else(|| back(code), |field| back(&format!("{code}&alan={field}")));
     let custom = match (plugin.schema, plugin.slug) {
         (Some(schema), _) => Some(super::schema::save(schema, &state, guild_id, &input).await),

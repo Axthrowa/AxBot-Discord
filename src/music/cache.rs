@@ -210,16 +210,6 @@ pub fn cleanup_legacy_disk_cache() {
     }
 }
 
-/// Geriye dönük uyumluluk: disk temizlik işlevini RAM temizliği ve kalıntı silmeyle bağlar.
-pub fn clear_orphaned_cache() {
-    cleanup_legacy_disk_cache();
-}
-
-/// Geriye dönük uyumluluk için prune_cache (RAM önbelleği otomatik tahliye yapar).
-pub fn prune_cache() -> std::io::Result<usize> {
-    Ok(0)
-}
-
 /// URL'nin HLS akışı (parçalı / manifest) olup olmadığını denetler.
 pub fn is_hls_stream(url: &str) -> bool {
     url.contains(".m3u8") || url.contains("/manifest/") || url.starts_with("hls")

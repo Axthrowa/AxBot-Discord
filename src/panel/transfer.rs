@@ -169,9 +169,19 @@ pub(super) fn defaults(key: &str) -> Option<Value> {
     None
 }
 
+/// Dosyadaki kurallardan yerel webhook iznini kaldırır (yalnız bot sahibi verebilir).
+fn drop_localhost(root: &mut Value) {
+    for rule in root.pointer_mut("/plugins/automations/automations").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        rule.remove("allow_localhost");
+    }
+}
+
 /// İçe aktarır; yazılan ayar sayısını döner. Hatalı dosyada hiçbir şey yazılmaz.
-pub async fn import(state: &WebState, guild_id: GuildId, raw: &str) -> Result<usize, &'static str> {
-    let root: Value = serde_json::from_str(raw.trim()).map_err(|_| "ice")?;
+pub async fn import(state: &WebState, guild_id: GuildId, raw: &str, bot_owner: bool) -> Result<usize, &'static str> {
+    let mut root: Value = serde_json::from_str(raw.trim()).map_err(|_| "ice")?;
+    if !bot_owner {
+        drop_localhost(&mut root);
+    }
     if root.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err("ice");
     }
@@ -245,6 +255,17 @@ pub async fn export(State(state): State<WebState>, headers: HeaderMap, Path(guil
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn imported_rules_cannot_reach_the_bot_machine() -> anyhow::Result<()> {
+        use crate::automations::{Automation, AutomationSettings};
+        let rules = AutomationSettings { automations: vec![Automation { allow_localhost: true, ..Automation::default() }] };
+        let mut root = json!({ "plugins": { <AutomationSettings as PluginConfig>::KEY: rules } });
+        drop_localhost(&mut root);
+        let parsed: AutomationSettings = serde_json::from_value(root["plugins"][<AutomationSettings as PluginConfig>::KEY].clone())?;
+        assert!(parsed.automations.len() == 1 && !parsed.automations[0].allow_localhost);
+        Ok(())
+    }
 
     #[test]
     fn import_keeps_where_the_bot_left_off() {

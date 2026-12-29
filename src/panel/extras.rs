@@ -463,7 +463,7 @@ fn parse_timer(input: &Input<'_>, id: u32, now: i64) -> Result<Option<Timer>, &'
         }
         let day = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| "tarih")?;
         let at = if end { day.and_hms_opt(23, 59, 59) } else { day.and_hms_opt(0, 0, 0) }.ok_or("tarih")?;
-        Ok(Some(at.and_utc().timestamp() - 3 * 3600))
+        Ok(Some(at.and_utc().timestamp() - crate::tz::TURKEY_OFFSET_SECS))
     };
     let (start_unix, end_unix) = (date("timer_start", false)?, date("timer_end", true)?);
     if start_unix.zip(end_unix).is_some_and(|(s, e)| e < s) {

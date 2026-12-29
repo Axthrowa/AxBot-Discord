@@ -1015,7 +1015,7 @@ pub async fn piyango(
             Ticket::Limit => return reply_private(ctx, format!("❌ Bir çekilişte en fazla {} bilet alınabilir.", progress::MAX_TICKETS)).await,
         }
     }
-    let (total, mine) = progress::lottery_state(&data.db, guild, ctx.author().id).await?;
+    let (total, mine, pot) = progress::lottery_state(&data.db, guild, ctx.author().id, price).await?;
     let chance = if total > 0 { mine * 100 / total } else { 0 };
     let bought = count.map_or_else(String::new, |n| format!("✅ **{n}** bilet aldın.\n\n"));
     send(
@@ -1025,7 +1025,7 @@ pub async fn piyango(
             format!(
                 "{bought}Bilet fiyatı: **{}**\nİkramiye: **{}** ({total} bilet)\nSenin biletin: **{mine}** (şansın ≈ %{chance})\n\nÇekiliş saatte bir yapılır; bütün para kazanana gider.",
                 cash(guild, price),
-                cash(guild, total * price)
+                cash(guild, pot)
             ),
         ),
     )

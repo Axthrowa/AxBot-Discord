@@ -9,6 +9,7 @@ searxng
 docker-compose*.yml
 Dockerfile
 dist
+yedekler
 deploy
 tools
 *.md

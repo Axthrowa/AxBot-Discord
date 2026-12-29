@@ -154,21 +154,8 @@ impl ModLog {
         crate::panel::inbox::add(db, guild_id, item).await;
     }
 
-    /// Kapanan destek biletinin özetini ve konuşma kaydını (transcript) gönderir.
-    #[allow(dead_code)]
-    pub async fn ticket_closed(
-        &self,
-        http: &Http,
-        db: &PgPool,
-        guild_id: GuildId,
-        embed: CreateEmbed,
-        transcript: CreateAttachment,
-    ) {
-        self.ticket_closed_with_files(http, db, guild_id, embed, vec![transcript]).await;
-    }
-
     /// Kapanan destek biletinin özetini ve birden çok konuşma kaydı dosyasını (.txt, .html) gönderir.
-    pub async fn ticket_closed_with_files(
+    pub async fn ticket_closed(
         &self,
         http: &Http,
         db: &PgPool,

@@ -74,7 +74,7 @@ pub struct Timer {
 }
 
 /// Türkiye saati (UTC+3, yaz saati yok).
-const TZ_OFFSET: i64 = 3 * 3600;
+const TZ_OFFSET: i64 = crate::tz::TURKEY_OFFSET_SECS;
 /// Bitiş tarihi geçmiş zamanlayıcının "sıradaki zamanı" (hiç gelmez).
 pub const NEVER: i64 = i64::MAX;
 pub const MAX_TIMES: usize = 12;

@@ -87,7 +87,7 @@ pub async fn mayin(ctx: Context<'_>) -> Result<(), Error> {
 const WORDLE_TRIES: usize = 6;
 
 fn turkey_day() -> i64 {
-    (serenity::Timestamp::now().unix_timestamp() + 3 * 3600).div_euclid(86_400)
+    (serenity::Timestamp::now().unix_timestamp() + crate::tz::TURKEY_OFFSET_SECS).div_euclid(86_400)
 }
 
 /// Günün kelimesi: 5 harfli Türkçe kelimeyi 6 denemede bul. Herkes aynı kelimeyi çözer; seri tutulur.
