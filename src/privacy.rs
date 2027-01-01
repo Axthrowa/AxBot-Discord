@@ -142,6 +142,8 @@ const GUILD_SQL: &[&str] = &[
 /// Üyenin verisini siler; silinen satır sayısını döner. `guilds`: Redis'teki sunucu başına kayıtlar için.
 pub async fn delete_user(db: &PgPool, redis: &ConnectionManager, guilds: &[GuildId], user: UserId) -> anyhow::Result<u64> {
     let id = snowflake(user.get())?;
+    // Redis'te bekleyen sayaçlar silmeden sonra geri yazılmasın: önce tabloya iner, sonra hepsi silinir.
+    crate::analytics::flush(db, redis).await?;
     let mut tx = db.begin().await?;
     let mut rows = 0;
     for sql in USER_SQL {
@@ -439,6 +441,27 @@ mod tests {
             sqlx::query(*sql).bind(1_i64).execute(&mut *tx).await?;
         }
         tx.rollback().await?;
+        Ok(())
+    }
+
+    /// Redis'te bekleyen sayaçlar, üye silindikten sonra tabloya geri yazılmaz (sahte sunucu 9404).
+    #[tokio::test]
+    #[ignore = "canlı veritabanı ve Redis gerekir"]
+    async fn live_user_purge_covers_pending_counters() -> anyhow::Result<()> {
+        let _ = dotenvy::dotenv();
+        let db = crate::db::connect(&crate::config::DatabaseConfig { url: std::env::var("DATABASE_URL")?, max_connections: 2 }).await?;
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let (guild, user) = (GuildId::new(9404), UserId::new(94_041));
+        crate::analytics::record_voice_minute(&redis, guild, serenity::ChannelId::new(1), user, 5).await;
+        delete_user(&db, &redis, &[guild], user).await?;
+        crate::analytics::flush(&db, &redis).await?;
+        for table in ["member_daily_stats", "member_voice_stats"] {
+            let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table} WHERE user_id = 94041"))).fetch_one(&db).await?;
+            assert_eq!(left, 0, "{table}");
+        }
+        for table in ["server_daily_stats", "channel_daily_stats"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE guild_id = 9404"))).execute(&db).await?;
+        }
         Ok(())
     }
 }

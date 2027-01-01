@@ -1,7 +1,7 @@
 //! Analitik toplayıcısı ve toplu PostgreSQL yazıcısı.
 //!
 //! Mesaj, ses ve üye akışı sıcak yollarında doğrudan veritabanına gidilmez; sayaçlar
-//! Redis hash'lerinde biriktirilir ve 60 saniyede bir `flush` göreviyle tek toplu
+//! Redis hash'lerinde biriktirilir ve 10 dakikada bir `flush` göreviyle tek toplu
 //! `UNNEST` sorgusuyla PostgreSQL tablolarına aktarılır.
 
 pub mod voice;
@@ -27,7 +27,8 @@ const DIRTY_MEMBERS: &str = "stat:dirty:m";
 const DIRTY_VOICE: &str = "stat:dirty:mv";
 
 const FLUSH_BATCH: usize = 500;
-pub const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// Seyrek: her tur PostgreSQL'e 4 kez diske indirme (fsync) yaptırır. Bekleyen sayaçlar Redis'te durur.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const STAT_EXPIRE_SECS: u64 = 30 * 86_400;
 
 /// Atomik hash oku ve sil: deltalari güvenle çeker.

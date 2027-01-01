@@ -31,7 +31,8 @@ const XP_MAX: u64 = 25;
 /// PostgreSQL'e yazılmayı bekleyen "guild:user" kayıtları.
 const DIRTY_KEY: &str = "xp:dirty";
 const FLUSH_BATCH: usize = 500;
-pub const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+/// Seyrek: her tur diske indirme (fsync) yaptırır. Canlı XP Redis'ten okunur, bekleyen kayıt orada durur.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// KEYS: 1=cooldown, 2=xp sorted set, 3=kirli set, 4=haftalık sıralama, 5=aylık sıralama
 /// ARGV: 1=cooldown sn, 2=kazanılan XP, 3=üye, 4=kirli kayıt, 5=dönem anahtarlarının ömrü (sn)

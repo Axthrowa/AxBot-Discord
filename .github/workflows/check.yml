@@ -45,6 +45,6 @@ jobs:
           live_unpaid_job live_potion live_economy_flow live_reset_leaves live_unpaid_quest live_lottery live_crate
           live_stock_trades live_animals_sql live_giveaway live_xp_gains live_unread_counters live_listens_sql live_lock_remembers
           live_reward_roles live_simultaneous live_bitrate live_news_repeats live_inbox_items live_poll_survives
-          live_guild_purge live_quarantine live_timed_bans live_temp_roles live_bets live_timings
+          live_guild_purge live_user_purge live_quarantine live_timed_bans live_temp_roles live_bets live_timings
       # Panel önizleme çizicisi (ubuntu-latest Node içerir).
       - run: node scripts/test-discord.js

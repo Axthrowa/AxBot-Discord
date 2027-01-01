@@ -195,7 +195,7 @@ pub fn spawn(ctx: serenity::Context, db: PgPool, redis: ConnectionManager, setti
                         let mark = format!("haftalik-ozet:{guild_id}:{week_start}");
                         if now - week_start < 3 * 86_400 && first_time(&redis, &mark, 10 * 86_400).await {
                             let ai = current.recap_ai.then_some(ai.as_ref());
-                            if let Err(e) = post_recap(&ctx, &db, guild_id, channel, week_start, ai).await {
+                            if let Err(e) = post_recap(&ctx, &db, &redis, guild_id, channel, week_start, ai).await {
                                 warn!(guild = %guild_id, error = ?e, "Haftalık özet gönderilemedi");
                                 retry_unless_refused(&redis, &mark, &e).await;
                             }
@@ -245,10 +245,12 @@ struct RecapTotals {
 }
 
 /// Biten haftanın özeti: mesaj, ses, giriş / çıkış, en aktif kanallar ve üyeler.
-async fn post_recap(ctx: &serenity::Context, db: &PgPool, guild_id: GuildId, channel: ChannelId, week_start: i64, ai: Option<&crate::ai::Ai>) -> anyhow::Result<()> {
+async fn post_recap(ctx: &serenity::Context, db: &PgPool, redis: &ConnectionManager, guild_id: GuildId, channel: ChannelId, week_start: i64, ai: Option<&crate::ai::Ai>) -> anyhow::Result<()> {
     let to = chrono::DateTime::from_timestamp(week_start + TZ_OFFSET_SECS, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow::anyhow!("tarih"))?;
     let from = to - chrono::Duration::days(7);
     let g = snowflake(guild_id.get())?;
+    // Haftanın son dakikaları hâlâ Redis'te bekliyor olabilir.
+    crate::analytics::flush(db, redis).await?;
     let totals: RecapTotals = sqlx::query_as(
         "SELECT SUM(messages_count)::BIGINT AS messages, SUM(voice_seconds)::BIGINT AS voice_seconds,
                 SUM(members_joined)::BIGINT AS joined, SUM(members_left)::BIGINT AS left
