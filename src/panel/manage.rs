@@ -162,7 +162,7 @@ fn effect_select() -> String {
 
 fn item_kind(item: &economy::ShopItem) -> String {
     let mut parts = vec![if item.usable { "kullanılabilir" } else if item.role_id.is_some() { "rol" } else { "sabit" }.to_owned()];
-    if item.usable && !item.consume {
+    if item.usable && !item.used_up() {
         parts.push("kalıcı".to_owned());
     }
     if item.auto_use {
@@ -361,7 +361,7 @@ pub async fn economy_fields(state: &WebState, guild_id: GuildId, options: &Optio
             + &field("Satın alana verilecek rol", &options.role_select("item_role", None), "Yetki içeren roller satılamaz.")
             + &field("Açıklama", &text_input("item_desc", "", "İsteğe bağlı", ITEM_DESC_MAX), "")
             + &checkbox("item_usable", false, "Kullanılabilir ürün (envantere girer, /ekonomi kullan ile kullanılır; rol varsa kullanınca verilir)")
-            + &checkbox("item_keep", false, "Kullanınca yok olmasın")
+            + &checkbox("item_keep", false, "Kullanınca yok olmasın (para kesesi ve ganimet kutusu her zaman tükenir)")
             + &checkbox("item_auto", false, "Alınca hemen kullanılsın")
             + &field("Stok", &text_input("item_stock", "", "Boş = sınırsız", 9), "Satılacak toplam adet.")
             + &field("Kişi başı en fazla", &text_input("item_max", "", "Boş = sınırsız", 6), "Bir üyenin envanterinde tutabileceği adet.")

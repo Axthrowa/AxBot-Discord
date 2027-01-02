@@ -673,9 +673,17 @@ pub(crate) fn fill_circle(img: &mut RgbaImage, cx: i32, cy: i32, r: i32, c: [u8;
     }
 }
 
-/// Kapak indirildikten sonra çözümlenir (JPEG/PNG/WebP).
-pub fn decode_cover(bytes: &[u8]) -> Option<RgbaImage> {
-    image::load_from_memory(bytes).ok().map(|i| i.to_rgba8())
+/// İndirilen resmin en fazla kenarı. Tek renkli 13000×13000 PNG yalnızca 2,4 MB'dır ama açılınca 1 GB'tan fazla bellek ister.
+pub const MAX_IMAGE_SIDE: u32 = 4096;
+
+/// İndirilen resmi (kapak, kart arka planı, avatar) çözer; kenarı `MAX_IMAGE_SIDE`'dan uzunsa açmadan reddeder.
+pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    reader.limits(limits);
+    reader.decode().ok().map(|i| i.to_rgba8())
 }
 
 /// Önizleme: gerçek kapaklarla kartları çizip `CARD_PREVIEW_DIR` klasörüne yazar.
@@ -694,8 +702,8 @@ mod live_tests {
             .send().await?.bytes().await?;
         let youtube = client.get("https://i.ytimg.com/vi/cpp69ghR1IM/hqdefault.jpg").send().await?.bytes().await?;
         let cases = [
-            ("spotify", decode_cover(&spotify), "Never Gonna Give You Up", Some("Rick Astley"), "SPOTIFY", [30, 215, 96], false),
-            ("youtube", decode_cover(&youtube), "Şımarık (Uzun Versiyon) — Akustik Konser Kaydı İstanbul", Some("TARKAN"), "YOUTUBE", [255, 48, 48], true),
+            ("spotify", decode_image(&spotify), "Never Gonna Give You Up", Some("Rick Astley"), "SPOTIFY", [30, 215, 96], false),
+            ("youtube", decode_image(&youtube), "Şımarık (Uzun Versiyon) — Akustik Konser Kaydı İstanbul", Some("TARKAN"), "YOUTUBE", [255, 48, 48], true),
             ("radyo", None, "Joy Türk", None, "CANLI RADYO", [155, 89, 182], false),
         ];
         for (name, cover, title, artist, source, accent, paused) in cases {

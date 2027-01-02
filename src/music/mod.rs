@@ -600,6 +600,20 @@ impl Music {
         })
     }
 
+    /// Üye çalan şarkıyı yönetemiyorsa (`can_manage`) gösterilecek açıklama. Komut, kart düğmesi ve sesli komut bunu kullanır.
+    pub fn dj_problem(
+        &self,
+        cache: &serenity::Cache,
+        guild_id: GuildId,
+        user_id: UserId,
+        channel_id: ChannelId,
+        current: Option<&TrackHandle>,
+    ) -> Option<&'static str> {
+        let requester = current.and_then(|t| self.tracks.get(&t.uuid()).map(|i| i.requester));
+        (!self.can_manage(cache, guild_id, user_id, channel_id, requester))
+            .then_some("🎧 Bu sunucuda müziği yalnızca DJ rolündekiler yönetebilir. (Kanalda tek başınaysan sen de yönetebilirsin.)")
+    }
+
     /// Kalıcı birleşik müzik ayarlarını yükler.
     pub async fn load_settings(&self, db: &PgPool) -> anyhow::Result<()> {
         let rows: Vec<(i64, bool, bool)> = sqlx::query_as(
@@ -2046,7 +2060,7 @@ impl Shared {
         }
         .await;
         let decoded = match bytes {
-            Some(bytes) => tokio::task::spawn_blocking(move || render::decode_cover(&bytes)).await.ok().flatten().map(Arc::new),
+            Some(bytes) => tokio::task::spawn_blocking(move || render::decode_image(&bytes)).await.ok().flatten().map(Arc::new),
             None => None,
         };
         if self.covers.len() > 40 {
@@ -3210,6 +3224,33 @@ mod live_tests {
 
         // Requester can always manage their own song even if DJ role is set
         assert!(music.can_manage(&cache, guild_id, user1, channel, Some(user1)));
+    }
+
+    #[test]
+    fn only_dj_manager_or_requester_controls_music() -> anyhow::Result<()> {
+        let music = Music::new(Songbird::serenity(), reqwest::Client::new());
+        let (guild, voice) = (GuildId::new(1), ChannelId::new(104));
+        let mut json = crate::web::live_tests::preview_guild(9);
+        let member = |id: u64, roles: &[&str]| {
+            serde_json::json!({ "user": { "id": id.to_string(), "username": "deneme", "discriminator": "0000", "avatar": null }, "roles": roles,
+                "joined_at": "2026-01-01T00:00:00Z", "deaf": false, "mute": false, "flags": 0 })
+        };
+        let listens = |id: u64| {
+            serde_json::json!({ "user_id": id.to_string(), "channel_id": "104", "session_id": "x", "deaf": false, "mute": false,
+                "self_deaf": false, "self_mute": false, "self_video": false, "suppress": false, "request_to_speak_timestamp": null })
+        };
+        json["members"] = serde_json::json!([member(1, &[]), member(2, &["11"]), member(3, &["12"])]);
+        json["voice_states"] = serde_json::json!([listens(2), listens(3)]);
+        let cache = serenity::Cache::new();
+        cache.update(&mut serde_json::from_value::<serenity::GuildCreateEvent>(json)?);
+        let refused = |user: u64| music.dj_problem(&cache, guild, UserId::new(user), voice, None).is_some();
+        assert!(!refused(3), "DJ rolü seçilmemişse herkes yönetir");
+        music.settings.insert(guild, MusicSettings { dj_role: Some(11), ..Default::default() });
+        assert!(refused(3));
+        assert!(!refused(2), "DJ");
+        assert!(!refused(1), "sunucu sahibi");
+        assert!(music.can_manage(&cache, guild, UserId::new(3), voice, Some(UserId::new(3))), "şarkıyı ekleyen");
+        Ok(())
     }
 
     #[test]

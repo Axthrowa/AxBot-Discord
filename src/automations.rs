@@ -910,70 +910,14 @@ pub fn render_stream(template: &str, guild: &str, channel: Option<u64>, streamer
         .replace("{mesaj}", title)
 }
 
-fn is_private_or_restricted_ip(ip: IpAddr, allow_localhost: bool) -> Result<(), &'static str> {
-    match ip {
-        IpAddr::V4(ipv4) => {
-            if ipv4.is_loopback() {
-                if allow_localhost {
-                    return Ok(());
-                }
-                return Err("Yerel loopback (127.0.0.1) adresi için yerel izin verilmelidir");
-            }
-            if ipv4.is_unspecified() || ipv4.is_broadcast() {
-                return Err("Geçersiz veya broadcast IP adresi");
-            }
-            let octets = ipv4.octets();
-            // 10.0.0.0/8
-            if octets[0] == 10 {
-                return Err("Özel IP adresi (RFC 1918 10.0.0.0/8) engellendi");
-            }
-            // 172.16.0.0/12 -> 172.16.0.0 - 172.31.255.255
-            if octets[0] == 172 && (16..=31).contains(&octets[1]) {
-                return Err("Özel IP adresi (RFC 1918 172.16.0.0/12) engellendi");
-            }
-            // 192.168.0.0/16
-            if octets[0] == 192 && octets[1] == 168 {
-                return Err("Özel IP adresi (RFC 1918 192.168.0.0/16) engellendi");
-            }
-            // 169.254.0.0/16 (link-local, cloud metadata 169.254.169.254)
-            if octets[0] == 169 && octets[1] == 254 {
-                return Err("Link-local/metadata IP adresi engellendi");
-            }
-            // 100.64.0.0/10 (CGNAT)
-            if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-                return Err("CGNAT IP adresi engellendi");
-            }
-            // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET)
-            if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-            {
-                return Err("Test/dokümantasyon IP adresi engellendi");
-            }
-            Ok(())
-        }
-        IpAddr::V6(ipv6) => {
-            if ipv6.is_loopback() {
-                if allow_localhost {
-                    return Ok(());
-                }
-                return Err("Yerel loopback (::1) adresi için yerel izin verilmelidir");
-            }
-            if ipv6.is_unspecified() {
-                return Err("Geçersiz IPv6 adresi");
-            }
-            let segments = ipv6.segments();
-            // fc00::/7 (ULA)
-            if (segments[0] & 0xfe00) == 0xfc00 {
-                return Err("Özel IPv6 adresi engellendi");
-            }
-            // fe80::/10 (Link-local)
-            if (segments[0] & 0xffc0) == 0xfe80 {
-                return Err("Link-local IPv6 adresi engellendi");
-            }
-            Ok(())
-        }
+/// Loopback yalnızca izinle; kalan her adres internette herkese açık olmalı. `::ffff:127.0.0.1` gibi IPv6 içinde
+/// yazılmış IPv4 adresleri önce IPv4'e çevrilir, yoksa denetimi aşardı.
+fn check_ip(ip: IpAddr, allow_localhost: bool) -> Result<(), &'static str> {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return if allow_localhost { Ok(()) } else { Err("Yerel loopback (127.0.0.1 / ::1) adresi için yerel izin verilmelidir") };
     }
+    if crate::music::extra::is_public_ip(ip) { Ok(()) } else { Err("Özel ya da iç ağ IP adresi engellendi") }
 }
 
 pub fn validate_webhook_url(raw_url: &str, allow_localhost: bool) -> Result<url::Url, &'static str> {
@@ -985,10 +929,10 @@ pub fn validate_webhook_url(raw_url: &str, allow_localhost: bool) -> Result<url:
     let host = parsed.host().ok_or("URL bir ana makine (host) içermelidir")?;
     match host {
         url::Host::Ipv4(ipv4) => {
-            is_private_or_restricted_ip(IpAddr::V4(ipv4), allow_localhost)?;
+            check_ip(IpAddr::V4(ipv4), allow_localhost)?;
         }
         url::Host::Ipv6(ipv6) => {
-            is_private_or_restricted_ip(IpAddr::V6(ipv6), allow_localhost)?;
+            check_ip(IpAddr::V6(ipv6), allow_localhost)?;
         }
         url::Host::Domain(domain) => {
             let d = domain.to_lowercase();
@@ -1017,7 +961,7 @@ fn resolved_ok(ips: &[IpAddr], allow_localhost: bool) -> Result<(), &'static str
     if ips.is_empty() {
         return Err("Alan adı çözülemedi");
     }
-    ips.iter().try_for_each(|ip| is_private_or_restricted_ip(*ip, allow_localhost))
+    ips.iter().try_for_each(|ip| check_ip(*ip, allow_localhost))
 }
 
 pub async fn send_webhook(
@@ -1887,6 +1831,15 @@ mod tests {
         assert!(validate_webhook_url("http://172.16.0.1/status", true).is_err());
         assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data", true).is_err());
         assert!(validate_webhook_url("http://0.0.0.0:80/hook", true).is_err());
+        assert!(validate_webhook_url("http://203.0.113.5/hook", true).is_err());
+        assert!(validate_webhook_url("http://[fd00::1]/hook", true).is_err());
+
+        // IPv6 içinde yazılmış IPv4 adresi aynı kurallara uyar
+        assert!(validate_webhook_url("http://[::ffff:127.0.0.1]:6379/", false).is_err());
+        assert!(validate_webhook_url("http://[::ffff:127.0.0.1]:8080/hook", true).is_ok());
+        assert!(validate_webhook_url("http://[::ffff:169.254.169.254]/latest/meta-data", true).is_err());
+        assert!(validate_webhook_url("http://[::ffff:10.0.0.5]/api", true).is_err());
+        assert!(validate_webhook_url("https://[2606:4700:4700::1111]/hook", false).is_ok());
     }
 
     #[test]

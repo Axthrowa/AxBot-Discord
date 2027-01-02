@@ -278,13 +278,10 @@ pub async fn soy(
     if user.bot || user.id == ctx.author().id {
         return reply_private(ctx, "❌ Kendini veya botları soyamazsın.").await;
     }
-    if items::break_padlock(&ctx.data().redis, guild, user.id).await? {
-        let done = quest(ctx, guild, Quest::Rob).await.unwrap_or_default();
-        return send(ctx, embed("🔒 Soygun", format!("{} adlı üyenin cüzdanında **asma kilit** vardı! Kilit kırıldı ama soygun başarısız.{done}", user.id.mention()))).await;
-    }
-    let text = match economy::rob(&ctx.data().db, guild, ctx.author().id, user.id).await? {
+    let text = match economy::rob(&ctx.data().db, &ctx.data().redis, guild, ctx.author().id, user.id).await? {
         Rob::Success(stolen) => format!("🦹 Başardın! {} adlı üyenin cüzdanından **{}** aşırdın.", user.id.mention(), cash(guild, stolen)),
         Rob::Caught(fine) => format!("🚓 Yakalandın! {} adlı üyeye **{}** ceza ödedin.", user.id.mention(), cash(guild, fine)),
+        Rob::Padlock => format!("🔒 {} adlı üyenin cüzdanında **asma kilit** vardı! Kilit kırıldı ama soygun başarısız.", user.id.mention()),
         Rob::Wait(wait) => return reply_private(ctx, format!("⏳ Polis peşinde; **{}** sonra tekrar dene.", economy::format_wait(wait))).await,
         Rob::TargetTooPoor => return reply_private(ctx, format!("🙄 {} adlı üyenin cüzdanında soymaya değecek para yok (en az {}).", user.id.mention(), cash(guild, economy::ROB_MIN_TARGET))).await,
         Rob::RobberTooPoor => return reply_private(ctx, format!("❌ Soygun için cüzdanında en az {} olmalı (yakalanırsan ceza ödersin).", cash(guild, economy::ROB_MIN_TARGET / 2))).await,
@@ -725,7 +722,7 @@ async fn use_item(ctx: Context<'_>, guild: GuildId, item: &economy::ShopItem) ->
     }
     // Ürün ve içinden çıkan ödül tek işlem: ödül verilemezse ürün envanterde kalır.
     let mut tx = db.begin().await?;
-    if item.consume && economy::take_items(&mut tx, guild, user, item.id, 1).await?.is_none() {
+    if item.used_up() && economy::take_items(&mut tx, guild, user, item.id, 1).await?.is_none() {
         return reply_private(ctx, format!("❌ Envanterinde **{}** yok.", item.name)).await;
     }
     let applied = items::apply(&mut tx, &ctx.data().redis, guild, user, item).await?;

@@ -7,10 +7,11 @@
 //! X, Instagram ve TikTok herkese açık akış sunmaz (ücretli API ister). Bunlar için bir RSS köprüsü
 //! (ör. RSSHub) adresi "RSS" türüyle eklenebilir. Reddit açık akışlarını 13.11.2026'da kapattı; bu yüzden türler arasında yok.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{bail, Context as _};
+use futures_util::StreamExt as _;
 use poise::serenity_prelude::{self as serenity, ChannelId, CreateAllowedMentions, CreateMessage, GuildId, Mentionable, RoleId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,11 @@ pub const MAX_FEEDS: usize = 20;
 pub const MAX_MESSAGE_LEN: usize = 500;
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Yönlendirmeler ve ikinci istek dahil bir akışın en fazla süresi; aynı anda okunan akış; turun okumaya ayrılan süresi
+/// (tur 300 sn'de kesilir, kalanı duyuru içindir).
+const FEED_TIMEOUT: Duration = Duration::from_secs(30);
+const PARALLEL_FEEDS: usize = 8;
+const FETCH_BUDGET: Duration = Duration::from_secs(200);
 const MAX_FEED_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 /// Bir kontrolde akış başına en fazla bu kadar yeni paylaşım duyurulur.
@@ -572,10 +578,35 @@ pub fn spawn_poller(ctx: serenity::Context, db: PgPool, settings: PluginSettings
         loop {
             ticker.tick().await;
             crate::supervise::round("sosyal akışlar", std::time::Duration::from_secs(300), async {
+                let mut guilds = Vec::new();
                 // Aynı akış birden çok sunucuda olabilir; tur başına bir kez okunur.
-                let mut fetched: HashMap<String, Option<Vec<Item>>> = HashMap::new();
+                let mut urls = HashSet::new();
                 for guild_id in ctx.cache.guilds() {
-                    if let Err(e) = poll_guild(&ctx, &db, &settings, guild_id, &mut fetched).await {
+                    match settings.get::<FeedSettings>(&db, guild_id).await {
+                        Ok(s) if s.feeds.is_empty() => {}
+                        Ok(s) => {
+                            guilds.push(guild_id);
+                            urls.extend(s.feeds.iter().map(|f| f.url.clone()));
+                        }
+                        Err(e) => warn!(guild = %guild_id, error = ?e, "Akış ayarı okunamadı"),
+                    }
+                }
+                let fetched = fetch_all(urls, FETCH_BUDGET, |url| async move {
+                    match tokio::time::timeout(FEED_TIMEOUT, fetch(&url)).await {
+                        Ok(Ok(parsed)) => Some(parsed.items),
+                        Ok(Err(e)) => {
+                            debug!(url, error = ?e, "Akış okunamadı");
+                            None
+                        }
+                        Err(_) => {
+                            debug!(url, "Akış zamanında cevap vermedi");
+                            None
+                        }
+                    }
+                })
+                .await;
+                for guild_id in guilds {
+                    if let Err(e) = poll_guild(&ctx, &db, &settings, guild_id, &fetched).await {
                         warn!(guild = %guild_id, error = ?e, "Akış kontrolü başarısız");
                     }
                 }
@@ -585,37 +616,43 @@ pub fn spawn_poller(ctx: serenity::Context, db: PgPool, settings: PluginSettings
     });
 }
 
+/// Akışları aynı anda birkaçar okur: cevap vermeyenler diğer sunucuların duyurularını bekletmez. Okunamayan akış sonuçta
+/// yoktur; süre dolarsa o ana kadar okunanlar döner (`HashSet` sırası her turda değişir, hep aynı akış dışarıda kalmaz).
+async fn fetch_all<F, Fut>(urls: HashSet<String>, budget: Duration, fetch: F) -> HashMap<String, Vec<Item>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<Item>>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut reads = std::pin::pin!(futures_util::stream::iter(urls)
+        .map(|url| {
+            let read = fetch(url.clone());
+            async move { (url, read.await) }
+        })
+        .buffer_unordered(PARALLEL_FEEDS));
+    let mut fetched = HashMap::new();
+    while let Ok(Some((url, items))) = tokio::time::timeout_at(deadline, reads.next()).await {
+        if let Some(items) = items {
+            fetched.insert(url, items);
+        }
+    }
+    fetched
+}
+
 async fn poll_guild(
     ctx: &serenity::Context,
     db: &PgPool,
     settings: &PluginSettings,
     guild_id: GuildId,
-    fetched: &mut HashMap<String, Option<Vec<Item>>>,
+    fetched: &HashMap<String, Vec<Item>>,
 ) -> anyhow::Result<()> {
-    let urls: Vec<String> = settings.get::<FeedSettings>(db, guild_id).await?.feeds.iter().map(|f| f.url.clone()).collect();
-    if urls.is_empty() {
-        return Ok(());
-    }
-    for url in urls {
-        if fetched.get(&url).is_none() {
-            let items = match fetch(&url).await {
-                Ok(parsed) => Some(parsed.items),
-                Err(e) => {
-                    debug!(url, error = ?e, "Akış okunamadı");
-                    None
-                }
-            };
-            fetched.insert(url, items);
-        }
-    }
-
     // İndirme sırasında panelden değişiklik yapılmış olabilir: güncel ayar yeniden okunur.
     // Önce görülenler yazılır: gönderim uzun sürse bile aynı paylaşım iki kez duyurulmaz.
     let announcements = settings
         .update(db, guild_id, |s: &mut FeedSettings| {
             let mut announcements = Vec::new();
             for feed in &mut s.feeds {
-                if let Some(Some(items)) = fetched.get(&feed.url) {
+                if let Some(items) = fetched.get(&feed.url) {
                     let fresh = take_new(&mut feed.seen, items);
                     announcements.extend(fresh.into_iter().map(|item| (feed.clone(), item)));
                 }
@@ -731,6 +768,20 @@ mod tests {
 
     fn item(id: &str) -> Item {
         Item { id: id.to_owned(), title: id.to_owned(), link: format!("https://x/{id}") }
+    }
+
+    #[tokio::test]
+    async fn stuck_feeds_do_not_hold_up_the_rest() {
+        // Yedi akış hiç cevap vermese de kalanlar okunur ve süre dolunca sonuç döner.
+        let urls: HashSet<String> = (0..7).map(|i| format!("takilan{i}")).chain((0..20).map(|i| format!("iyi{i}"))).collect();
+        let fetched = fetch_all(urls, Duration::from_millis(500), |url| async move {
+            if url.starts_with("takilan") {
+                std::future::pending::<()>().await;
+            }
+            (url != "iyi0").then(|| vec![item(&url)])
+        })
+        .await;
+        assert_eq!(fetched.len(), 19, "{:?}", fetched.keys());
     }
 
     #[test]

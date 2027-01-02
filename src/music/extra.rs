@@ -475,7 +475,7 @@ fn parse_absolute_duration(input: &str) -> Result<Duration, &'static str> {
 
 /// İnternette herkese açık bir adres mi? Yerel ağ / bu bilgisayar (veritabanı, Redis, web formu)
 /// adresleri reddedilir.
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => {
@@ -486,6 +486,7 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4.is_documentation()
                 || a == 0
                 || (a == 100 && (64..128).contains(&b)))
         }

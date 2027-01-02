@@ -183,15 +183,6 @@ pub async fn handle_message(
     if !chat_channel && !mentioned {
         return Ok(());
     }
-    if let Some(settings) = characters.as_deref() {
-        let roles = msg.member.as_ref().map(|m| m.roles.clone()).unwrap_or_default();
-        if let quota::Quota::Exceeded { limit } = quota::consume(&data.redis, settings, guild_id, msg.author.id, &roles, quota::Use::Chat).await {
-            if !chat_channel || mentioned {
-                reply(ctx, msg, &quota::exceeded_text(limit)).await;
-            }
-            return Ok(());
-        }
-    }
 
     let content = msg
         .content
@@ -218,6 +209,17 @@ pub async fn handle_message(
             return Ok(());
         }
         Err(e) => warn!(error = %e, "AI hız sınırı kontrol edilemedi"),
+    }
+    // Kota en son düşer: boş (yalnız resim) ya da hız sınırına takılan mesaj hak harcamaz.
+    if let Some(settings) = characters.as_deref() {
+        let roles = msg.member.as_ref().map(|m| m.roles.clone()).unwrap_or_default();
+        if let quota::Quota::Exceeded { limit } = quota::consume(&data.redis, settings, guild_id, msg.author.id, &roles, quota::Use::Chat).await {
+            typing.stop();
+            if !chat_channel || mentioned {
+                reply(ctx, msg, &quota::exceeded_text(limit)).await;
+            }
+            return Ok(());
+        }
     }
 
     // Aynı anda en fazla N istek; fazlası sırada bekler.

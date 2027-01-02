@@ -320,8 +320,17 @@ pub async fn karantina_kaldir(
     let guild_id = guild_id(ctx)?;
     let reason = reason_text(ctx, reason).await;
     let role = quarantine_role(ctx, guild_id).await?;
-    ctx.defer().await?;
     let data = ctx.data();
+    let Some(saved) = crate::quarantine::saved_roles(&data.db, guild_id, member.user.id).await? else {
+        return reply_private(ctx, "Bu üye karantinada değil.").await;
+    };
+    // Geri verilecek rollerle birlikte denetlenir: moderatör, kendinden üstteki bir rolü bu yolla veremez.
+    let mut restored = member.clone();
+    restored.roles.extend(saved);
+    if let Some(problem) = hierarchy_problem(ctx, guild_id, &restored).await {
+        return reply_private(ctx, problem).await;
+    }
+    ctx.defer().await?;
     let text = reason.as_deref().unwrap_or(DEFAULT_REASON);
     match crate::quarantine::release(&ctx.serenity_context().cache, ctx.http(), &data.db, guild_id, &member, role, text).await {
         Ok(true) => {}

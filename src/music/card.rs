@@ -1,7 +1,7 @@
 //! "Şimdi çalıyor" kartı: resim olarak çizilen kart (`render.rs`) + kontrol butonları.
 //!
 //! Butonlar `music:<işlem>` biçimindedir; bot yeniden başlasa da çalışır (o anki çalana uygulanır).
-//! Sadece botla aynı ses kanalındaki üyeler kullanabilir. "Ses" ve "Ekle" butonları form açar.
+//! Sadece botla aynı ses kanalındaki üyeler kullanabilir; şarkı eklemek ve kuyruğa bakmak dışında DJ kuralı da geçerlidir. "Ses" ve "Ekle" butonları form açar.
 
 use std::time::Duration;
 
@@ -184,7 +184,7 @@ pub async fn handle_button(ctx: &serenity::Context, music: &Music, interaction: 
     if acked {
         interaction.create_response(ctx, CreateInteractionResponse::Acknowledge).await?;
     }
-    if let Some(problem) = same_channel_problem(ctx, music, guild_id, interaction.user.id).await {
+    if let Some(problem) = control_problem(ctx, music, guild_id, interaction.user.id, !matches!(action, "add" | "queue")).await {
         return reply(ctx, interaction, acked, &problem).await;
     }
 
@@ -334,7 +334,7 @@ pub async fn handle_modal(ctx: &serenity::Context, music: &Music, modal: &ModalI
     };
     let action = modal.data.custom_id.strip_prefix(PREFIX).unwrap_or_default();
     let value = modals::values(modal).into_iter().next().unwrap_or_default();
-    if let Some(problem) = same_channel_problem(ctx, music, guild_id, modal.user.id).await {
+    if let Some(problem) = control_problem(ctx, music, guild_id, modal.user.id, action != "addsong").await {
         return modal_reply(ctx, modal, &problem).await;
     }
     match action {
@@ -487,8 +487,8 @@ async fn show_queue(ctx: &serenity::Context, music: &Music, interaction: &Compon
     Ok(())
 }
 
-/// Kullanıcı botla aynı ses kanalında değilse açıklama.
-async fn same_channel_problem(ctx: &serenity::Context, music: &Music, guild_id: GuildId, user: serenity::UserId) -> Option<String> {
+/// Kullanıcı botla aynı ses kanalında değilse ya da (`manage`) DJ kuralına göre müziği yönetemiyorsa açıklama.
+async fn control_problem(ctx: &serenity::Context, music: &Music, guild_id: GuildId, user: serenity::UserId, manage: bool) -> Option<String> {
     let Some(call) = music.songbird().get(guild_id) else {
         return Some("Şu an müzik çalmıyor.".to_owned());
     };
@@ -496,11 +496,12 @@ async fn same_channel_problem(ctx: &serenity::Context, music: &Music, guild_id: 
         return Some("⏳ Bot şu an sıraya şarkı ekliyor; birkaç saniye sonra tekrar dene.".to_owned());
     };
     let bot = locked.current_channel().map(|c| ChannelId::new(c.0.get()));
+    let current = locked.queue().current();
     drop(locked);
-    if bot.is_none() || bot != voice_channel_of(ctx, guild_id, user) {
+    let Some(bot) = bot.filter(|b| Some(*b) == voice_channel_of(ctx, guild_id, user)) else {
         return Some("🎧 Müziği kontrol etmek için botla aynı ses kanalında olmalısın.".to_owned());
-    }
-    None
+    };
+    if manage { music.dj_problem(&ctx.cache, guild_id, user, bot, current.as_ref()).map(str::to_owned) } else { None }
 }
 
 /// Yalnızca tıklayana görünen cevap; buton önceden onaylandıysa (`acked`) ek mesaj olarak gider.

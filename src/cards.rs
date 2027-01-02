@@ -761,7 +761,7 @@ fn shrink_to_cover(img: RgbaImage, w: u32, h: u32) -> RgbaImage {
 pub async fn fetch_image(url: &str) -> Option<RgbaImage> {
     let bytes = fetch_bytes(url, MAX_IMAGE_BYTES).await?;
     // Çözme CPU işidir; büyük resimlerde async iş parçacığını bekletmesin.
-    tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok().map(|i| i.to_rgba8())).await.ok()?
+    tokio::task::spawn_blocking(move || crate::music::render::decode_image(&bytes)).await.ok()?
 }
 
 #[cfg(test)]
@@ -910,6 +910,20 @@ mod tests {
         assert_eq!(compact(950), "950");
         assert_eq!(compact(12_340), "12.3B");
         assert_eq!(compact(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn refuses_images_with_too_many_pixels() -> anyhow::Result<()> {
+        use crate::music::render::{decode_image, MAX_IMAGE_SIDE};
+        // Dosya küçük, açılmışı büyük: boyut sınırı bunu yakalamaz.
+        for (width, fits) in [(MAX_IMAGE_SIDE, true), (MAX_IMAGE_SIDE + 1, false)] {
+            for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+                let mut bytes = Vec::new();
+                image::RgbImage::new(width, 2).write_to(&mut Cursor::new(&mut bytes), format)?;
+                assert_eq!(decode_image(&bytes).is_some(), fits, "{format:?} {width}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -493,10 +493,12 @@ pub enum Rob {
     TargetTooPoor,
     /// Soyan kişinin cezayı ödeyecek parası yok.
     RobberTooPoor,
+    /// Hedefin asma kilidi vardı: kilit kırıldı, soygun hakkı harcandı.
+    Padlock,
 }
 
 /// Soygun: başarılıysa hedefin cüzdanının %10-30'u alınır; yakalanırsa kendi cüzdanından ceza ödenir.
-pub async fn rob(db: &PgPool, guild_id: GuildId, robber: UserId, target: UserId) -> anyhow::Result<Rob> {
+pub async fn rob(db: &PgPool, redis: &redis::aio::ConnectionManager, guild_id: GuildId, robber: UserId, target: UserId) -> anyhow::Result<Rob> {
     let (g, r) = ids(guild_id, robber)?;
     let t = snowflake(target.get())?;
     ensure(db, g, r).await?;
@@ -527,6 +529,11 @@ pub async fn rob(db: &PgPool, guild_id: GuildId, robber: UserId, target: UserId)
         > 0;
     if !started {
         return Ok(Rob::Wait(ROB_COOLDOWN));
+    }
+    // Kilit ancak soygun gerçekten başlayınca kırılır: beklemedeki ya da parasız üye kilit kıramaz.
+    if items::break_padlock(redis, guild_id, target).await? {
+        tx.commit().await?;
+        return Ok(Rob::Padlock);
     }
 
     let result = if rand_util::below(100) < ROB_SUCCESS_PERCENT {
@@ -612,7 +619,7 @@ pub async fn reset(db: &PgPool, guild_id: GuildId, user: UserId) -> anyhow::Resu
 
 // ===================== Mağaza =====================
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
 pub struct ShopItem {
     pub id: i64,
     pub name: String,
@@ -635,6 +642,14 @@ pub struct ShopItem {
     pub effect: Option<String>,
     pub effect_value: i64,
     pub effect_hours: i32,
+}
+
+impl ShopItem {
+    /// Kullanınca envanterden düşer mi? Para veren ürün "yok olmasın" işaretli olsa da düşer; yoksa bir kez alan sınırsız para çekerdi.
+    pub fn used_up(&self) -> bool {
+        let effect = self.effect.as_deref().and_then(items::Effect::from_key);
+        self.consume || matches!(effect, Some(items::Effect::Money | items::Effect::Lootbox))
+    }
 }
 
 /// Ürün sorgusu: sütunlar sabit, yalnız WHERE kısmı eklenir.
@@ -994,7 +1009,19 @@ mod live_tests {
         // Soygun: toplam para korunur (sadece el değiştirir).
         add(&db, guild, b, 1000).await?;
         let before = account(&db, guild, a).await?.wallet + account(&db, guild, b).await?.wallet;
-        let result = rob(&db, guild, a, b).await?;
+        // Kilit: parasız soyguncu kıramaz; kırılınca bekleme başlar, beklemedeki ikinci kilidi kıramaz.
+        let redis = crate::cache::connect(&std::env::var("REDIS_URL")?).await?;
+        let lock = || async {
+            redis::cmd("SET").arg(items::padlock_key(guild, b)).arg(1).arg("EX").arg(60).query_async::<()>(&mut redis.clone()).await
+        };
+        lock().await?;
+        assert!(matches!(rob(&db, &redis, guild, UserId::new(33), b).await?, Rob::RobberTooPoor));
+        assert!(matches!(rob(&db, &redis, guild, a, b).await?, Rob::Padlock));
+        lock().await?;
+        assert!(matches!(rob(&db, &redis, guild, a, b).await?, Rob::Wait(_)));
+        assert!(items::break_padlock(&redis, guild, b).await?, "beklemedeki üye kilidi kırdı");
+        sqlx::query("UPDATE economy_accounts SET last_rob = NULL WHERE guild_id = 1").execute(&db).await?;
+        let result = rob(&db, &redis, guild, a, b).await?;
         let after = account(&db, guild, a).await?.wallet + account(&db, guild, b).await?.wallet;
         assert_eq!(before, after, "soygunda para yoktan var oldu veya kayboldu");
         println!("soygun sonucu: {}", match result {
@@ -1002,7 +1029,7 @@ mod live_tests {
             Rob::Caught(n) => format!("yakalandı -{n}"),
             _ => "başka".to_owned(),
         });
-        assert!(matches!(rob(&db, guild, a, b).await?, Rob::Wait(_)));
+        assert!(matches!(rob(&db, &redis, guild, a, b).await?, Rob::Wait(_)));
 
         // Cüzdan eksiye düşmez.
         assert_eq!(add(&db, guild, b, -1_000_000).await?, 0);

@@ -60,6 +60,16 @@ pub async fn apply(
     Ok(true)
 }
 
+/// Karantina kalkınca geri verilecek roller; üye karantinada değilse `None`.
+pub async fn saved_roles(db: &PgPool, guild_id: GuildId, user: serenity::UserId) -> anyhow::Result<Option<Vec<RoleId>>> {
+    let saved: Option<Vec<i64>> = sqlx::query_scalar("SELECT roles FROM quarantines WHERE guild_id = $1 AND user_id = $2")
+        .bind(snowflake(guild_id.get())?)
+        .bind(snowflake(user.get())?)
+        .fetch_optional(db)
+        .await?;
+    Ok(saved.map(|roles| roles.into_iter().filter_map(|r| u64::try_from(r).ok()).filter(|r| *r != 0).map(RoleId::new).collect()))
+}
+
 /// Karantinayı kaldırır ve saklanan rolleri geri verir (o arada silinmiş roller atlanır).
 /// Üye karantinada değilse `Ok(false)`.
 pub async fn release(
@@ -71,16 +81,11 @@ pub async fn release(
     role: Option<RoleId>,
     reason: &str,
 ) -> anyhow::Result<bool> {
-    let saved: Option<Vec<i64>> = sqlx::query_scalar("SELECT roles FROM quarantines WHERE guild_id = $1 AND user_id = $2")
-        .bind(snowflake(guild_id.get())?)
-        .bind(snowflake(member.user.id.get())?)
-        .fetch_optional(db)
-        .await?;
-    let Some(saved) = saved else {
+    let Some(mut roles) = saved_roles(db, guild_id, member.user.id).await? else {
         return Ok(false);
     };
     let existing = |id: &RoleId| cache.guild(guild_id).is_none_or(|g| g.roles.contains_key(id));
-    let mut roles: Vec<RoleId> = saved.iter().filter_map(|r| u64::try_from(*r).ok()).map(RoleId::new).filter(existing).collect();
+    roles.retain(existing);
     // Karantina sırasında eklenen roller (karantina rolü hariç) korunur.
     let added: Vec<RoleId> = member.roles.iter().filter(|r| Some(**r) != role && !roles.contains(r)).copied().collect();
     roles.extend(added);
@@ -197,7 +202,10 @@ mod live_tests {
         let mut kept = saved().await?.unwrap_or_default();
         kept.sort_unstable();
         assert_eq!(kept, [5, 6, 7, 8]);
+        let back = saved_roles(&db, guild, user).await?.unwrap_or_default();
+        assert!([5, 6, 7, 8].iter().all(|r| back.contains(&RoleId::new(*r))), "{back:?}");
         forget(&db, guild, user).await?;
+        assert!(saved_roles(&db, guild, user).await?.is_none());
         assert!(!keep(&db, guild, user, &[RoleId::new(8)]).await?);
         Ok(())
     }

@@ -100,7 +100,7 @@ pub fn forget_potion(guild_id: GuildId, user: UserId) -> String {
     potion_key(guild_id, user)
 }
 
-fn padlock_key(guild_id: GuildId, user: UserId) -> String {
+pub(super) fn padlock_key(guild_id: GuildId, user: UserId) -> String {
     format!("eko:kilit:{guild_id}:{user}")
 }
 
@@ -323,6 +323,14 @@ mod tests {
         assert!(left.is_some_and(|d| (7100..=7200).contains(&d.as_secs())), "{left:?}");
         assert_eq!(xp_percent(guild, user), 100);
         Ok(())
+    }
+
+    #[test]
+    fn money_items_are_always_used_up() {
+        let item = |effect: Option<Effect>| ShopItem { consume: false, effect: effect.map(|e| e.key().to_owned()), ..ShopItem::default() };
+        assert!(item(Some(Effect::Money)).used_up() && item(Some(Effect::Lootbox)).used_up());
+        assert!(!item(Some(Effect::Padlock)).used_up() && !item(None).used_up());
+        assert!(ShopItem { consume: true, ..ShopItem::default() }.used_up());
     }
 
     #[test]

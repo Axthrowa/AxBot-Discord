@@ -181,7 +181,7 @@ async fn kart_ayarla(
         ctx.defer_ephemeral().await?;
         // Kabul etmeden önce gerçekten indirilebilen bir resim mi diye bakılır (https + herkese açık adres).
         if url.chars().count() > rankcard::MAX_URL_LEN || crate::cards::fetch_image(&url).await.is_none() {
-            return reply_private(ctx, "❌ Resim alınamadı. `https://` ile başlayan, herkese açık bir resim bağlantısı ver (en fazla 8 MB).").await;
+            return reply_private(ctx, "❌ Resim alınamadı. `https://` ile başlayan, herkese açık bir resim bağlantısı ver (en fazla 8 MB ve 4096×4096 piksel).").await;
         }
         card.background = Some(url);
     }

@@ -70,6 +70,12 @@ async fn play(ctx: Context<'_>, query: String, now: bool) -> Result<(), Error> {
             return private(ctx, "🎧 Şu an başka bir ses kanalında müzik çalıyorum.").await;
         }
         queued = handler.queue().len();
+        // Hemen çalmak, çalan şarkıyı geçmektir: DJ kuralı burada da geçerli.
+        if let Some(current) = handler.queue().current().filter(|_| now) {
+            if let Some(problem) = music.dj_problem(&ctx.serenity_context().cache, guild_id, ctx.author().id, user_channel, Some(&current)) {
+                return private(ctx, problem).await;
+            }
+        }
         if queued >= MAX_QUEUE {
             return private(ctx, "📜 Kuyruk dolu (en fazla 100 şarkı).").await;
         }
@@ -1000,12 +1006,16 @@ async fn same_channel_call(ctx: Context<'_>) -> Result<Option<(GuildId, Arc<Mute
         private(ctx, "Şu an bir ses kanalında değilim.").await?;
         return Ok(None);
     };
-    let bot_channel = call.lock().await.current_channel().map(|c| ChannelId::new(c.0.get()));
+    let (bot_channel, current) = {
+        let handler = call.lock().await;
+        (handler.current_channel().map(|c| ChannelId::new(c.0.get())), handler.queue().current())
+    };
     let user_channel = voice_channel_of(ctx, guild_id, ctx.author().id);
     match (bot_channel, user_channel) {
         (Some(bot), Some(user)) if bot == user => {
-            if !dj_allowed(ctx, guild_id, bot).await {
-                private(ctx, "🎧 Bu sunucuda müziği yalnızca DJ rolündekiler yönetebilir. (Kanalda tek başınaysan sen de yönetebilirsin.)").await?;
+            let music = player(ctx, guild_id).await;
+            if let Some(problem) = music.dj_problem(&ctx.serenity_context().cache, guild_id, ctx.author().id, bot, current.as_ref()) {
+                private(ctx, problem).await?;
                 return Ok(None);
             }
             Ok(Some((guild_id, call)))
@@ -1019,19 +1029,6 @@ async fn same_channel_call(ctx: Context<'_>) -> Result<Option<(GuildId, Arc<Mute
             Ok(None)
         }
     }
-}
-
-/// DJ rolü ayarlıysa: rolü olanlar, sunucuyu yönetenler, şarkıyı ekleyen ve kanalda botla baş başa kalan üye müziği yönetebilir.
-async fn dj_allowed(ctx: Context<'_>, guild_id: GuildId, channel: ChannelId) -> bool {
-    let author = ctx.author().id;
-    let requester = player(ctx, guild_id).await.card_state(guild_id).await.map(|(t, _)| t.requester);
-    player(ctx, guild_id).await.can_manage(
-        &ctx.serenity_context().cache,
-        guild_id,
-        author,
-        channel,
-        requester,
-    )
 }
 
 /// Yazdığını ses kanalında sesli okur (mikrofonu olmayanlar için).

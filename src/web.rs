@@ -341,7 +341,7 @@ mod tests {
 /// Gerçek PostgreSQL ve yerel web sunucusuyla uçtan uca deneme (Discord'a mesaj gönderilmez:
 /// sahte sunucu ID'si 1'de itiraz kanalı yok). Elle: `cargo test live_web_form -- --ignored --nocapture`
 #[cfg(test)]
-mod live_tests {
+pub(crate) mod live_tests {
     use super::*;
     use poise::serenity_prelude::{GuildId, UserId};
 
@@ -538,7 +538,7 @@ mod live_tests {
     }
 
     /// Önbelleğe konan sahte sunucu: birkaç yazı / ses kanalı, kategori ve rol.
-    fn preview_guild(bot_id: u64) -> serde_json::Value {
+    pub(crate) fn preview_guild(bot_id: u64) -> serde_json::Value {
         let channel = |id: u64, name: &str, kind: u8, parent: Option<u64>, pos: u16| {
             serde_json::json!({ "id": id.to_string(), "type": kind, "name": name, "position": pos, "parent_id": parent.map(|p| p.to_string()), "permission_overwrites": [] })
         };

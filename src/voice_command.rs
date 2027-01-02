@@ -520,7 +520,7 @@ async fn handle(session: Arc<Session>, guild: GuildId, user: UserId, pcm: Vec<i1
 
 async fn run(session: &Session, engine: &Engine, guild: GuildId, user: UserId, intent: Intent) -> anyhow::Result<String> {
     match intent {
-        Intent::Fixed(fixed) => run_fixed(session, guild, fixed).await,
+        Intent::Fixed(fixed) => run_fixed(session, guild, user, fixed).await,
         Intent::Play(query) => play(session, guild, user, &query).await,
         Intent::Ask(question) => Ok(match crate::ai::complete_once(&engine.ai, "Sesli komutla sorulan soruyu kısaca (en fazla 3 cümle) cevapla.", &question).await {
             Some(Ok(answer)) => answer.chars().take(1500).collect(),
@@ -533,7 +533,7 @@ async fn run(session: &Session, engine: &Engine, guild: GuildId, user: UserId, i
     }
 }
 
-async fn run_fixed(session: &Session, guild: GuildId, fixed: Fixed) -> anyhow::Result<String> {
+async fn run_fixed(session: &Session, guild: GuildId, user: UserId, fixed: Fixed) -> anyhow::Result<String> {
     match fixed {
         Fixed::Dice => return Ok(format!("🎲 Zar: **{}**", crate::rand_util::below(6) + 1)),
         Fixed::Coin => return Ok(if crate::rand_util::below(2) == 0 { "🪙 **Yazı**" } else { "🪙 **Tura**" }.to_owned()),
@@ -549,6 +549,9 @@ async fn run_fixed(session: &Session, guild: GuildId, fixed: Fixed) -> anyhow::R
         return Ok("Şu an müzik çalmıyor.".to_owned());
     };
     let queue = call.lock().await.queue().clone();
+    if let Some(problem) = music.dj_problem(&session.ctx.cache, guild, user, session.channel, queue.current().as_ref()) {
+        return Ok(problem.to_owned());
+    }
     if fixed == Fixed::Stop {
         music.stop_and_leave(guild).await;
         return Ok("⏹️ Müzik kapatıldı.".to_owned());

@@ -541,8 +541,9 @@ async fn open_inner(
         welcome = welcome.field("Konu", topic, false);
     }
     let (answers, uploaded) = form.map_or_else(Default::default, |f| (f.answers, f.uploaded));
-    for (question, answer) in &answers {
-        welcome = welcome.field(question.chars().take(256).collect::<String>(), answer.chars().take(1024).collect::<String>(), false);
+    let separate = answers_need_own_message(intro, topic, &answers);
+    if !separate {
+        welcome = with_answers(welcome, &answers);
     }
     let close_button = CreateButton::new(CLOSE_BUTTON)
         .label("Bileti Kapat")
@@ -562,6 +563,10 @@ async fn open_inner(
                 .components(vec![CreateActionRow::Buttons(vec![claim_button, close_button])]),
         )
         .await?;
+    if separate {
+        let embed = with_answers(CreateEmbed::new().title("📝 Form cevapları").colour(crate::presence::embed_colour(data, guild_id).await), &answers);
+        crate::net::twice(|| channel.id.send_message(ctx, CreateMessage::new().embed(embed.clone()))).await?;
+    }
     if uploaded.iter().any(|(_, files)| !files.is_empty()) {
         let header = format!("Bilet #{number:04}");
         tokio::spawn(crate::applications::forward_uploads(ctx.http.clone(), channel.id, message.id, header, user.id, uploaded));
@@ -573,6 +578,21 @@ async fn open_inner(
     }
     info!(guild = %guild_id, user = %user.id, ticket = number, "Destek bileti açıldı");
     Ok(OpenOutcome::Created(channel.id))
+}
+
+/// Form cevapları karşılama mesajına sığmıyor mu? Discord bir mesajdaki gömülü metni 6000 karakterle sınırlar; aşılırsa
+/// mesaj hiç gönderilmez. 300 karakter başlık, "Konu" ve açanın adı için ayrılır.
+fn answers_need_own_message(intro: &str, topic: Option<&str>, answers: &[(String, String)]) -> bool {
+    let len = |text: &str, max: usize| text.chars().count().min(max);
+    let fields: usize = answers.iter().map(|(q, a)| len(q, 256) + len(a, 1024)).sum();
+    len(intro, 4096) + topic.map_or(0, |t| len(t, 1024)) + fields > 5700
+}
+
+fn with_answers(mut embed: CreateEmbed, answers: &[(String, String)]) -> CreateEmbed {
+    for (question, answer) in answers {
+        embed = embed.field(question.chars().take(256).collect::<String>(), answer.chars().take(1024).collect::<String>(), false);
+    }
+    embed
 }
 
 /// Kapatılacak biletin bilgileri (kapatma iki adımdır: önce işaretle ve haber ver, sonra kaydı çıkar).
@@ -1348,6 +1368,15 @@ fn to_id(raw: Option<i64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_form_answers_get_their_own_message() {
+        let answers = |n: usize| vec![("s".repeat(45), "ç".repeat(n)); 5];
+        assert!(!answers_need_own_message("Merhaba", None, &answers(200)));
+        // En uzun karşılama (1500) ve beş dolu cevap 6000 sınırını aşar.
+        assert!(answers_need_own_message(&"k".repeat(1500), Some("Ödeme"), &answers(1000)));
+        assert!(!answers_need_own_message(&"k".repeat(1500), None, &[]));
+    }
 
     #[test]
     fn parses_rating_buttons() {
